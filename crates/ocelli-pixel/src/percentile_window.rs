@@ -198,6 +198,72 @@ pub fn positive_percentile_window(
     })
 }
 
+/// The positive percentile window over stage 1's own sample buffer.
+///
+/// `samples` must hold exactly the first `4 * stored_count` bytes of stage
+/// 1's buffer, one little-endian `f32` per stored sample, PS3.3 C.11.1, and
+/// no whole slot beyond them. The stride is derived from the slot count,
+/// `samples.len() / 4` rounded down, so a buffer carrying an extra whole
+/// slot would step a different index set from
+/// [`positive_percentile_window`]'s and form a different window. The
+/// decode route passes that exact prefix and refuses a buffer whose length is
+/// not `4 * stored_count`. A trailing partial four-byte slot is not a sample
+/// and is ignored. Under that precondition this is
+/// [`positive_percentile_window`] with the same steps, order and selection
+/// over the same values, so the two return the same window bits for the same
+/// frame, and it does not apply the modality transform a second time.
+///
+/// The filter `v > 0.0 && v.is_finite()` is evaluated on the bit pattern:
+/// sign 0, not all-zero bits (that is +0.0), and an exponent below all ones
+/// (which excludes both infinities and every NaN). Every kept value is then
+/// a positive finite `f32`, where the bit pattern orders exactly as the
+/// value does, so selection is `select_nth_unstable` on `u32` and places
+/// the value a `f32::total_cmp` selection places at the index.
+///
+/// `scratch` holds the kept values' bit patterns, cleared first and never
+/// grown, the same reservation [`percentile_scratch_len`] sizes.
+///
+/// # Errors
+///
+/// [`PercentileWindowError::Empty`] for fewer than four bytes,
+/// [`PercentileWindowError::Scratch`] when `scratch`'s capacity cannot hold
+/// the next kept value, and [`PercentileWindowError::TooFew`] when fewer
+/// than `min_count` values are kept.
+pub fn positive_percentile_window_samples(
+    samples: &[u8],
+    rule: &PercentileRule,
+    scratch: &mut Vec<u32>,
+) -> Result<PercentileWindow, PercentileWindowError> {
+    let (slots, _) = samples.as_chunks::<4>();
+    if slots.is_empty() {
+        return Err(PercentileWindowError::Empty);
+    }
+    scratch.clear();
+    for slot in slots.iter().step_by(rule.step(slots.len())) {
+        let bits = u32::from_le_bytes(*slot);
+        if bits & 0x8000_0000 == 0 && bits != 0 && (bits & 0x7f80_0000) != 0x7f80_0000 {
+            if scratch.len() == scratch.capacity() {
+                return Err(PercentileWindowError::Scratch);
+            }
+            scratch.push(bits);
+        }
+    }
+    let kept = scratch.len();
+    // `usize::try_from(u32)` fails only where `usize` is narrower than 32
+    // bits, and there `min_count` exceeds every possible count.
+    if !usize::try_from(rule.min_count).is_ok_and(|min_count| kept >= min_count) {
+        return Err(PercentileWindowError::TooFew { kept });
+    }
+    let index = floor_index(kept, rule.upper);
+    let (_, selected, _) = scratch.select_nth_unstable(index);
+    let width = f32::from_bits(*selected);
+    Ok(PercentileWindow {
+        center: width / 2.0,
+        width,
+        kept,
+    })
+}
+
 /// `min(count - 1, floor(count * upper))`, the product one binary64
 /// multiplication, for `count >= 1` and `upper` in `(0, 1]`.
 ///

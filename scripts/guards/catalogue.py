@@ -9261,7 +9261,7 @@ def names_for(name):
 def fake_tarball_paths(directory):
     if directory.name != 'wasm':
         return pathlib.Path(directory.name + '.tgz'), names_for(directory.name)
-    build_id = json.dumps({'version': '0.1.0', 'git_sha': '0' * 40,
+    build_id = json.dumps({'version': p.workspace_version(), 'git_sha': '0' * 40,
                            'tree': tree, 'dirty': False,
                            'modules': {'dist/ocelli_wasm_bg.wasm': digest,
                                        'dist/decode/ocelli_wasm_bg.wasm':
@@ -9351,7 +9351,7 @@ def names_for(name):
 def fake_tarball_paths(directory):
     if directory.name != 'wasm':
         return pathlib.Path(directory.name + '.tgz'), names_for(directory.name)
-    build_id = json.dumps({'version': '0.1.0', 'git_sha': head,
+    build_id = json.dumps({'version': p.workspace_version(), 'git_sha': head,
                            'tree': tree, 'dirty': False,
                            'modules': {'dist/ocelli_wasm_bg.wasm': digest,
                                        'dist/decode/ocelli_wasm_bg.wasm':
@@ -22455,6 +22455,30 @@ GUARDS: tuple[Guard, ...] = (
               "callback in an isolated realm. The figure control drives "
               "the production result boundary with valid and invalid "
               "sample groups. Equipped tier durations run separately.",
+    ),
+    Guard(
+        id="bench.stack-trial",
+        file="tools/bench/src/stack_trial.mjs",
+        gate="bench",
+        spec="F-322 AC3 to AC5, HLD section 26",
+        refuses="An unexpected presentation, an incomplete cache traversal "
+                "or a constant opening raster.",
+        claims=("unexpected presentation", "incomplete warm pass", "constant raster"),
+        covered_by=("tools/bench/tests/stack_trial_test.mjs (bench gate)",),
+        limit="The Node controls cover presentation order, timing, fetch "
+              "counts and pixel differences. The DOM and opening pixels "
+              "require the pinned trial on an equipped workstation.",
+    ),
+    Guard(
+        id="bench.stack-single",
+        file="tools/bench/src/stack_single.mjs",
+        gate="bench",
+        spec="F-322 single-image comparison, HLD section 26",
+        refuses="Lost foreground focus or an unavailable slice button.",
+        claims=("focus lost", "slice button unavailable"),
+        covered_by=("tools/bench/tests/stack_trial_test.mjs (bench gate)",),
+        limit="The Node controls check process identity, CPU and RSS. "
+              "The real app controls require the equipped browser.",
     ),
     Guard(
         id="bench.stack-view-driver",

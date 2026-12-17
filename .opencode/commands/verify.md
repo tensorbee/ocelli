@@ -6,7 +6,7 @@ description: "The completion gate. Runs the gate set for a profile and records t
 
 Canonical source: `.claude/commands/verify.md`.
 
-Source SHA-256: `54ebfa95a5acdba2d471e02d7a2f1fad57bed1f37f34bf22c8e6688cadd4df96`.
+Source SHA-256: `72c313fa086c95624b586419ef6bf0092fb55609f932522ebde5752379289523`.
 
 Arguments: $ARGUMENTS
 

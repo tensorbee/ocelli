@@ -1001,6 +1001,12 @@ VOLUME_EXPORTS = (
     # F-301's cache-only accept for a prefetched frame. It stores samples
     # in the session cache and returns a code, never a pixel.
     "cache_frame",
+    # F-325's u16 wire accepts. The volume build compiles the session
+    # surface render-worker implies, so the two exports exist there even
+    # though no volume route sends a u16 frame. Both store words in the
+    # session cache and return a code, never a pixel.
+    "commit_cached_frame_u16",
+    "cache_frame_u16",
     # F-301's opt-in that lets the explicit invert reach colour frames. The
     # session's default draws colour as stored.
     "set_colour_invert",

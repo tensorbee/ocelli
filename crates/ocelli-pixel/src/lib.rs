@@ -53,6 +53,7 @@ pub use mask::{MaskDisplay, MaskError, MaskHit, PresentationMask};
 pub use percentile_window::{
     INCUMBENT_PET_RULE, PercentileRule, PercentileRuleError, PercentileWindow,
     PercentileWindowError, percentile_scratch_len, positive_percentile_window,
+    positive_percentile_window_samples,
 };
 pub use range_window::{RangeWindow, RangeWindowError, range_window};
 pub use stored_pixel::{

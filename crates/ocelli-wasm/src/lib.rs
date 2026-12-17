@@ -157,7 +157,7 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 /// reachable root is free to discard the world. The size budget of
 /// `ci/wasm-size-budget.json` would then be recording the size of nothing.
 ///
-/// `packages/core/src/index.ts` carries `VERSION` as `0.1.0`.
+/// `packages/core/src/index.ts` carries `VERSION` as `0.1.1`.
 /// `coreAvailable()` stays false until `loadCore` resolves true. This function
 /// returns `CARGO_PKG_VERSION`, the same text.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -260,7 +260,7 @@ mod tests {
     /// immediately, naming both values.
     #[test]
     fn exported_version_is_the_workspace_version() {
-        assert_eq!(super::ocelli_version(), "0.1.0");
+        assert_eq!(super::ocelli_version(), "0.1.1");
     }
 
     /// The two integers the shell caches at startup are readable before

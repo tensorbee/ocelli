@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314, F-325
+**Last updated:** 2026-12-16
 
 Living current-state document. It describes what the code does today.
 
@@ -286,6 +286,13 @@ that choice, F-227, from the operator's answers of 2026-11-05.
   the samples at indices 0, stride, 2 x stride, so the window's values are
   `auto_window`'s bit for bit on every frame size. A source that is not the
   one described frame refuses with `AutoWindowError::FrameRead`.
+  `auto_window` first tries `auto_window_histogram`, F-325: when every sampled
+  stored value is an exact integer in -65,536 through 65,535, a bounded
+  histogram counts the stored values, runs the modality stage once per distinct
+  value and reads the ranks from the sorted distinct values. Every buffer is
+  bounded by the histogram's own size, and a frame over the sample cap is
+  strided exactly as the pool strides it. Its window is the pool's answer bit
+  for bit. Any other frame falls back to the pool's own path.
 
 The folder viewer is the one caller of `auto_window_frame` today. The remote
 decode route computes its per-image automatic window with `auto_window` over
@@ -386,6 +393,19 @@ consulted, with the rule on or off, so the pixels never decide whether a
 malformed attribute is refused.
 The route reserves the scratch when a PT instance is staged under the rule or
 the rule is set over a staged PT instance, so no decode allocates it.
+
+The decode route ranks stage 1's own samples through
+`positive_percentile_window_samples` beside the frame route, F-325. It passes
+the `4 * stored_count` bytes of stage 1's buffer, one little-endian `f32` per
+stored sample, and refuses a buffer of any other length, so a longer buffer is
+not truncated. The stride is derived from the slot count the route was given,
+`rule.step(slots.len())`, which is the frame route's
+`step = max(1, floor(len / sample_target))` over the same values, because the
+caller passes exactly one slot per stored sample. It applies the
+same `v > 0.0 && v.is_finite()` filter on the bit pattern, the same rank
+`min(n - 1, floor(n * upper))` and the same `Scratch` refusal on a scratch that
+cannot hold the next kept value, and it does not apply the modality transform a
+second time, so the two routes return the same window bits for the same frame.
 
 The incumbent rescales in `f64` and stage 1 in `f32`. For a positive slope
 and the zero intercept PS3.3 C.8.9.4 requires of PET, both keep the same

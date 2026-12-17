@@ -220,6 +220,20 @@ weakening of anything CI does. A machine with no adapter resolves tier C, and
 the tests there report that they did not apply and pass, which is D-07's honesty
 rule rather than a gate pretending to have run.
 
+### Independent development on Linux and macOS
+
+Linux and macOS use the same checkout, commands and verification profiles.
+On either host, use `gate --floor` during development and run the equipped
+profile on that host for sprint or release verification. An equipped Linux
+host can produce its own corpus, GPU, browser and comparison evidence and
+finish the same verification and closure workflow. See the
+[developer setup](../docs/DEVELOPER_SETUP.md) for local prerequisites.
+
+Use the capability rules below for platform-native work. F-311 owns Linux
+H.264 and HEVC and the equipped proof for that backend. Until it lands,
+changes that require native video evidence still need a backend-equipped
+host. F-312 owns the Windows native backend and Windows verification port.
+
 ### Equipped viewer verification
 
 For `gate --sprint` and `gate --all`, use an equipped host on Linux or
@@ -259,6 +273,15 @@ The standalone `gate viewer-browser` runs the portable browser scope when
 equipped mode is unset. Ubuntu CI runs `gate viewer-browser-hosted` for the
 CPU scope with verified synthetic fixtures. Both scopes leave native and
 device evidence to the equipped verification.
+
+The tier C stack cine, worker memory and overlay benchmark figures can be
+recorded on equipped Linux or macOS in a foreground browser session. Use
+the [benchmark procedure](../docs/lld/benchmarks.md#stack-view-cine-and-memory-f-301)
+with the same approved Chrome and release modules. Compare against a
+baseline from the same host class and instrument. The standalone paired
+comparison has separate process memory and CPU collectors which currently
+run on macOS. Record capability gaps by name until an equivalent Linux
+collector is verified.
 
 ### Everything runs natively, and there is no container path
 

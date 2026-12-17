@@ -9479,3 +9479,230 @@ challenge for each upload. The registry reported HTTP 202 while processing
 accepted uploads. Version and integrity verification followed publication.
 The post-publication package gate takes a verified registry duplicate through
 the tagged-manifest and wasm build identity checks.
+
+## Development workflow, independent Linux verification
+
+**Notes for future sessions.** The Linux target-workstation handoff exposed a
+Mac-only check in headed tier C stack benchmarks. Equipped Linux and macOS
+now use the same stack driver and keep machine-specific baseline entries.
+The Linux path needs its first equipped recording. F-311 still owns Linux
+native H.264 and HEVC evidence. F-312 owns the Windows port.
+
+## F-322, Dual-view stack cine at DPR 2, completed 2026-12-13
+
+**What was built.** Settled nearest monochrome draws reuse source rows and
+sample colours when the axes are independent. Full draws exchange retained
+buffers. A stack demand shares matching prefetch work and can reuse the idle
+decoder of the displayed image. The candidate producer uses the recorded
+SwiftShader backend for
+coverage and ray arithmetic. The trial measures completed presentations,
+shared step latency, single-image loads, loading indicators and Chrome costs.
+The cycle script runs the checks and reports medians. The full provenance
+scan distributes the same file inventory across three processes.
+
+**HLD sections implemented.** Sections 12, 16 and 26 and decision D3.
+**Deviations.** D-07, D-11 and D-36 apply.
+**Crates / packages modified.** ocelli-render, ocelli-viewport, ocelli-wasm,
+@ocelli/core and tools/bench, plus ocelli-oracle.
+**Tests added.** Compare the fast path with general sampling, exercise stale
+and shared demands, and reject invalid timing, fetch and geometry evidence.
+Verify ordered provenance findings across batches.
+**Fixture provenance.** Synthetic CT and PT stacks with display expectations
+from PS3.3 C.11.2.1. The oracle uses the approved manifest and synthetic views.
+**Verification.** The feature profile, browser stack tests, WASM boundary,
+CPU canvas and oracle passed. Across three runs per case, median rates
+were 29.9 to 30 fps per packaged view and 30 to 30.1 in the trial.
+The worst packaged median p95 was 19.5 ms. Cache pressure peaked at 131072 bytes with zero worker memory
+growth between shows 100 and 200.
+The release candidate comparison produced 133 views. All 74 judged
+views passed and 59 remained unmeasured.
+**Corpus.** Pass.
+**Tier coverage.** The CPU stack route is common to A, B and C. The
+measurements cover the equipped Linux workstation with Chrome 159.
+**LLD updated.** Benchmarks, migration, render graph, comparator, guards
+and public API.
+**User-facing documentation.** README.md and the legacy Cornerstone guide
+describe the trial. The folder viewer controls and help are unchanged.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Use trial 966ff9d8. At DPR 2 the incumbent
+draws at CSS resolution. Use DPR 1 for equal backing dimensions. The
+original cold runs failed the fetch census. Cornerstone retained the
+advantage in startup time, playback CPU and total Chrome RSS.
+
+## F-323, Mask and VOI LUT accepts never relabel a replaced frame, completed 2026-12-16
+
+**What was built.** The render session's mask accept and VOI LUT accept
+attach the mask or table only to the cache entry that answers for the
+displayed frame's content id, columns and rows. Before, both removed
+whatever entry sat under the displayed stack key and reinserted it under
+the displayed content id, so a prefetch that replaced the entry was
+relabelled and a later resident show drew the replacement's samples
+through the displayed frame's mask or table. `keep_voi_lut` also refuses
+unless the adopted payload's index and content match the displayed frame.
+
+**HLD sections implemented.** Sections 8 and 20, cache identity and
+allocation discipline, and section 31 for the resident mask.
+**Deviations.** None.
+**Crates / packages modified.** ocelli-wasm.
+**Tests added.** Ten session tests. A mask accept, a VOI LUT accept, a
+VOI LUT disable, a snapshot restore and a mask disable each leave a
+prefetched replacement under the displayed key alone. A non-square frame
+is charged its own mask, and a same-content entry at another or a
+transposed extent is not charged the displayed frame's mask or table.
+Two direct `keep_voi_lut` calls refuse on content alone and on index
+alone. Nine fail on the pre-fix bodies, and each half of the predicate
+and the guard is shown load-bearing by mutation.
+**Fixture provenance.** No pixel arithmetic. Synthetic 2 by 2 and 2 by 4
+frames with hand-chosen samples, masks and tables, asserting cache
+charges and drawn bytes.
+**Verification.** The feature profile on the final staged tree.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The render session cache is common to tiers A, B and
+C. The tests run the CPU raster, tier C.
+**LLD updated.** Viewport.
+**User-facing documentation.** No change. The defect is internal and
+README.md, the Use book and the More page already describe the restored
+behaviour.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Seven review passes. A sibling defect, a
+same-content same-extent prefetch dropping the resident entry's mask or
+table, predates this story and is F-324.
+
+## F-324, A re-cache keeps a resident frame's mask and table, completed 2026-12-16
+
+**What was built.** `cache_frame` peeks the resident entry under the
+prefetched frame's stack key. When its content id, columns and rows match,
+the new frame takes the entry's mask and VOI LUT table handles before the
+unchanged insert. Before, a same-content same-extent prefetch replaced the
+entry without them, a repeated identical accept was a no-op, and a later
+resident show drew the frame unmasked or through the window.
+`ImageCache<CommittedFrame>::peek` answers residency without a use, and
+`get`, `peek` and `is_resident` share one `committed_answers` predicate. A
+full commit carries nothing over.
+
+**HLD sections implemented.** Sections 8 and 20, cache identity and
+allocation discipline.
+**Deviations.** None.
+**Crates / packages modified.** ocelli-cache, ocelli-wasm and @ocelli/core,
+comments only in the render worker.
+**Tests added.** Session tests that a same-content re-cache keeps the mask,
+the table and the charge, that a disabled mask survives and re-enables,
+that a non-displayed entry keeps its state, that other content keeps
+nothing, that a different-content re-cache reports `Displaced`, that a
+refused re-cache leaves the entry resident and reports only `Refused`,
+that the display is untouched, and that a same-content full commit with an
+omitted mask or table carries neither. Two cache tests pin `peek`. Each
+half of the match and the commit-path carry are shown load-bearing by
+mutation.
+**Fixture provenance.** No pixel arithmetic. Synthetic 2 by 2 frames with
+hand-chosen samples, masks and tables, asserting cache charges, events
+and drawn bytes.
+**Verification.** The feature profile on the final staged tree.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The render session cache is common to tiers A, B and
+C. The tests run the CPU raster, tier C.
+**LLD updated.** Cache, public API and viewport.
+**User-facing documentation.** No change. The shipped stack worker repairs
+the state from its kept wires and the folder viewer never prefetches, so no
+drawn bytes change today. On a stack that lists one frame twice the cache
+pressure now counts the kept mask and table, and so does a `setStack` that
+keeps a resident frame's URL and frame, whose next prefetch re-caches it.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Two shipped routes reach a same-content
+re-cache. A stack that lists the same URL and frame twice maps both indices
+to one `FrameKey`, and a `setStack` that keeps a URL and frame keeps the
+cache entry, so the next prefetch of that index re-caches it.
+
+## F-325, Promote the F-322 CPU experiments, completed 2026-12-16
+
+**What was built.** The CPU raster keeps its value table and geometry across
+draws, keyed by `TableIdentity` and `GeometryKey`, and the linear path keeps
+its footprints and a per-draw corner memo. The canvas present path writes a
+transient view over wasm memory each frame instead of copying into a held
+`ImageData`. Decode takes fast paths for staging, unpack and modality, and
+the automatic window counts a histogram where the fast subset allows. A
+resident show adopts the cache entry's shared sample handle instead of
+copying. The decode worker hands exact 16-bit samples to the render worker
+as a u16 wire, and a cold u16 commit shares one handle with its cache entry
+without filling an f32 plane. F-324's re-cache carry covers the u16 prefetch
+path too. The stock stack decode pool, with no `decodeWorker` factory and no
+explicit `decodeWorkers` count, starts the slots after slot 0 on their
+first dispatch, a show or a prefetch, so a later slot whose construction
+throws answers `aborted` and the next dispatch retries. `OcelliStackView` keys its stack and display per render
+from caches, so an unchanged prop costs no serialisation. Onepost, wasm SIMD,
+bulk slot reuse and a GPU tier row were tried and left out.
+
+**HLD sections implemented.** Sections 16, 18, 20 and 26 and decisions D3,
+D4 and D5.
+**Deviations.** D-40, the per-frame transient view, and D-41, the one-time
+first-use reservations of the preset table, the corner memo and the geometry,
+are new. D-07, D-11, D-36 and D-39 apply unchanged.
+**Crates / packages modified.** ocelli-core (`Stored::as_le_bytes` and the
+`bytemuck` dependency), ocelli-dicom (the `PrimitiveValue` re-export),
+ocelli-render, ocelli-pixel, ocelli-cache, ocelli-viewport, ocelli-wasm,
+@ocelli/core, @ocelli/react and tools/bench.
+**Tests added.** Cache identity tests for every input that changes the
+table or the geometry, an exhaustive `floor_fraction` check over every f32
+pattern, exhaustive 16-bit unpack checks, histogram and percentile window
+equivalence over random frames, a decoded-sample digest, u16 commit and
+re-cache tests against the f32 route, a stale-plane guard, resident handle
+tests, and worker and bulk tests for the u16 wire. Mutation proofs are
+recorded in the plan's per-area records and in the tests named beside each
+change.
+**Fixture provenance.** No new pixel arithmetic is introduced, so each fast
+path is compared with the general route it replaces, on synthetic, exhaustive
+and random inputs, and those routes keep their existing PS3.3 C.11.1 and
+C.11.2 fixtures. A few new fixtures hand-compute that existing arithmetic,
+for example `the_trial_pt_slice_agrees` (16,368 kept, rank 16,286, width 994,
+centre 497) and the histogram route's left-out and negative-zero cases.
+**Verification.** The feature profile is recorded by the completion gate on
+the final staged tree, with the ten stack modes, the boundary suite and
+`cpu-canvas.mjs`.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The raster and decode changes are tier C. The packaged
+stack view draws the CPU raster on every tier, D-36, so the gain applies on
+A and B as well. The GPU routes are unchanged.
+**LLD updated.** Cache, render graph, pixel pipeline, viewport, public API,
+TypeScript packaging, build targets, feature availability and benchmarks.
+**User-facing documentation.** README.md's cine paragraph cites the
+2026-12-16 matched batch. The Use book's `auto_window` sentence
+(`examples/folder-viewer/src/use.html:797`) now says the window is the one a
+pool of one image would give, through the histogram route when the frame
+admits it. The More page is unchanged because its CPU and tier sentences are
+still true.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** The matched batch recorded 27.8 against 32.7
+CPU ms per image at DPR 1 CT/CT and 34.1 against 36.6 at DPR 2, with the
+incumbent at about 19.7. Each render worker still uses about 8 percent of a
+core after playback stops, cause unknown, left for the next tuning round.
+
+## F-327, Publish the stack playback patch, completed 2026-12-17
+
+**What was built.** Released the matching 0.1.1 WASM, Core and React packages
+to npm at commit `4f75d86f36d31d1208815ec8d159b0e016b90203`. The patch carries the Linux stack playback gains
+and the resident mask and VOI LUT fixes. The release notes state the benchmark
+conditions and the judged image comparison bound.
+**HLD sections implemented.** Sections 1 and 27.2 and decision D14.
+**Deviations.** D-04, D-37, D-38, D-40 and D-41 apply.
+**Crates / packages modified.** Rust workspace and public npm versions,
+release notes, package dependencies and consumer install examples.
+**Tests added.** Existing controls were repaired to isolate the LUT clone
+count, wait for the exact restored browser bitmap and exercise stale and
+honest build IDs at the workspace version.
+**Fixture provenance.** No pixel arithmetic was added. The verification
+used the approved oracle corpus and its declared fixtures.
+**Verification.** All 37 equipped gates and 74 judged views passed. The
+cold WASM build matched both packaged modules. npm served each approved
+tarball at 0.1.1 with matching integrity. The [GitHub release](https://github.com/tensorbee/ocelli/releases/tag/v0.1.1)
+names the verified candidate and its body matches the rendered notes.
+**Corpus.** Pass. The manifest verified 145 files.
+**Tier coverage.** The same public packages carry tier A, B and C. The
+equipped Mac verification included native video for the private viewer.
+**LLD updated.** Existing benchmark and release documentation supplies the
+measurements and release procedure.
+**User-facing documentation.** The changelog, README and Use book describe
+the patch and the matching package versions.
+**Deviations from the design plan.** None.
+**Notes for future sessions.** Final publication followed verification of
+the exact release commit. The sprint closure uses the post-publication
+ledger tree and its own verification evidence.

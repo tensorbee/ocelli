@@ -9139,6 +9139,111 @@ mod tests {
             }
             Ok(())
         }
+
+        /// The same 3 by 2 extent as [`FIXTURE`], every sample an exact `u16`
+        /// in 0 to 255, so the same frame admits the compact commit and the
+        /// point answer's raw triples are unchanged integers.
+        const U16_FIXTURE: [u16; 18] = [
+            10, 20, 30, 20, 40, 50, 30, 60, 9, 40, 80, 12, 50, 100, 15, 60, 120, 18,
+        ];
+
+        /// Commit one 3 by 2 wire under `index`: the `f32` form through
+        /// `commit_selected_frame`, the compact form through
+        /// `commit_cached_frame_u16`.
+        fn commit_fixture_wire(
+            session: &mut crate::session::Session,
+            bytes: &[u8],
+            index: u32,
+            epoch: u32,
+            compact: bool,
+            content: u64,
+        ) {
+            let len = u32::try_from(bytes.len()).unwrap_or(0);
+            let address = session.alloc(len);
+            assert_ne!(address, 0, "the slot is free for the commit");
+            if let Some(slot) = session.bulk_mut(address) {
+                slot.copy_from_slice(bytes);
+            }
+            let ticket = session.bulk_ticket();
+            let meta = crate::FrameMeta {
+                viewport: u32::from(VIEWPORT),
+                columns: 3,
+                rows: 2,
+                generation: 0,
+            };
+            let committed = if compact {
+                session.commit_cached_frame_u16(ticket, len, meta, index, epoch, content)
+            } else {
+                session.commit_selected_frame(ticket, len, meta, index, epoch)
+            };
+            assert_eq!(
+                committed,
+                Ok(()),
+                "the fixture commits under the accepted stack"
+            );
+        }
+
+        /// A cold u16 commit answers the point query exactly as the f32 commit
+        /// of the same values does.
+        ///
+        /// The adapter's context borrows `Session::stored_samples`, so the
+        /// compact handle is materialized on this path. The whole readback is
+        /// compared, the echoed identity and the raw RGB bits included, and
+        /// the answer is the fixture's own triple at column 1, row 0.
+        #[test]
+        fn a_cold_u16_commit_answers_the_point_query_as_the_f32_commit() -> Result<(), &'static str>
+        {
+            let mut answers: Vec<Vec<u8>> = Vec::new();
+            for compact in [false, true] {
+                let mut session = match crate::session::Session::open_video(VIEWPORT) {
+                    Ok(session) => session,
+                    Err(_) => unreachable!("the video owner opens"),
+                };
+                assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+                assert_eq!(session.set_frame_budget(1 << 20), 1);
+                let epoch = match configure_stack_of(&mut session, 6) {
+                    Ok(epoch) => epoch,
+                    Err(error) => unreachable!("the stack installs: {error:?}"),
+                };
+                scroll_to(&mut session, VISIBLE);
+                let mut wire = Vec::new();
+                for word in U16_FIXTURE {
+                    if compact {
+                        wire.extend_from_slice(&word.to_le_bytes());
+                    } else {
+                        wire.extend_from_slice(&f32::from(word).to_le_bytes());
+                    }
+                }
+                let content = if compact { 0xb2 } else { 0xa1 };
+                commit_fixture_wire(&mut session, &wire, VISIBLE, epoch, compact, content);
+                let packet = point_wire(REQUEST_ID, epoch, VISIBLE, REVISION, 1, 0);
+                let ticket = post_packet(&mut session, &packet);
+                answers.push(video_query_readback(
+                    &mut session,
+                    VideoQuerySource::Epoch(epoch),
+                    &Cell::new(7_u64),
+                    ticket,
+                    u32::try_from(packet.len()).unwrap_or(0),
+                ));
+            }
+            let (f32_bytes, u16_bytes) = match answers.as_slice() {
+                [first, second] => (first, second),
+                _ => return Err("both arms answer"),
+            };
+            if f32_bytes != u16_bytes {
+                return Err("the compact commit's point answer is not the f32 commit's");
+            }
+            let at = 12_usize;
+            if u32_at(f32_bytes, at + 16) != Some(1) {
+                return Err("the point row is not ok");
+            }
+            for (index, want) in [20.0_f32, 40.0, 50.0].iter().enumerate() {
+                if f32_bits_at(f32_bytes, at + 48 + index * 4) != Some(want.to_bits()) {
+                    return Err("a raw rgb sample is not the exact expected f32 bits");
+                }
+            }
+            Ok(())
+        }
     }
 }
 

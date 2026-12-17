@@ -23,6 +23,8 @@ const ASPECT = 2048;
 const FACTS = 4096;
 const VOI = 8192;
 const SAMPLE = 16384;
+/** The u16 wire's own buffer, apart from the f32 samples as in the module. */
+const SAMPLE_U16 = 32768;
 const COLUMNS = 4;
 const ROWS = 3;
 const SAMPLE_BYTES = COLUMNS * ROWS * 4;
@@ -33,6 +35,16 @@ const FETCH_CAP = 64 * 1024 * 1024;
 interface FakeOptions {
   /** Every decode writes a VOI LUT item and code 5. */
   voiLut?: boolean;
+  /**
+   * F-325. Every decode also writes an all-exact u16 wire of half the f32
+   * length and reports it, so the frame travels as words.
+   */
+  u16?: boolean;
+  /**
+   * F-325. A reported u16 length that is not half the f32 length, so the
+   * decode worker's cross-check refuses it and the frame travels as f32.
+   */
+  u16Len?: number;
   /** `decode_staged` traps on this call number, 1-based. */
   trapOnDecode?: number;
   /**
@@ -127,6 +139,11 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
       if (refusal !== undefined) throw refusal;
       const samples = new Float32Array(memory.buffer, SAMPLE, COLUMNS * ROWS);
       for (let i = 0; i < samples.length; i += 1) samples[i] = frame * 100 + i;
+      if (options.u16 === true) {
+        // F-325. The same samples as words, the compact form.
+        const words = new Uint16Array(memory.buffer, SAMPLE_U16, COLUMNS * ROWS);
+        for (let i = 0; i < words.length; i += 1) words[i] = (frame * 100 + i) % 65_536;
+      }
       writeFacts(memory, frame, staged.frames, options.voiLut === true);
       voiLen = 0;
       if (options.voiLut === true) {
@@ -154,6 +171,8 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
       return rule <= 1 && pt <= 1 ? 1 : 0;
     },
     sample_ptr: () => SAMPLE,
+    sample_u16_ptr: () => (options.u16 === true ? SAMPLE_U16 : 0),
+    sample_bytes_u16: () => (options.u16 === true ? (options.u16Len ?? SAMPLE_BYTES / 2) : 0),
     facts_ptr: () => FACTS,
     mask_ptr: () => 0,
     mask_len: () => 0,
@@ -183,6 +202,7 @@ interface PortFrame {
   epoch: number;
   buffer: ArrayBuffer;
   meta: { frame: number; bytes: number };
+  sampleFormat?: string;
   facts: ArrayBuffer;
   aspect: { rowStep: number; columnStep: number };
   voiLut?: ArrayBuffer;
@@ -317,6 +337,28 @@ describe("F-299 AC8, a frame of a Part 10 file by URL", () => {
     expect((await reply(4)).ok).toBe(true);
     expect(fetched.count()).toBe(1);
     expect(fake.calls.filter((name) => name === "release_body")).toHaveLength(0);
+  });
+
+  it("reads a second, shorter body through the same scratch without the first body's length", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake);
+    const frames = connect(send, 1);
+    // The first body is longer than the second, so a scratch returned whole
+    // rather than sliced to the read length would carry the first body's tail.
+    const fetched = fetchStub(async (url) =>
+      url === URL_A ? new Response(part10("2.25.30", 12)) : new Response(part10("2.25.4", 1)),
+    );
+
+    send(fetchMessage(1, 1, URL_A, 0));
+    expect((await reply(1)).ok).toBe(true);
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    send(fetchMessage(2, 1, URL_B, 0));
+    expect((await reply(2)).ok).toBe(true);
+    await vi.waitFor(() => expect(frames).toHaveLength(2));
+    expect(fetched.count()).toBe(2);
+    expect(frames[1]?.meta.frame).toBe(0);
+    expect(readFrameFacts(frames[1]?.facts as ArrayBuffer)?.frames).toBe(1);
+    expect(firstSample(frames[1] as PortFrame)).toBe(0);
   });
 
   it("sends the start message's fetch options and stages with the file's own identity", async () => {
@@ -724,5 +766,143 @@ describe("F-300 review pass 1, DP1 and DP3, a body belongs to its port and reque
     expect(fetched.count()).toBe(0);
     expect(port1).toHaveLength(0);
     expect(replies.some((r) => r.id === 1 && r.ok === true)).toBe(false);
+  });
+});
+
+/**
+ * F-325. An all-exact frame's wire.
+ *
+ * The decode proves the admission in the same call that writes the samples,
+ * and this worker sends the u16 words with `sampleFormat` naming them and
+ * `meta.bytes` their own length. The facts record keeps the f32 length the
+ * decode returned, so the render worker can check the word count against
+ * the extent. A frame whose decode reports no u16 wire travels as f32 and
+ * says so.
+ */
+describe("F-325, an all-exact frame travels as u16 words", () => {
+  it("posts half the f32 wire, named u16, with the facts length unchanged", async () => {
+    const fake = fakeDecode({ u16: true });
+    const send = await boot(fake);
+    const frames = connect(send, 1);
+    fetchStub(async () => new Response(part10("2.25.3", 1)));
+    send(fetchMessage(1, 1, URL_A, 0));
+    expect((await reply(1)).ok).toBe(true);
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    const frame = frames[0] as PortFrame;
+    expect(frame.sampleFormat).toBe("u16");
+    expect(frame.meta.bytes).toBe(SAMPLE_BYTES / 2);
+    expect(frame.buffer.byteLength).toBe(SAMPLE_BYTES / 2);
+    const words = new Uint16Array(frame.buffer);
+    expect(Array.from(words.slice(0, 3))).toEqual([0, 1, 2]);
+    // The facts still name the extent, which is what the render worker
+    // checks the word count against: two words per pixel.
+    const facts = readFrameFacts(frame.facts);
+    expect(facts?.columns).toBe(COLUMNS);
+    expect(facts?.rows).toBe(ROWS);
+    expect(frame.meta.bytes).toBe(COLUMNS * ROWS * 2);
+  });
+
+  it("posts the f32 wire, named f32, when the decode reports no u16 wire", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake);
+    const frames = connect(send, 1);
+    fetchStub(async () => new Response(part10("2.25.3", 1)));
+    send(fetchMessage(1, 1, URL_A, 0));
+    expect((await reply(1)).ok).toBe(true);
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    const frame = frames[0] as PortFrame;
+    expect(frame.sampleFormat).toBe("f32");
+    expect(frame.meta.bytes).toBe(SAMPLE_BYTES);
+    expect(frame.buffer.byteLength).toBe(SAMPLE_BYTES);
+    expect(firstSample(frame)).toBe(0);
+  });
+
+  it("falls back to the f32 wire when the reported u16 length is not half the f32 one", async () => {
+    // 26 bytes is even, so the parity rule passes, but it is not the 24
+    // bytes of half the f32 wire. A u16 wire of that length would be
+    // refused by the render worker's own rule, so the decode worker sends
+    // the f32 samples instead.
+    const fake = fakeDecode({ u16: true, u16Len: SAMPLE_BYTES / 2 + 2 });
+    const send = await boot(fake);
+    const frames = connect(send, 1);
+    fetchStub(async () => new Response(part10("2.25.3", 1)));
+    send(fetchMessage(1, 1, URL_A, 0));
+    expect((await reply(1)).ok).toBe(true);
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    const frame = frames[0] as PortFrame;
+    expect(frame.sampleFormat).toBe("f32");
+    expect(frame.meta.bytes).toBe(SAMPLE_BYTES);
+    expect(frame.buffer.byteLength).toBe(SAMPLE_BYTES);
+  });
+});
+
+describe("F-325, the body read scratch", () => {
+  it("is dropped with the body, so a release keeps no copy of the largest body read", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake);
+    connect(send, 1);
+    const big = part10(`2.25.9${"9".repeat(4096)}`, 1);
+    const small = part10("2.25.8", 1);
+    fetchStub(async (url) => new Response(url === URL_A ? big : small));
+    // The scratch is the only Uint8Array the read slices from offset 0 to the
+    // body's length, so each such slice reports the scratch's own size.
+    const scratchSizes: number[] = [];
+    const subarray = Uint8Array.prototype.subarray;
+    vi.spyOn(Uint8Array.prototype, "subarray").mockImplementation(function (
+      this: Uint8Array,
+      begin?: number,
+      end?: number,
+    ) {
+      if (begin === 0 && end === small.byteLength) scratchSizes.push(this.byteLength);
+      return subarray.call(this, begin, end);
+    });
+
+    try {
+      send(fetchMessage(1, 1, URL_A, 0));
+      expect((await reply(1)).ok).toBe(true);
+      // Tagged with the one port served, so the body goes with that port.
+      send({ kind: "release", id: 2, portId: 1 });
+      expect((await reply(2, "released")).released).toBe(true);
+      send(fetchMessage(3, 1, URL_B, 0));
+      expect((await reply(3)).ok).toBe(true);
+
+      expect(scratchSizes.length).toBeGreaterThan(0);
+      for (const size of scratchSizes) expect(size).toBe(small.byteLength);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("is dropped by a purge even when a refused stage left nothing to release", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake);
+    connect(send, 1);
+    // Not a Part 10 body, so the stage refuses it and nothing stays staged.
+    const big = new TextEncoder().encode(`NOT|${"9".repeat(4096)}|1`).slice().buffer;
+    const small = part10("2.25.8", 1);
+    fetchStub(async (url) => new Response(url === URL_A ? big : small));
+    const scratchSizes: number[] = [];
+    const subarray = Uint8Array.prototype.subarray;
+    vi.spyOn(Uint8Array.prototype, "subarray").mockImplementation(function (
+      this: Uint8Array,
+      begin?: number,
+      end?: number,
+    ) {
+      if (begin === 0 && end === small.byteLength) scratchSizes.push(this.byteLength);
+      return subarray.call(this, begin, end);
+    });
+    try {
+      send(fetchMessage(1, 1, URL_A, 0));
+      await vi.waitFor(() => expect(replies.some((r) => r.id === 1)).toBe(true));
+      send({ kind: "release", id: 2 });
+      expect((await reply(2, "released")).released).toBe(false);
+      send(fetchMessage(3, 1, URL_B, 0));
+      expect((await reply(3)).ok).toBe(true);
+
+      expect(scratchSizes.length).toBeGreaterThan(0);
+      for (const size of scratchSizes) expect(size).toBe(small.byteLength);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

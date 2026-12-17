@@ -975,6 +975,12 @@ fn fit_anisotropic_spacing_shift_flip_quarter_turn_and_zoom() {
     assert_grey_near(&frame, 1, 10);
     assert_grey_near(&frame, 2, 20);
     assert_eq!(rgba_at(&frame, 3), [0, 0, 0, 255]);
+    // The second target row maps to source row 1, so the row-reuse condition
+    // must not copy the first row's bytes.
+    assert_eq!(rgba_at(&frame, 4), [0, 0, 0, 255]);
+    assert_grey_near(&frame, 5, 30);
+    assert_grey_near(&frame, 6, 40);
+    assert_eq!(rgba_at(&frame, 7), [0, 0, 0, 255]);
 
     let mut spacing = View::new();
     spacing.set_spacing(2.0, 1.0);
@@ -2168,4 +2174,138 @@ fn converted_idle_still_refuses_unreserved_growth_and_draws_linear_from_the_colo
             .is_ok()
     );
     assert_eq!(raster.allocations(), allocations);
+}
+
+#[test]
+fn fitted_nearest_repeats_the_right_texel_at_device_scale() {
+    // PS3.3 C.11.2.1.3.2 LINEAR_EXACT with centre 127.5, width 255
+    // leaves each byte unchanged. A two by two plane fitted to 2 or 8
+    // CSS pixels at DPR 2 covers 2 or 8 device pixels per source edge.
+    let samples = stored(&[0.0, 42.0, 159.0, 255.0]);
+    for factor in [2_u32, 8] {
+        let width = f64::from(factor);
+        let mut view = View::new();
+        view.fit(width, width, 2, 2);
+        let mut raster = require_raster(width, width, 2.0);
+        let frame = draw(&mut raster, &view, &passthrough(), &samples, [2, 2]);
+        let side = usize::try_from(factor).unwrap_or_default();
+        for (i, pixel) in frame.chunks_exact(4).enumerate() {
+            let left = i % (2 * side) < side;
+            let top = i < 2 * side * side;
+            let byte = match (top, left) {
+                (true, true) => 0,
+                (true, false) => 42,
+                (false, true) => 159,
+                (false, false) => 255,
+            };
+            assert_eq!(pixel, [byte, byte, byte, 255]);
+        }
+    }
+}
+
+#[test]
+fn expanded_mono_matches_full_sampling_across_source_and_display_changes() {
+    // Compare the settled blocks to a full-resolution interaction, which
+    // uses the per-device-pixel inverse map and never expands rows.
+    let mut raster = require_raster(4.0, 2.0, 2.0);
+    let mut view = View::new();
+    view.fit(4.0, 2.0, 4, 2);
+    let mut display = passthrough();
+    let samples = stored(&[0.0, 42.0, 42.75, 42.0, -42.0, 255.0, 4095.0, 4096.0]);
+    let grid = RasterGrid {
+        source: [4, 2],
+        target: [8, 4],
+    };
+    for step in 0..4 {
+        match step {
+            1 => assert!(display.set_invert(true).is_ok()),
+            2 => assert!(view.set_pan(Pt::<Canvas>::new(0.5, 0.0, 0.0)).is_ok()),
+            3 => view.fit(4.0, 2.0, 4, 2),
+            _ => {}
+        }
+        raster.invalidate();
+        let actual = draw(&mut raster, &view, &display, &samples, grid.source);
+        let mut expected = [0; 128];
+        let general = raster.raster_into(
+            &view,
+            &display,
+            &samples,
+            grid,
+            RasterQuality::Interacting,
+            &mut expected,
+        );
+        assert!(general.is_ok_and(|result| result.wrote));
+        assert_eq!(actual, expected, "display step {step}");
+    }
+}
+
+/// A reduced interaction frame samples through the device extent, not the
+/// reduced target, F-325. The cached nearest geometry is built only for a
+/// settled draw, and this pins the reduced draw against the per-pixel
+/// reference so a geometry built for a reduced target cannot pass unseen.
+#[test]
+fn a_reduced_interacting_nearest_draw_matches_the_per_pixel_reference() {
+    let mut raster = require_raster(8.0, 8.0, 1.0);
+    let mut view = View::new();
+    view.fit(8.0, 8.0, 8, 8);
+    let display = passthrough();
+    let values: Vec<f32> = (0..64_u8).map(|i| f32::from(i) * 4.0).collect();
+    let samples = stored(&values);
+    let source = [8, 8];
+    let target = [4, 4];
+    let mut out = [0_u8; 64];
+    let drawn = raster.raster_into(
+        &view,
+        &display,
+        &samples,
+        RasterGrid { source, target },
+        RasterQuality::Interacting,
+        &mut out,
+    );
+    assert!(drawn.is_ok_and(|result| result.wrote));
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            let expected = raster.display_at(&view, &display, &samples, source, target, [x, y]);
+            let Ok(Some(expected)) = expected else {
+                unreachable!("every reduced pixel lands inside the fitted image");
+            };
+            let at = usize::try_from(y * 4 + x).unwrap_or(usize::MAX);
+            let red = out.get(at * 4).copied().unwrap_or(u8::MAX);
+            assert!(
+                (f32::from(red) - expected.round()).abs() == 0.0,
+                "pixel {x},{y} drew {red}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_partial_second_tile_matches_general_sampling_with_anisotropic_spacing() {
+    let mut raster = require_raster(1027.0, 7.0, 1.0);
+    let mut view = View::new();
+    view.set_spacing(2.0, 1.0);
+    view.fit(1027.0, 7.0, 513, 5);
+    view.set_zoom(Zoom::new(1.125));
+    assert!(view.set_pan(Pt::<Canvas>::new(0.375, -0.25, 0.0)).is_ok());
+    let display = passthrough();
+    let samples: Vec<_> = (0..2565_u16).map(|i| Stored(f32::from(i % 256))).collect();
+    let grid = RasterGrid {
+        source: [513, 5],
+        target: [1027, 7],
+    };
+    let actual = draw(&mut raster, &view, &display, &samples, grid.source);
+    let mut expected = vec![0; actual.len()];
+    assert!(
+        raster
+            .raster_into(
+                &view,
+                &display,
+                &samples,
+                grid,
+                RasterQuality::Interacting,
+                &mut expected
+            )
+            .is_ok_and(|r| r.wrote)
+    );
+    assert_eq!(actual, expected);
 }

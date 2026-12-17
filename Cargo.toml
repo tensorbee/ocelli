@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # HLD section 15.2 gives 1.85, the dicom-rs MSRV floor. We pin 1.97.1, which
 # is above that floor so the floor is still satisfied. Recorded as D-01 in
@@ -243,6 +243,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Per-package optimisation level for the hot render and decode crates, inside
+# the recorded wasm size ceilings.
+[profile.release.package.ocelli-render]
+opt-level = "s"
+
+[profile.release.package.ocelli-pixel]
+opt-level = 3
 
 # F-259: one graph-wide identity per patched reconstruction dependency.
 [patch.crates-io]

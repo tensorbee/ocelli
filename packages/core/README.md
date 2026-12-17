@@ -124,9 +124,20 @@ your own origin and name them when you open the page's one decode pool:
 - `modules.render` is the URL of `@ocelli/wasm`'s `dist/ocelli_wasm.js`.
 - `modules.decode` is the URL of `@ocelli/wasm`'s `dist/decode/ocelli_wasm.js`.
 
-`openStackDecodePool(owner, { modules })` starts between 1 and 4 decode
+Both URLs must come from the `@ocelli/wasm` version this `@ocelli/core`
+depends on. A module from another version is unsupported. No version is
+checked, only the exports a worker calls: an older decode module lacks
+`sample_bytes_u16` and refuses every frame, and an older render module lacks
+`commit_cached_frame_u16` and refuses the u16 frames. A `decodeWorker` or
+`renderWorker` factory you supply must likewise come from the same
+`@ocelli/core` build.
+
+`openStackDecodePool(owner, { modules })` holds between 1 and 4 decode
 workers, by default as many as `navigator.hardwareConcurrency` reports, up
-to 4. Every option is checked before a worker starts, and an unknown option
+to 4. With no `decodeWorker` factory and no `decodeWorkers` count, it starts
+the first worker at open and each other one on its first fetch, so a worker
+that fails to start answers that fetch `aborted` and the next fetch tries
+again. Every option is checked before a worker starts, and an unknown option
 throws. One owner holds one pool. `close()` stops the decode workers.
 
 `defaultWindow` chooses the window for a frame that stores no window
@@ -162,7 +173,8 @@ view.prefetch([1, 2, 3, 4]);
 
 `show(index)` resolves `shown`, `superseded` when a newer call replaced it,
 or `refused` with a code. `prefetch` keeps frames ready without drawing
-them. `setDisplay` takes the window, invert, zoom and pan you want, and the
+them. A frame larger than the view's `frameBudgetBytes` is not kept, and a
+budget of 0 turns prefetch off. `setDisplay` takes the window, invert, zoom and pan you want, and the
 view copies it, so you can keep and change your own object. A `null`
 window uses each frame's own window. A frame with its own VOI LUT keeps it,
 and a window you set on that frame raises an `error` event on the element

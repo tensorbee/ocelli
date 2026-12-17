@@ -2517,10 +2517,12 @@ fn saturating_u64(value: f64) -> u64 {
     }
 }
 
+/// The bound canvas, its 2d context and the device extent it was bound at.
+///
+/// Nothing frame-sized is retained here. The presented bytes stay in the
+/// session, and each blit builds its own `ImageData` over them and drops it.
 struct Publication {
     context: OffscreenCanvasRenderingContext2d,
-    image: ImageData,
-    pixels: Uint8ClampedArray,
     extent: [u32; 2],
 }
 
@@ -2632,8 +2634,9 @@ pub fn bind_cpu_canvas(
 /// The session accepts or refuses the request before the bitmap changes. An
 /// unchanged device extent does not assign canvas width or height, because
 /// that assignment clears the displayed frame even when the numbers match.
-/// A changed extent replaces the retained image after settlement is
-/// invalidated. The result is 1 when the bitmap was re-sized and 0 when the
+/// A changed extent clears the bitmap through that assignment after
+/// settlement is invalidated, and the session resizes its own presented
+/// buffer. The result is 1 when the bitmap was re-sized and 0 when the
 /// extent was unchanged, so the video worker can republish the remembered
 /// route over a bitmap the resize itself cleared, D7.
 #[wasm_bindgen(js_name = resizeCpuCanvas)]
@@ -2658,7 +2661,8 @@ pub fn resize_cpu_canvas(css_width: f64, css_height: f64, dpr: f64) -> Result<u3
     Ok(1)
 }
 
-/// Draw the committed monochrome frame into the retained image, blit it, then publish kind 6.
+/// Draw the committed monochrome frame, blit the presented bytes, then
+/// publish kind 6.
 ///
 /// A draw that writes nothing does not blit and does not publish. Settlement
 /// stays open until `putImageData` returns, so a failed blit can be retried.
@@ -2668,15 +2672,16 @@ pub fn publish_cpu_canvas() -> Result<(), String> {
     publish_after(stage_committed, true).map(|_| ())
 }
 
-/// Clear the bound canvas to transparent black and drop the retained image
-/// and the committed frame, so a resize or a settle republishes nothing.
-/// F-301.
+/// Clear the bound canvas to transparent black and drop the committed frame,
+/// so a resize or a settle republishes nothing. F-301.
 ///
 /// The session drops its committed samples through
-/// `Session::clear_cpu_source`, the retained image is zeroed, and the bound
-/// context clears its whole bitmap with one `clearRect`. The canvas `width`
-/// and `height` are never assigned. The frame cache is not touched: the
-/// caller releases its series.
+/// `Session::clear_cpu_source`, and the bound context clears its whole
+/// bitmap with one `clearRect`. The canvas `width` and `height` are never
+/// assigned. There is no retained image to zero: every blit builds its
+/// `ImageData` over the presented frame immediately before it, so nothing
+/// survives a clear. The frame cache is not touched: the caller releases
+/// its series.
 ///
 /// # Errors
 ///
@@ -2695,7 +2700,6 @@ pub fn clear_cpu_canvas() -> Result<(), String> {
         let Some(publication) = slot.publication.as_ref() else {
             return Err("no cpu canvas is bound".to_owned());
         };
-        let _zeroed = publication.pixels.fill(0, 0, publication.pixels.length());
         publication.context.clear_rect(
             0.0,
             0.0,
@@ -2823,7 +2827,6 @@ fn publish_after(
         Some(Err(error)) => return Err(error),
         None => return Err("session is busy".to_owned()),
     };
-    blit_retained()?;
     match with_session(|session| {
         if accept {
             accept_staged(session, &staged)
@@ -2868,7 +2871,7 @@ fn canvas_is_bound() -> Result<(), String> {
     })
 }
 
-/// True when the displayed bitmap and the retained image already have `device`.
+/// True when the displayed bitmap and the bound extent already have `device`.
 ///
 /// Skipping the width and height assignment is what keeps a repeated resize
 /// from clearing a settled frame.
@@ -2919,28 +2922,7 @@ fn retain_publication(canvas: &OffscreenCanvas, extent: [u32; 2]) -> Result<Publ
     let context: OffscreenCanvasRenderingContext2d = context_value
         .dyn_into()
         .map_err(|_| "cpu canvas context is not an OffscreenCanvas 2d context".to_owned())?;
-    let image = ImageData::new_with_sw(extent[0], extent[1]).map_err(js_error)?;
-    let pixels = live_pixels(&image)?;
-    let bytes = extent[0]
-        .checked_mul(extent[1])
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "cpu canvas extent overflows".to_owned())?;
-    if pixels.length() != bytes {
-        return Err("retained image length disagrees with the device extent".to_owned());
-    }
-    Ok(Publication {
-        context,
-        image,
-        pixels,
-        extent,
-    })
-}
-
-fn live_pixels(image: &ImageData) -> Result<Uint8ClampedArray, String> {
-    let value = Reflect::get(image.as_ref(), &JsValue::from_str("data")).map_err(js_error)?;
-    value
-        .dyn_into()
-        .map_err(|_| "cpu image data is not a clamped array".to_owned())
+    Ok(Publication { context, extent })
 }
 
 fn stage_committed(session: &mut crate::session::Session) -> Result<Option<StagedFrame>, String> {
@@ -2997,19 +2979,50 @@ fn stage_drawn(
     session
         .defer_cpu_presentation()
         .map_err(|error| error.to_string())?;
-    copy_presented(session)?;
+    blit_presented(session)?;
     Ok(Some(StagedFrame {
         extent: drawn.extent,
         generation: drawn.generation,
     }))
 }
 
-fn copy_presented(session: &crate::session::Session) -> Result<(), String> {
-    let device = session.cpu_device().map_err(|error| error.to_string())?;
+/// Blit the presented frame without copying it first.
+///
+/// The `ImageData` is built over a `Uint8ClampedArray` view of the presented
+/// frame's own bytes in WebAssembly linear memory, used for one
+/// `putImageData`, and dropped. It is never retained: the only
+/// `putImageData` in this module runs here, immediately after the draw, so
+/// nothing can re-blit a frame the buffer no longer holds.
+///
+/// The view is rebuilt from the current `WebAssembly.Memory.buffer` on every
+/// call, never cached, because a memory growth detaches the previous buffer.
+/// The draw and the defer have already returned, and nothing on the Rust
+/// side allocates between reading the frame's address and the blit, so the
+/// buffer cannot grow in between and the view cannot detach.
+///
+/// The `Uint8ClampedArray` constructor with a buffer, an offset and a length
+/// is a view, not a copy. `js_sys::Uint8ClampedArray::view` would be the
+/// other way to make one and is `unsafe`, which this crate forbids outside
+/// `ring.rs` and `cast.rs`, so the safe constructor is the one used here.
+fn blit_presented(session: &crate::session::Session) -> Result<(), String> {
+    let extent = session.cpu_device().map_err(|error| error.to_string())?;
     let frame = session.presented_frame();
-    let Ok(len) = u32::try_from(frame.len()) else {
-        return Err("cpu frame does not fit in the retained image".to_owned());
-    };
+    let expected = extent[0]
+        .checked_mul(extent[1])
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "cpu canvas extent overflows".to_owned())?;
+    if usize::try_from(expected).ok() != Some(frame.len()) {
+        return Err("cpu frame length disagrees with the device extent".to_owned());
+    }
+    let len = u32::try_from(frame.len())
+        .map_err(|_| "cpu frame does not fit the image data".to_owned())?;
+    let offset = u32::try_from(frame.as_ptr().addr())
+        .map_err(|_| "cpu frame address does not fit a memory offset".to_owned())?;
+    let buffer =
+        Reflect::get(&wasm_bindgen::memory(), &JsValue::from_str("buffer")).map_err(js_error)?;
+    let view = Uint8ClampedArray::new_with_byte_offset_and_length(&buffer, offset, len);
+    let image = ImageData::new_with_js_u8_clamped_array_and_sh(&view, extent[0], extent[1])
+        .map_err(js_error)?;
     CPU_CANVAS.with(|slot| {
         let Ok(slot) = slot.try_borrow() else {
             return Err("cpu canvas is busy".to_owned());
@@ -3017,22 +3030,9 @@ fn copy_presented(session: &crate::session::Session) -> Result<(), String> {
         let Some(publication) = slot.publication.as_ref() else {
             return Err("no cpu canvas is bound".to_owned());
         };
-        if publication.extent != device || publication.pixels.length() != len {
-            return Err("cpu frame length disagrees with the retained image".to_owned());
+        if publication.extent != extent {
+            return Err("cpu frame extent disagrees with the bound canvas".to_owned());
         }
-        publication.pixels.copy_from(frame);
-        Ok(())
-    })
-}
-
-fn blit_retained() -> Result<(), String> {
-    CPU_CANVAS.with(|slot| {
-        let Ok(slot) = slot.try_borrow() else {
-            return Err("cpu canvas is busy".to_owned());
-        };
-        let Some(publication) = slot.publication.as_ref() else {
-            return Err("no cpu canvas is bound".to_owned());
-        };
         // The `web_sys_unstable_apis` cfg, which the wasm-video build sets,
         // resolves `put_image_data` to the integer form. The render build
         // compiles the float form it has always compiled. The origin is
@@ -3040,12 +3040,12 @@ fn blit_retained() -> Result<(), String> {
         #[cfg(not(web_sys_unstable_apis))]
         let blitted = publication
             .context
-            .put_image_data(&publication.image, 0.0, 0.0)
+            .put_image_data(&image, 0.0, 0.0)
             .map_err(js_error);
         #[cfg(web_sys_unstable_apis)]
         let blitted = publication
             .context
-            .put_image_data(&publication.image, 0, 0)
+            .put_image_data(&image, 0, 0)
             .map_err(js_error);
         blitted
     })

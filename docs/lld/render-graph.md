@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325
+**Last updated:** 2026-12-16
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -704,6 +704,34 @@ available on tier C. The declared table's tier B linear capability is the
 caller's fact through `available_when`, whose `tier_b_linear: false` is the
 test double: a draw that must refuse linear on tier B refuses it and does not
 return the nearest texel in its place.
+
+Settled nearest draws of unmasked, axis-aligned monochrome frames use
+the same inverse at device centres. When both off-diagonal terms are
+zero, a row index depends only on y and a column index only on x. The
+raster maps up to 1024 columns at a time, reuses identical rows and
+checks every column before copying a uniform run pattern. On every
+nearest monochrome draw, settled or interacting, masked or rotated, exact
+16-bit integer samples resolve through a per-raster preset table of 98,304
+entries, keyed over `[-32768, 65536)` and filled lazily per generation.
+A presentation change advances the generation and invalidates the whole
+table in O(1). The settled nearest geometry, the linear draw's per-axis
+footprints and the corner memo are cached beside it: the geometry is keyed
+by `GeometryKey` (the 14 view fields `View::cache_key` names, source,
+target, device extent and DPR), and the corner memo is keyed by the full
+source texel index and reused only within the draw that stamped it. A
+draw-wide corner carry hands one pixel's four corner values to the next pixel
+when it reads the same texel or an adjacent column, the previous one on a
+mirrored row, keyed by row, column and
+both neighbour flags, so it never serves a corner from another source row. Other samples go through the
+same preset mapping directly.
+
+The session reads validated frame bytes as four-byte little-endian words,
+extending the sample buffer with the known count in one operation.
+For a full draw the session exchanges its two pre-sized RGBA buffers
+after success. The canvas and the last drawn frame then read from the
+same buffer. A reduced draw keeps its zero-tailed prefix in the draw
+buffer and replicates into the presentation buffer. A refused draw
+does not exchange them.
 
 The CPU raster reserves RGB scratch for a larger source before replacing its
 current scratch. A failed allocation returns `RasterError::ScratchAllocation`

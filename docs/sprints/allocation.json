@@ -149,7 +149,7 @@
       "epics": [
         "E17"
       ],
-      "goal": "Qualify two linked stack views at 30 fps on the equipped Mac and compare the migration target's two engines."
+      "goal": "Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines."
     },
     {
       "key": "M14",
@@ -6986,7 +6986,7 @@
       "phase": "P1",
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
-      "story": "Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac",
+      "story": "Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation",
       "sprint": "S53.1",
       "weeks": 3,
       "layer": "All",
@@ -6999,7 +6999,108 @@
         "F-301",
         "F-307"
       ],
-      "notes": "Operator decision 2026-12-13. S53 accepts the observed 15 fps as a release limitation. F-322 takes F-301 AC24 and AC25 and F-307 AC7 equipped observations. Before optimizing, profile rasterization and pixel copy separately. Record before and after p50, p95 and actual presented frames for two 512 by 512 CSS views at DPR 2, CT/CT and CT/PT, resident and cold with prefetch, median of three runs on idle approved Chrome. Require at least 29.5 fps and p95 at most 33.4 ms per Ocelli view, with pixel parity and the existing cache and worker memory bounds. Record the incumbent using the same target procedure and preserve raw rows. Estimate provisional."
+      "notes": "Operator decision 2026-12-13. S53 accepts the observed 15 fps as a release limitation. F-322 takes F-301 AC24 and AC25 and F-307 AC7 equipped observations. Before optimizing, profile rasterization and pixel copy separately. Record before and after p50, p95 and actual presented frames for two 512 by 512 CSS views at DPR 2, CT/CT and CT/PT, resident and cold with prefetch, median of three runs on an idle equipped Linux workstation with approved Chrome. Require at least 29.5 fps and p95 at most 33.4 ms per Ocelli view, with pixel parity and the existing cache and worker memory bounds. Record the incumbent using the same target procedure and preserve raw rows. Estimate provisional."
+    },
+    {
+      "fid": "F-323",
+      "eid": "E17.17",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1",
+      "sprint": "S53.1",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Operator decision 2026-12-15. Found by an independent review of the F-322 CPU experiments. At ffe97ca9 crates/ocelli-wasm/src/session.rs:818 and :934 remove whatever entry sits under the displayed frame's stack key and reinsert it under the displayed content id, so a prefetch that replaced the entry is relabelled and a later resident show draws its pixels. Predates S53.1."
+    },
+    {
+      "fid": "F-324",
+      "eid": "E17.18",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1",
+      "sprint": "S53.1",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Operator decision 2026-12-16, land everything from the F-322 CPU work. Found by the F-323 review. At ffe97ca9 a cache_frame for a frame already resident with the same content id and extent replaces the entry and drops its mask or VOI LUT table, and a repeated identical accept is a no-op, so a later resident show draws it unmasked or windowed. No shipped caller reaches it today. Predates S53.1."
+    },
+    {
+      "fid": "F-325",
+      "eid": "E17.19",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent",
+      "sprint": "S53.1",
+      "weeks": 2,
+      "layer": "All",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.16"
+      ],
+      "depends_fids": [
+        "F-322"
+      ],
+      "notes": "Operator decision 2026-12-16, land everything from the F-322 CPU work. Promotes exp/f322-final-a onto F-323 and F-324. Onepost stays on its branch because the matched batch measured no gain. The 2026-12-16 matched batch recorded 27.8 against 32.7 ms CPU per image at DPR 1 CT/CT and 34.1 against 36.6 at DPR 2, with the incumbent at about 19.7."
+    },
+    {
+      "fid": "F-326",
+      "eid": "E17.20",
+      "phase": "P1",
+      "epic": "E17 Migration & rollout",
+      "epic_key": "E17",
+      "story": "A masked Stops linear monochrome draw through the render session reserves the display and colour planes it reads, or is refused as unavailable by name, rather than refused with Extent on every frame, predates S53.1",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M23",
+      "depends_eids": [
+        "E17.8"
+      ],
+      "depends_fids": [
+        "F-301"
+      ],
+      "notes": "Found by the S53.1 sprint review, pass 8. The render session's monochrome draw never reserves the display plane or the colour plane that write_mono_linear_colour_domain reads, so every masked Stops linear draw is refused with Extent, for f32 and u16 commits alike. No pixel is drawn wrong and no stock view selects Stops today. Reserving both planes on every monochrome draw would hold a colour plane the other routes never read, so the fix needs its own design. Predates S53.1, introduced in S48. Unscheduled."
+    },
+    {
+      "fid": "F-327",
+      "eid": "E19.18",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "story": "Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes",
+      "sprint": "S53.1",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M23",
+      "depends_eids": [
+        "E19.17",
+        "E17.17",
+        "E17.18",
+        "E17.19"
+      ],
+      "depends_fids": [
+        "F-308",
+        "F-323",
+        "F-324",
+        "F-325"
+      ],
+      "notes": "Operator requested the npm patch before closing S53.1 on 2026-12-17. Publish the matched package versions from the exact verified candidate after separate approval."
     },
     {
       "fid": "F-311",

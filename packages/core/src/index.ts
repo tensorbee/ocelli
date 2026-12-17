@@ -42,6 +42,7 @@ export type {
   DicomwebResponseSink,
   FrameMessage,
   HandoffMeta,
+  SampleFormat,
   SessionBulkExports,
   WasmMemory,
   StackFrameKey,
@@ -489,7 +490,7 @@ export type {
 export type { VideoModuleExports, VideoWorkerCommand, VideoWorkerResponse } from "./video-protocol.js";
 
 /** Package version, kept in step with the crate versions by `/release`. */
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 
 export { coreAvailable, loadCore } from "./load.js";
 

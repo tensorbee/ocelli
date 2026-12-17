@@ -1,6 +1,6 @@
 {
   "name": "@ocelli/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "The TypeScript shell. DOM, pointer events, the annotation layer, and the boundary to the Rust core.",
   "license": "MIT OR Apache-2.0",
   "type": "module",
@@ -30,6 +30,6 @@
     "dcmjs": "0.52.2"
   },
   "peerDependencies": {
-    "@ocelli/wasm": "0.1.0"
+    "@ocelli/wasm": "0.1.1"
   }
 }

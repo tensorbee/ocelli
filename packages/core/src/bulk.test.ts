@@ -16,6 +16,7 @@ import {
   type BulkSink,
   type DicomwebResponseKind,
   type DicomwebResponseSink,
+  type FrameCommitMeta,
   type HandoffMeta,
   type SessionBulkExports,
   type VolumeInstanceStaging,
@@ -205,6 +206,101 @@ function pattern(len: number): Uint8Array {
 }
 
 group("writeFrame, HLD 17.2", () => {
+  it("refuses a meta naming any form but f32 on a stand-in sink before allocation", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+    let allocs = 0;
+    let commits = 0;
+    const sink: BulkSink = {
+      alloc(): number {
+        allocs += 1;
+        return 8;
+      },
+      commit_frame(): number {
+        commits += 1;
+        return 1;
+      },
+    };
+    for (const sampleFormat of ["u16", "f16"]) {
+      let caught: unknown;
+      try {
+        writeFrame({ memory }, sink, pattern(4), {
+          viewport: 0,
+          columns: 2,
+          rows: 2,
+          generation: 0,
+          sampleFormat,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(OcelliError);
+      expect((caught as OcelliError).code).toBe("InvalidValue");
+      expect((caught as OcelliError).message).toBe("writeFrame commits f32 samples only");
+    }
+    expect(allocs).toBe(0);
+    expect(commits).toBe(0);
+  });
+
+  it("reads an undefined sampleFormat as f32 on a stand-in sink, as the handoff does", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+    let commits = 0;
+    const sink: BulkSink = {
+      alloc(): number {
+        return 8;
+      },
+      commit_frame(): number {
+        commits += 1;
+        return 1;
+      },
+    };
+    for (const sampleFormat of [undefined, "f32"]) {
+      writeFrame({ memory }, sink, pattern(4), {
+        viewport: 0,
+        columns: 2,
+        rows: 2,
+        generation: 0,
+        sampleFormat,
+      });
+    }
+    expect(commits).toBe(2);
+  });
+
+  it("refuses a sampleFormat key on a ticketed sink as an unknown option", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+    let allocs = 0;
+    const sink: BulkSink = {
+      alloc(): number {
+        allocs += 1;
+        return 8;
+      },
+      allocationTicket(): number {
+        return 7;
+      },
+      commitAllocated(): number {
+        return 1;
+      },
+      commit_frame(): number {
+        return 1;
+      },
+    };
+    let caught: unknown;
+    try {
+      writeFrame({ memory }, sink, pattern(4), {
+        viewport: 0,
+        columns: 1,
+        rows: 1,
+        generation: 0,
+        sampleFormat: "u16",
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(OcelliError);
+    expect((caught as OcelliError).code).toBe("UnknownOption");
+    expect((caught as OcelliError).option).toBe("sampleFormat");
+    expect(allocs).toBe(0);
+  });
+
   it("validates ticket-sink metadata before allocation", () => {
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 });
     let allocs = 0;
@@ -1510,6 +1606,339 @@ it("validates a content id as a u64 before any export call", () => {
     ).toBe("InvalidValue");
   }
   expect(calls).toBe(0);
+});
+
+
+/**
+ * F-325. The u16 handoff's route.
+ *
+ * A u16 wire is committed through `commit_cached_frame_u16` and never
+ * through the f32 route, a sink without that export refuses it rather than
+ * reading the words as f32 samples, a length that is not whole words is
+ * refused before the copy, and a form that is neither `f32` nor `u16` is
+ * refused before the allocation.
+ */
+group("acceptTransferredFrame, F-325 u16 handoffs", () => {
+  /** A 2 by 2 mono frame: four words on the u16 wire, four f32 samples on
+   * the f32 one. */
+  const TARGET: FrameCommitMeta = {
+    viewport: 1,
+    columns: 2,
+    rows: 2,
+    generation: 0,
+    stackIndex: MOCK_INDEX,
+    stackEpoch: MOCK_EPOCH,
+    content: 0x1_0000_0001n,
+  };
+
+  function u16Mock(): {
+    wasm: SessionBulkExports & {
+      commit_cached_frame_u16(ticket: number, len: number, viewport: number, columns: number, rows: number, index: number, epoch: number, content: bigint): number;
+    };
+    routed(): unknown[] | undefined;
+    f32Calls(): number;
+    allocations(): number;
+  } {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let seen: unknown[] | undefined;
+    let f32 = 0;
+    let allocations = 0;
+    const wasm = {
+      memory,
+      alloc() {
+        allocations += 1;
+        return 4096;
+      },
+      bulk_ticket() {
+        allocations += 1;
+        return 9;
+      },
+      release_bulk() {
+        return 1;
+      },
+      commit_frame() {
+        return 0;
+      },
+      commit_selected_frame() {
+        return 0;
+      },
+      commit_cached_frame() {
+        f32 += 1;
+        return 1;
+      },
+      commit_cached_frame_u16(
+        ticket: number,
+        len: number,
+        viewport: number,
+        columns: number,
+        rows: number,
+        index: number,
+        epoch: number,
+        content: bigint,
+      ): number {
+        seen = [ticket, len, viewport, columns, rows, index, epoch, content];
+        return 1;
+      },
+    };
+    return {
+      wasm,
+      routed: () => seen,
+      f32Calls: () => f32,
+      allocations: () => allocations,
+    };
+  }
+
+  it("commits a u16 handoff through commit_cached_frame_u16 and never the f32 route", () => {
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    const buffer = exactBuffer(new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]));
+    const meta: HandoffMeta = {
+      series: 7,
+      instance: 3,
+      frame: 2,
+      bytes: buffer.byteLength,
+      sampleFormat: "u16",
+    };
+    acceptTransferredFrame(mock.wasm, sink, buffer, meta, TARGET);
+    expect(mock.routed()).toEqual([9, 8, 1, 2, 2, MOCK_INDEX, MOCK_EPOCH, 0x1_0000_0001n]);
+    expect(mock.f32Calls()).toBe(0);
+    // The ticket is consumed either way.
+    expect(sink.allocationTicket?.()).toBe(0);
+  });
+
+  it("refuses a u16 handoff when the sink has no u16 export", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let f32 = 0;
+    const wasm = {
+      memory,
+      alloc() {
+        return 4096;
+      },
+      bulk_ticket() {
+        return 9;
+      },
+      release_bulk() {
+        return 1;
+      },
+      commit_frame() {
+        return 0;
+      },
+      commit_selected_frame() {
+        return 0;
+      },
+      commit_cached_frame() {
+        f32 += 1;
+        return 1;
+      },
+    };
+    const sink = sessionBulkSink(wasm);
+    const buffer = exactBuffer(new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]));
+    expect(
+      codeOf(() =>
+        acceptTransferredFrame(
+          wasm,
+          sink,
+          buffer,
+          { series: 7, instance: 3, frame: 2, bytes: 8, sampleFormat: "u16" },
+          TARGET,
+        ),
+      ),
+    ).toBe("ExportUnavailable");
+    // Reading the words as f32 samples would be a quietly wrong pixel, so
+    // the f32 route is never tried.
+    expect(f32).toBe(0);
+    expect(sink.allocationTicket?.()).toBe(0);
+  });
+
+  it("refuses a u16 handoff to a sink with commitAllocated but no u16 export", () => {
+    // A hand-written sink is a supported caller of the exported
+    // `acceptTransferredFrame`, and it may define the f32 commit and not the
+    // u16 one. Reading the words through `commitAllocated` would commit a
+    // wrong pixel, so the refusal happens before any commit.
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let allocated = 0;
+    const sink: BulkSink = {
+      alloc() {
+        return 4096;
+      },
+      commit_frame() {
+        return 1;
+      },
+      allocationTicket() {
+        return 9;
+      },
+      commitAllocated() {
+        allocated += 1;
+        return 1;
+      },
+    };
+    const buffer = exactBuffer(new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]));
+    expect(
+      codeOf(() =>
+        acceptTransferredFrame(
+          { memory },
+          sink,
+          buffer,
+          { series: 7, instance: 3, frame: 2, bytes: 8, sampleFormat: "u16" },
+          TARGET,
+        ),
+      ),
+    ).toBe("ExportUnavailable");
+    expect(allocated).toBe(0);
+  });
+
+  it("refuses a u16 handoff whose length is not whole words before the copy", () => {
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    const buffer = exactBuffer(new Uint8Array(7));
+    expect(
+      codeOf(() =>
+        acceptTransferredFrame(
+          mock.wasm,
+          sink,
+          buffer,
+          { series: 7, instance: 3, frame: 2, bytes: 7, sampleFormat: "u16" },
+          TARGET,
+        ),
+      ),
+    ).toBe("LengthMismatch");
+    expect(mock.routed()).toBeUndefined();
+    // Refused before any allocation: no slot was taken and no byte copied.
+    expect(mock.allocations()).toBe(0);
+    expect(sink.allocationTicket?.()).toBe(0);
+  });
+
+  it("refuses a u16 handoff to a selected-frame or generation-only target before alloc", () => {
+    const selected: FrameCommitMeta = {
+      viewport: TARGET.viewport,
+      columns: TARGET.columns,
+      rows: TARGET.rows,
+      generation: TARGET.generation,
+      stackIndex: MOCK_INDEX,
+      stackEpoch: MOCK_EPOCH,
+    };
+    const generationOnly: FrameCommitMeta = {
+      viewport: TARGET.viewport,
+      columns: TARGET.columns,
+      rows: TARGET.rows,
+      generation: TARGET.generation,
+    };
+    for (const target of [selected, generationOnly]) {
+      const mock = u16Mock();
+      const sink = sessionBulkSink(mock.wasm);
+      const buffer = exactBuffer(new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0]));
+      expect(
+        codeOf(() =>
+          acceptTransferredFrame(
+            mock.wasm,
+            sink,
+            buffer,
+            { series: 7, instance: 3, frame: 2, bytes: 8, sampleFormat: "u16" },
+            target,
+          ),
+        ),
+      ).toBe("InvalidValue");
+      expect(mock.routed()).toBeUndefined();
+      expect(mock.f32Calls()).toBe(0);
+      expect(mock.allocations()).toBe(0);
+    }
+  });
+
+  it("refuses a direct u16 sink commit to a target that is not a cached stack frame", () => {
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    expect(sink.alloc(8)).not.toBe(0);
+    const ticket = sink.allocationTicket?.() ?? 0;
+    expect(ticket).not.toBe(0);
+    const selected: FrameCommitMeta = {
+      viewport: TARGET.viewport,
+      columns: TARGET.columns,
+      rows: TARGET.rows,
+      generation: TARGET.generation,
+      stackIndex: MOCK_INDEX,
+      stackEpoch: MOCK_EPOCH,
+    };
+    expect(codeOf(() => sink.commitAllocatedU16?.(ticket, 8, selected))).toBe("InvalidValue");
+    expect(mock.routed()).toBeUndefined();
+  });
+
+  it("commits a six-byte u16 handoff, three words, through the u16 export", () => {
+    // A 3 by 1 mono frame has three samples: 12 f32 bytes and 6 u16 bytes.
+    // Six is a whole number of words but not of double words, so a rule that
+    // checked `% 4` would refuse a wire the render worker accepts.
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    const buffer = exactBuffer(new Uint8Array([1, 0, 2, 0, 3, 0]));
+    acceptTransferredFrame(
+      mock.wasm,
+      sink,
+      buffer,
+      { series: 7, instance: 3, frame: 2, bytes: 6, sampleFormat: "u16" },
+      { ...TARGET, columns: 3, rows: 1 },
+    );
+    expect(mock.routed()).toEqual([9, 6, 1, 3, 1, MOCK_INDEX, MOCK_EPOCH, 0x1_0000_0001n]);
+    expect(mock.f32Calls()).toBe(0);
+    expect(sink.allocationTicket?.()).toBe(0);
+  });
+
+  it("refuses a handoff whose sampleFormat is neither f32 nor u16", () => {
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    const buffer = exactBuffer(new Uint8Array(8));
+    expect(
+      codeOf(() =>
+        acceptTransferredFrame(
+          mock.wasm,
+          sink,
+          buffer,
+          {
+            series: 7,
+            instance: 3,
+            frame: 2,
+            bytes: 8,
+            sampleFormat: "u8" as unknown as "u16",
+          },
+          TARGET,
+        ),
+      ),
+    ).toBe("InvalidValue");
+    expect(mock.routed()).toBeUndefined();
+    // Refused before any allocation.
+    expect(mock.allocations()).toBe(0);
+  });
+
+  it("keeps the f32 route when the form is named f32", () => {
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    const buffer = exactBuffer(new Uint8Array(16));
+    acceptTransferredFrame(
+      mock.wasm,
+      sink,
+      buffer,
+      { series: 7, instance: 3, frame: 2, bytes: 16, sampleFormat: "f32" },
+      TARGET,
+    );
+    expect(mock.f32Calls()).toBe(1);
+    expect(mock.routed()).toBeUndefined();
+  });
+
+  // D1. The session handoff alone defaults an absent form to f32, the form
+  // every caller before F-325 sent. The render worker requires the field and
+  // refuses an absent one, so the default lives here and nowhere else.
+  it("defaults an absent handoff sampleFormat to f32", () => {
+    const mock = u16Mock();
+    const sink = sessionBulkSink(mock.wasm);
+    const buffer = exactBuffer(new Uint8Array(16));
+    acceptTransferredFrame(
+      mock.wasm,
+      sink,
+      buffer,
+      { series: 7, instance: 3, frame: 2, bytes: 16 },
+      TARGET,
+    );
+    expect(mock.f32Calls()).toBe(1);
+    expect(mock.routed()).toBeUndefined();
+  });
 });
 
 

@@ -521,7 +521,12 @@ fn classify_rows(
             cases.push(selected_stop(id, &RowStop::unrun("corpus-absent")));
             continue;
         }
-        match render_row(corpus_root, sidecar, gpu.as_deref_mut()) {
+        match render_row(
+            corpus_root,
+            sidecar,
+            gpu.as_deref_mut(),
+            RasterMath::stack(reference),
+        ) {
             Ok((rgba, width, height)) => {
                 let digest = sha256_hex(&rgba);
                 ready.push(Ready {
@@ -565,6 +570,7 @@ fn render_row(
     corpus_root: &Path,
     sidecar: &Sidecar,
     gpu: Option<&mut crate::gpu_candidate::GpuStack>,
+    math: RasterMath,
 ) -> Result<(Vec<u8>, u32, u32), RowStop> {
     let relative = sidecar
         .json
@@ -614,7 +620,7 @@ fn render_row(
             .map_err(RowStop::failed)?;
         Ok((rgba, width, height))
     } else {
-        raster_settled(sidecar, &samples)
+        raster_settled(sidecar, &samples, math)
     }
 }
 
@@ -902,7 +908,11 @@ struct ExecutedCamera {
     flip_vertical: bool,
 }
 
-fn raster_settled(sidecar: &Sidecar, stored: &[Stored]) -> Result<(Vec<u8>, u32, u32), RowStop> {
+fn raster_settled(
+    sidecar: &Sidecar,
+    stored: &[Stored],
+    math: RasterMath,
+) -> Result<(Vec<u8>, u32, u32), RowStop> {
     let executed = executed_camera(sidecar)?;
     let (width, height) = sidecar
         .frame_size()
@@ -947,7 +957,7 @@ fn raster_settled(sidecar: &Sidecar, stored: &[Stored]) -> Result<(Vec<u8>, u32,
     if !drawn.wrote || drawn.extent != [width, height] {
         return Err(RowStop::failed("raster-idle"));
     }
-    cover_quad_edge(&mut rgba, &view, columns, rows, width, height)?;
+    cover_quad_edge(&mut rgba, &view, columns, rows, width, height, math)?;
     Ok((rgba, width, height))
 }
 
@@ -1093,6 +1103,7 @@ fn cover_quad_edge(
     rows: u32,
     width: u32,
     height: u32,
+    math: RasterMath,
 ) -> Result<(), RowStop> {
     let to_index = view
         .canvas_to_index(columns, rows)
@@ -1135,6 +1146,7 @@ fn cover_quad_edge(
                         inside_texel
                     },
                     hits,
+                    math,
                 );
             }
             x = x.saturating_add(1);
@@ -1177,6 +1189,7 @@ fn write_coverage(
     pixel: (u32, u32),
     lookup: Option<(u32, u32)>,
     hits: u32,
+    math: RasterMath,
 ) {
     let (width, _) = extent;
     let (x, y) = pixel;
@@ -1188,9 +1201,9 @@ fn write_coverage(
         return;
     };
     let blended = [
-        coverage_byte(red, hits),
-        coverage_byte(green, hits),
-        coverage_byte(blue, hits),
+        math.coverage_byte(red, hits),
+        math.coverage_byte(green, hits),
+        math.coverage_byte(blue, hits),
         alpha,
     ];
     slot.copy_from_slice(&blended);
@@ -1242,9 +1255,41 @@ fn pixel_of_css(css: f64, limit: u32) -> Option<u32> {
     Some(lo)
 }
 
-fn coverage_byte(value: u8, hits: u32) -> u8 {
-    let scaled = u32::from(value).saturating_mul(hits).saturating_add(2) / 4;
-    u8::try_from(scaled).unwrap_or(u8::MAX)
+/// The reference browser records its SwiftShader backend in run.json.
+/// A replay can take place on a different machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RasterMath {
+    Default,
+    Subzero,
+}
+
+impl RasterMath {
+    fn stack(run: &Run) -> Self {
+        Self::from_renderer(run.json.pointer("/page/rendering/renderer"))
+    }
+
+    fn from_renderer(renderer: Option<&Value>) -> Self {
+        match renderer.and_then(Value::as_str) {
+            Some(name) if name.contains("SwiftShader Device (Subzero)") => Self::Subzero,
+            _ => Self::Default,
+        }
+    }
+
+    fn coverage_byte(self, value: u8, hits: u32) -> u8 {
+        if self == Self::Subzero {
+            // Four-sample resolve with two stages of rounded byte averages.
+            let half = value.div_ceil(2);
+            return match hits {
+                0 => 0,
+                1 => half.div_ceil(2),
+                2 => half,
+                3 => value - (value - half) / 2,
+                _ => value,
+            };
+        }
+        let scaled = u32::from(value).saturating_mul(hits).saturating_add(2) / 4;
+        u8::try_from(scaled).unwrap_or(u8::MAX)
+    }
 }
 
 fn rgba_at(rgba: &[u8], width: u32, x: u32, y: u32) -> Option<[u8; 4]> {
@@ -2816,6 +2861,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn subzero_resolves_two_pairs_then_the_pixel() {
+        let backend = serde_json::json!("ANGLE (SwiftShader Device (Subzero))");
+        let math = super::RasterMath::from_renderer(Some(&backend));
+        let other = serde_json::json!("ANGLE (SwiftShader Device (LLVM 10.0.0))");
+        let llvm = super::RasterMath::from_renderer(Some(&other));
+        for v in 0..=u8::MAX {
+            let byte = u32::from(v);
+            for count in 0_u32..=4 {
+                let pair = |n: u32| (byte * n).div_ceil(2);
+                let expected = (pair(count.min(2)) + pair(count.saturating_sub(2))).div_ceil(2);
+                assert_eq!(u32::from(math.coverage_byte(v, count)), expected);
+                assert_eq!(
+                    u32::from(llvm.coverage_byte(v, count)),
+                    (byte * count + 2) / 4
+                );
+            }
+        }
+    }
+
     use super::{ExecutedCamera, candidate_sidecar, executed_camera, pixel_facts, raster_settled};
     use crate::sidecar::{Sidecar, ViewKind};
     use ocelli_core::Stored;
@@ -2908,7 +2973,7 @@ mod tests {
     }
 
     fn draw_samples(sidecar: &Sidecar, samples: &[Stored]) -> Result<Vec<u8>, &'static str> {
-        match raster_settled(sidecar, samples) {
+        match raster_settled(sidecar, samples, super::RasterMath::Default) {
             Ok((rgba, _, _)) => Ok(rgba),
             Err(stop) => Err(stop.reason),
         }
@@ -3583,10 +3648,11 @@ mod tests {
                 Some(sidecar) => sidecar,
                 None => unreachable!("{id} is declared in the reference run"),
             };
-            let (rgba, width, _) = match super::render_row(&corpus, sidecar, None) {
-                Ok(frame) => frame,
-                Err(stop) => unreachable!("{id} draws, {}", stop.reason),
-            };
+            let (rgba, width, _) =
+                match super::render_row(&corpus, sidecar, None, super::RasterMath::stack(&run)) {
+                    Ok(frame) => frame,
+                    Err(stop) => unreachable!("{id} draws, {}", stop.reason),
+                };
             let raw = match fs::read(reference.join(format!("{id}.raw"))) {
                 Ok(bytes) => bytes,
                 Err(error) => unreachable!("{id} reference raw is present, {error}"),
@@ -3654,10 +3720,11 @@ mod tests {
             Some(sidecar) => sidecar,
             None => unreachable!("{id} is declared in the reference run"),
         };
-        let (rgba, _, _) = match super::render_row(&corpus, sidecar, None) {
-            Ok(frame) => frame,
-            Err(stop) => unreachable!("{id} draws, {}", stop.reason),
-        };
+        let (rgba, _, _) =
+            match super::render_row(&corpus, sidecar, None, super::RasterMath::stack(&run)) {
+                Ok(frame) => frame,
+                Err(stop) => unreachable!("{id} draws, {}", stop.reason),
+            };
         let raw = match fs::read(reference.join(format!("{id}.raw"))) {
             Ok(bytes) => bytes,
             Err(error) => unreachable!("{id} reference raw is present, {error}"),

@@ -380,8 +380,17 @@ cache mode on an Apple M4 Max with background activity, using Chrome stable
 159.0.8154.58. Each view used a 512 by 512 CSS canvas at device pixel ratio
 2. Cold-cache runs with four-frame prefetch had 42.4 to 46.2 ms p95
 show-to-presented latency across CT/CT and CT/PT. Treat 15 fps as an
-observed release limitation. The idle-host comparison with the incumbent
-and qualification of the 30 fps target are scheduled for follow-up.
+observed release limitation.
+
+**Cine after 0.1.0.** When a requested frame is already being prefetched,
+`show` joins that work. A failed prefetch can still be fetched on demand.
+Keep the current frame on screen until the next one is shown. In the
+trial the original renderer regularly exceeded the application's 120 ms
+loading delay. The optimized build keeps that delay unchanged. See the
+[Linux measurements](../lld/benchmarks.md#s531-measurements) for latency,
+frame spacing and loading indicators. Compare at DPR 1 for an equal
+512 by 512 raster. At DPR 2 Ocelli draws four times as many pixels as
+legacy for the same CSS area.
 
 ## Multi-frame files by URL
 

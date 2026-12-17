@@ -13,10 +13,8 @@
 // and the long task counts are the detail. The threshold itself is not
 // checked here, since subjects.json keeps it out of the baseline.
 //
-// A figure exists only from the operator's equipped Mac batch. On any other
-// host `run` refuses before a browser starts. Run it directly with
-// --diagnostic for one headless development run that records nothing:
-// node tools/bench/src/runners/stack_view_cine_rate.mjs --diagnostic
+// The equipped macOS or Linux batch records the figure. The headless
+// diagnostic returns observations with no figure.
 
 import { atClockPrecision, median } from "./wasm_cold_start.mjs";
 import { diagnoseStackView, entryPoint, measureStackView } from "../stack_view_driver.mjs";

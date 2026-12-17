@@ -6,10 +6,9 @@
 // synthetic series, the pacing and every clock. This module owns only what
 // turns its output into a figure or refuses one:
 //
-//   refusal    a figure exists only from the operator's equipped Mac batch,
-//              on the one tier the rows declare. A Linux run, a headless
-//              browser or a debug module is a development diagnostic and is
-//              refused before a browser starts
+//   refusal    an equipped macOS or Linux batch can record a figure on the
+//              declared tier. Headless diagnostics carry no figure, and a
+//              debug module is refused before a browser starts
 //   record     the driver prints one `OCELLI_STACK_JSON` line when
 //              OCELLI_STACK_JSON is 1, and exactly one is required
 //   fold       each runner turns one or more records into a value and a
@@ -35,19 +34,14 @@ export const MODULES = [
   repoPath("crates", "ocelli-wasm", "pkg-decode", "ocelli_wasm_bg.wasm"),
 ];
 
-/**
- * Why this host or row may not record a figure, or null when it may.
- *
- * The platform is the subject notes' rule: the figure is the operator's
- * equipped Mac batch and a Linux run is a development diagnostic. Any host
- * that is not darwin is refused, not only Linux, because no other host is
- * named as one that records.
- */
-export function figureRefusal(subjectId, { platform, tiers }) {
-  if (platform !== "darwin") {
-    return `${subjectId} is recorded only in the operator's equipped Mac ` +
-      `batch. A ${platform} run is a development diagnostic and never a ` +
-      `figure. Run this runner directly with --diagnostic to see one.`;
+/** Why this host or row may not record a figure, or null when it may. */
+export function figureRefusal(subjectId, { platform, tiers, env = process.env }) {
+  const equippedLinux = platform === "linux" && env.OCELLI_F262_EQUIPPED === "1" &&
+    /^\d+\.\d+\.\d+\.\d+$/.test(env.OCELLI_F262_CHROME_VERSION ?? "");
+  if (platform !== "darwin" && !equippedLinux) {
+    return `${subjectId} requires equipped macOS or Linux for a figure. ` +
+      `On Linux set OCELLI_F262_EQUIPPED=1 and the approved OCELLI_F262_CHROME_VERSION. ` +
+      `An unqualified ${platform} run can use --diagnostic.`;
   }
   if (!Array.isArray(tiers) || tiers.length !== 1 || tiers[0] !== "C") {
     return `${subjectId} declares tiers ${JSON.stringify(tiers)} and the ` +
@@ -137,8 +131,9 @@ export async function buildArtefacts() {
 }
 
 /** One driver process for `mode`, its stdout and its record. */
-export async function runDriver(mode, { headed, driver = DRIVER }) {
+export async function runDriver(mode, { headed, driver = DRIVER, env = process.env }) {
   const { stdout } = await command(process.execPath, [driver, mode], {
+    OCELLI_F262_CHROME_VERSION: env.OCELLI_F262_CHROME_VERSION ?? "",
     OCELLI_STACK_JSON: "1",
     OCELLI_STACK_HEADED: headed ? "1" : "0",
   });
@@ -154,9 +149,9 @@ export async function runDriver(mode, { headed, driver = DRIVER }) {
  */
 export async function measureStackView(subjectId, mode, fold, {
   build = true, runs = 1, platform = process.platform,
-  tiers = subjectTiers(subjectId),
+  tiers = subjectTiers(subjectId), env = process.env,
 } = {}) {
-  const refusal = figureRefusal(subjectId, { platform, tiers });
+  const refusal = figureRefusal(subjectId, { platform, tiers, env });
   if (refusal !== null) throw new Error(`REFUSED: ${refusal}`);
   if (build) await buildArtefacts();
   const debug = await debugModules();
@@ -168,7 +163,7 @@ export async function measureStackView(subjectId, mode, fold, {
   }
   const records = [];
   for (let run = 0; run < runs; run += 1) {
-    records.push((await runDriver(mode, { headed: true })).record);
+    records.push((await runDriver(mode, { headed: true, env })).record);
   }
   const chromium = records[0].chromium;
   if (records.some((record) => record.chromium !== chromium)) {

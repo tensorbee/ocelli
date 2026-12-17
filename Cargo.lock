@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "ocelli-core",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-codec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jpeg-decoder",
  "jxl-bitstream",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-compute"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ocelli-render",
  "thiserror",
@@ -1259,8 +1259,9 @@ dependencies = [
 
 [[package]]
 name = "ocelli-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "bytemuck",
  "glam",
  "proptest",
  "thiserror",
@@ -1269,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-dicom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dicom-core",
  "dicom-encoding",
@@ -1292,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-example-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ocelli-cache",
  "ocelli-core",
@@ -1305,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-folder-viewer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
  "dicom-core",
@@ -1331,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-geom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "ocelli-core",
@@ -1339,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ocelli-render",
  "wgpu",
@@ -1347,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-oracle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dicom-core",
  "ocelli-cache",
@@ -1369,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-pixel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "ocelli-core",
@@ -1377,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1396,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-seg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ocelli-core",
  "ocelli-geom",
@@ -1404,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-viewport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1418,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-volume"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "ocelli-cache",
@@ -1430,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "ocelli-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "js-sys",
  "ocelli-cache",
@@ -1446,6 +1447,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sha2",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

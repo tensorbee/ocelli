@@ -362,7 +362,7 @@
       "tiers": ["C"],
       "subject_story": "F-301",
       "feeds": ["F-301"],
-      "note": "F-301 AC24. The driver is node packages/core/browser/stack.mjs --cine, and the operator runs it in the equipped Mac batch. Every frame draws on the CPU raster whatever tier the page resolves, so the one row is C. A Linux run is a development diagnostic and never a figure. The threshold, at least 29.5 per second per view and a 95th percentile at most 33.4 ms, is the story's acceptance criterion and is not recorded here as a baseline."
+      "note": "F-301 AC24. The driver is node packages/core/browser/stack.mjs --cine, and the operator runs it on equipped macOS or Linux. Every frame draws on the CPU raster whatever tier the page resolves, so the one row is C. Headless diagnostics carry no figure. The threshold, at least 29.5 per second per view and a 95th percentile at most 33.4 ms, is the story's acceptance criterion and is not recorded here as a baseline."
     },
     {
       "id": "stack_view.worker_memory",
@@ -386,7 +386,7 @@
       "tiers": ["C"],
       "subject_story": "F-305",
       "feeds": ["F-305"],
-      "note": "F-305 AC6. The driver is node packages/core/browser/stack.mjs --overlay-skew, and the drag figure is the operator's equipped Mac batch. Every frame draws on the CPU raster, so the one row is C. A Linux run is a development diagnostic and never a figure. The acceptance criterion is the settled half, an offset of at most one device pixel 100 ms after the last change. The recorded value is the largest absolute offset during the drag, the larger of the largest lead and the largest lag, since the settled offset is usually 0 and a zero cannot be a baseline. The settled offset is in the detail, and one over one device pixel refuses the observation. The response to the lead is decided after it is measured."
+      "note": "F-305 AC6. The driver is node packages/core/browser/stack.mjs --overlay-skew, and the operator records the drag figure on equipped macOS or Linux. Every frame draws on the CPU raster, so the one row is C. Headless diagnostics carry no figure. The acceptance criterion is the settled half, an offset of at most one device pixel 100 ms after the last change. The recorded value is the largest absolute offset during the drag, the larger of the largest lead and the largest lag, since the settled offset is usually 0 and a zero cannot be a baseline. The settled offset is in the detail, and one over one device pixel refuses the observation. The response to the lead is decided after it is measured."
     }
   ]
 }

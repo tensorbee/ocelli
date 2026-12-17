@@ -45,10 +45,10 @@ pub use brick::{
     VolumeId,
 };
 pub use image::{
-    CacheEvent, CacheEvents, CommittedFrame, CommittedSource, ContentId, DecodedFrame, FrameKey,
-    FrameLookup, FrameSource, HandoffError, HandoffMeta, ImageCache, KIND_BUDGET_CHANGED,
-    KIND_DISPLACED, KIND_EVICTED, KIND_PRESSURE, KIND_REFUSED, KIND_RELEASED, RingEvent, SeriesId,
-    ShapeError, ShapeRejection,
+    CacheEvent, CacheEvents, CommittedFrame, CommittedSource, CompactSamples, ContentId,
+    DecodedFrame, FrameKey, FrameLookup, FrameSource, HandoffError, HandoffMeta, ImageCache,
+    KIND_BUDGET_CHANGED, KIND_DISPLACED, KIND_EVICTED, KIND_PRESSURE, KIND_REFUSED, KIND_RELEASED,
+    RingEvent, SeriesId, ShapeError, ShapeRejection, compact_word,
 };
 pub use lru::{Admission, Budgeted, Lru};
 pub use profile::{LoadProfile, LoadSpec, profile_load};

@@ -890,17 +890,21 @@ _S52 to S53, 22 stories, 29 engineer-weeks._
 
 ### M23, Stack cine performance follow-up
 
-Qualify two linked stack views at 30 fps on the equipped Mac and compare the migration target's two engines.
+Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines.
 
-_S53.1 to S53.1, 1 stories, 3 engineer-weeks._
+_S53.1 to S53.1, 5 stories, 8 engineer-weeks._
 
 #### Sprint S53.1
 
-**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac.
+**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation, A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1, A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1, Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent, Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
-| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on the idle Mac | All | 3w |
+| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w |
+| F-323 | E17.17 | A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1 | Rust | 1w |
+| F-324 | E17.18 | A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1 | Rust | 1w |
+| F-325 | E17.19 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w |
+| F-327 | E19.18 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w |
 
 #### Sprint S54
 

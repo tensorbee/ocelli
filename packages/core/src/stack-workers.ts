@@ -159,7 +159,11 @@ export interface StackWorkerOptions {
   readonly defaultWindow?: DefaultWindowRule;
   /** F-303. The PET percentile window. Default `null`, off. */
   readonly ptWindow?: PercentileWindowRule | null;
-  /** Starts decode worker `index`, for a host that builds its own workers. */
+  /**
+   * Starts decode worker `index`, for a host that builds its own workers.
+   * Each must come from the same `@ocelli/core` build as the view's render
+   * worker, because the frame message's `sampleFormat` field is required.
+   */
   readonly decodeWorker?: (index: number) => Worker;
   readonly fetch?: StackFetchOptions;
 }
@@ -239,7 +243,7 @@ interface Pending {
 }
 
 interface Slot {
-  worker: Worker;
+  worker: Worker | null;
   /** Posted and not yet answered, keyed by port id and generation. */
   pending: Map<string, Pending>;
   /**
@@ -256,6 +260,8 @@ interface PoolState {
   closed: boolean;
   /** F-301. The last release id, so a `released` reply names its release. */
   lastRelease: number;
+  /** True until the first show warms slot 0, false when a custom factory owns it. */
+  warm: boolean;
 }
 
 const pools = new WeakMap<StackDecodePool, PoolState>();
@@ -422,13 +428,21 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
     });
     return worker;
   };
-  const state: PoolState = { slots: [], links: new Map(), start, closed: false, lastRelease: 0 };
+  const state: PoolState = { slots: [], links: new Map(), start, closed: false, lastRelease: 0, warm: factory === undefined };
+  // A supplied factory or an explicit size starts every slot eagerly, as
+  // before. The stock default starts only slot 0, so an environment error
+  // still surfaces at open, and the rest start on first dispatch.
+  const eager = factory !== undefined || options.decodeWorkers !== undefined;
   const opened = openDecodePool(owner, size, (index) => {
-    const slot: Slot = { worker: start(index), pending: new Map(), releases: new Map() };
+    const slot: Slot = { worker: null, pending: new Map(), releases: new Map() };
     state.slots.push(slot);
-    listen(state, index, slot.worker);
+    if (eager || index === 0) {
+      const worker = start(index);
+      slot.worker = worker;
+      listen(state, index, worker);
+    }
     // The handle follows the slot, so `close` ends a respawned worker too.
-    return { terminate: () => state.slots[index]?.worker.terminate() };
+    return { terminate: () => state.slots[index]?.worker?.terminate() };
   });
   if (opened === null) {
     throw new OcelliError("InvalidOptions", "this owner already holds a stack decode pool");
@@ -460,6 +474,19 @@ export function openStackDecodePool(owner: object, options: StackWorkerOptions):
 
 function pendingKey(portId: number, generation: number): string {
   return `${portId}:${generation}`;
+}
+
+/**
+ * Warm decode slot 0's WASM instance once, on the first show. Internal to
+ * `@ocelli/core`. Starts only the module, without fetching image data, and only
+ * when the pool is open and slot 0 exists. A custom factory owns its
+ * workers, so it is never warmed. Later calls post nothing.
+ */
+export function warmStackDecoder(pool: StackDecodePool): void {
+  const state = pools.get(pool);
+  if (state === undefined || state.closed || !state.warm) return;
+  state.warm = false;
+  state.slots[0]?.worker?.postMessage({ kind: "warm" });
 }
 
 /** Route one decode worker's replies: settle a fetch, or replace a trapped worker. */
@@ -522,7 +549,7 @@ function refusedPending(slot: Slot, data: Record<string, unknown>): [string, Pen
 /** Fail the request the trap names, start a new worker, and re-post the rest. */
 function replaceTrapped(state: PoolState, index: number, trap: Record<string, unknown>): void {
   const slot = state.slots[index];
-  if (slot === undefined) return;
+  if (slot === undefined || slot.worker === null) return;
   slot.worker.terminate();
   const named =
     typeof trap.portId === "number" && typeof trap.generation === "number"
@@ -625,7 +652,15 @@ export function connectStackRenderWorker(pool: StackDecodePool, render: Worker):
   lastPortId += 1;
   const portId = lastPortId;
   const link: LinkState = { portId, render, generation: 0, connected: true };
-  const renderEnds = state.slots.map((slot) => joinSlot(slot.worker, link));
+  const renderEnds = state.slots.map((slot) => {
+    if (slot.worker !== null) return joinSlot(slot.worker, link);
+    // An inactive slot has no worker to hold a decode end. The render side
+    // gets a placeholder port whose other end is closed now, and activation
+    // replaces it with a fresh channel, as a trap replacement does.
+    const channel = new MessageChannel();
+    channel.port1.close();
+    return channel.port2;
+  });
   render.postMessage({ kind: "connect", portId, ports: renderEnds }, renderEnds);
   state.links.set(portId, link);
   return Object.freeze({
@@ -636,7 +671,7 @@ export function connectStackRenderWorker(pool: StackDecodePool, render: Worker):
       state.links.delete(portId);
       if (!state.closed) {
         for (const slot of state.slots) {
-          slot.worker.postMessage({ kind: "disconnect", portId });
+          slot.worker?.postMessage({ kind: "disconnect", portId });
         }
       }
       render.postMessage({ kind: "disconnect", portId });
@@ -700,6 +735,30 @@ export function postStackFetch(
   if (request.prefetch !== undefined && typeof request.prefetch !== "boolean") {
     throw invalid("fetch prefetch is not a boolean");
   }
+  if (slot.worker === null) {
+    let started: Worker;
+    try {
+      started = state.start(worker);
+    } catch {
+      return Promise.resolve({ ok: false, refusal: { code: "aborted" } });
+    }
+    try {
+      listen(state, worker, started);
+      for (const live of state.links.values()) {
+        if (!live.connected) continue;
+        const end = joinSlot(started, live);
+        live.render.postMessage(
+          { kind: "connect", portId: live.portId, ports: [end], slot: worker },
+          [end],
+        );
+      }
+    } catch {
+      started.terminate();
+      return Promise.resolve({ ok: false, refusal: { code: "aborted" } });
+    }
+    slot.worker = started;
+  }
+  const decoder = slot.worker;
   const prefetch = request.prefetch === true;
   linked.generation += 1;
   const generation = linked.generation;
@@ -725,7 +784,7 @@ export function postStackFetch(
   });
   return new Promise<StackFetchOutcome>((resolve) => {
     slot.pending.set(pendingKey(link.portId, generation), { message, link: linked, resolve });
-    slot.worker.postMessage(message);
+    decoder.postMessage(message);
   });
 }
 
@@ -758,6 +817,10 @@ export function postStackRelease(pool: StackDecodePool, link: StackPoolLink): Pr
  */
 function postRelease(state: PoolState, slot: Slot, tag: { readonly portId?: number }): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
+    if (slot.worker === null) {
+      resolve(false);
+      return;
+    }
     state.lastRelease = state.lastRelease >= U32_MAX ? 1 : state.lastRelease + 1;
     const id = state.lastRelease;
     slot.releases.set(id, resolve);

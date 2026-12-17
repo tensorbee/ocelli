@@ -59,6 +59,7 @@ import {
   postStackRelease,
   resolveFrameSource,
   startStackRenderWorker,
+  warmStackDecoder,
   type FrameSource,
   type StackDecodePool,
   type StackFetchOutcome,
@@ -102,7 +103,12 @@ export interface StackViewOptions {
   readonly pool: StackDecodePool;
   /** A u32 byte budget for the render worker's frame cache. Default 134217728. */
   readonly frameBudgetBytes?: number;
-  /** Builds the render worker, a test and CSP hook. */
+  /**
+   * Builds the render worker, a test and CSP hook. The worker must come from
+   * the same `@ocelli/core` build as the pool's decode workers, because the
+   * frame message's `sampleFormat` field is required by this build's render
+   * worker and refused by an older one.
+   */
   readonly renderWorker?: () => Worker;
 }
 
@@ -478,13 +484,16 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   let epoch = 0;
   /** Facts of every frame kept in the render worker this epoch. */
   const kept = new Map<number, FrameFacts>();
+  // Indices this epoch's cache refused to keep, a frame charged above the
+  // budget. The prefetch pump drops them, so a frame the cache cannot hold
+  // is decoded once by prefetch and then only by the demand that shows it.
+  const uncacheable = new Set<number>();
   /**
-   * Prefetched indices whose fetch settled but whose `cached` reply has not
-   * arrived, with the stack generation they were sent in. The decode worker's
+   * Prefetches waiting for a render cache reply in this epoch. The decode worker's
    * `fetched` and the render worker's `cached` cross different channels, so
    * either may arrive first, and an index here counts as requested.
    */
-  const caching = new Map<number, number>();
+  const caching = new Map<number, Promise<void>>();
   let shownIndex = -1;
   let shownEpoch = 0;
   let shownFacts: FrameFacts | null = null;
@@ -840,6 +849,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     epoch = 0;
     generation += 1;
     kept.clear();
+    uncacheable.clear();
     caching.clear();
     queue.length = 0;
     shownIndex = -1;
@@ -872,10 +882,14 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     return null;
   }
 
-  /** The worker this view last sent `url` to, else the next by round robin. */
+  /** Keep URL affinity first. For a manual step, reuse the idle decoder
+   * of the displayed frame before starting another WASM instance. */
   function routeShow(url: string): number {
     const preferred = affinity.get(url);
     if (preferred !== undefined) return preferred;
+    const current = entries[shownIndex];
+    const warm = current === undefined ? undefined : affinity.get(current.url);
+    if (warm !== undefined && inflight[warm] === null) return warm;
     const slot = roundRobin % Math.max(1, inflight.length);
     roundRobin = (slot + 1) % Math.max(1, inflight.length);
     return slot;
@@ -910,7 +924,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   function requested(index: number): boolean {
     return (
       queue.includes(index) ||
-      caching.get(index) === generation ||
+      caching.has(index) ||
       inflight.some((flight) => flight !== null && flight.index === index && flight.generation === generation)
     );
   }
@@ -924,7 +938,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
         queue.shift();
         continue;
       }
-      if (kept.has(index)) {
+      if (kept.has(index) || uncacheable.has(index)) {
         queue.shift();
         continue;
       }
@@ -935,11 +949,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       const atGeneration = generation;
       const id = nextId();
       const cached = awaitReply(id);
-      caching.set(index, atGeneration);
-      const settled = (): void => {
-        if (caching.get(index) === atGeneration) caching.delete(index);
-      };
-      cached
+      const ready = cached
         .then((reply) => {
           if (
             reply.ok === true &&
@@ -949,17 +959,29 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
             reply.facts !== undefined
           ) {
             kept.set(index, reply.facts);
+          } else if (
+            reply.ok === false &&
+            reply.code === "cache" &&
+            reply.epoch === epoch &&
+            atEpoch === epoch &&
+            atGeneration === generation
+          ) {
+            uncacheable.add(index);
           }
         })
         .catch(() => undefined)
-        .finally(settled);
+        .finally(() => {
+          if (caching.get(index) === ready) caching.delete(index);
+        });
+      caching.set(index, ready);
       // dispatchFetch never throws and its outcome never rejects, a closed
       // pool included, so this chain cannot reject.
       void dispatchFetch(slot, index, true, id).then((outcome) => {
         // A refused or aborted prefetch is never answered on the port.
         if (!outcome.ok) {
+          const settle = waiters.get(id);
           waiters.delete(id);
-          settled();
+          settle?.({ kind: "cached", ok: false });
         }
       });
     }
@@ -996,8 +1018,17 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
           }
         }
         if (ticket.done) return;
+        warmStackDecoder(pool);
         const atEpoch = await ensureStack();
         if (ticket.done) return;
+        // A second fetch would abort the same port's in-flight prefetch.
+        // Join only this index. A failed admission falls through to demand.
+        const ready = caching.get(index);
+        if (ready !== undefined) {
+          await ready;
+          if (ticket.done) return;
+          if (trapped) continue;
+        }
         if (kept.has(index)) {
           const reply = await request({ kind: "show", index });
           if (ticket.done) return;
@@ -1279,7 +1310,12 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       ) {
         return Promise.resolve({ status: "shown", index, facts: shownFacts, resident: true });
       }
+      // Joining a prefetch delays the next worker request. Retire the
+      // older demand now so its late frame cannot draw during that wait.
+      if (showing !== null && caching.has(index) && !trapped) worker?.postMessage({ kind: "supersede" });
       supersede();
+      const queued = queue.indexOf(index);
+      if (queued !== -1) queue.splice(queued, 1);
       flushPending();
       return new Promise<ShowResult>((resolve) => {
         const ticket: ShowTicket = { index, resolve, done: false };
@@ -1291,9 +1327,10 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       live();
       if (!Array.isArray(indices)) throw new OcelliError("InvalidValue", "prefetch takes a list of indices");
       const checked = indices.map((index) => checkIndex(index));
-      if (!available) return;
+      // A zero budget keeps no frame, so a prefetch would only decode twice.
+      if (!available || budget === 0) return;
       for (const index of checked) {
-        if (kept.has(index) || (index === shownIndex && shownEpoch === epoch) || requested(index)) continue;
+        if (showing?.index === index || kept.has(index) || (index === shownIndex && shownEpoch === epoch) || requested(index)) continue;
         queue.push(index);
       }
       if (queue.length === 0) return;

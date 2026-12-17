@@ -6,6 +6,59 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ## Unreleased
 
+## v0.1.1
+
+### Highlights
+
+Dual-view stack playback reached 29.9 to 30.1 frames per second per view
+on the equipped Linux workstation in CT/CT and CT/PT trials at device
+pixel ratio 2. The packaged viewer's worst median p95 latency was
+19.5 ms across three runs per case. The migration trial showed no loading
+flashes during the measured playback.
+
+### Changed
+
+- Stack navigation reuses an idle decoder and shares matching prefetch
+  work. CPU rendering reuses its geometry and display tables and presents
+  through a transient view over the render worker's memory.
+- Matching resident frames can share decoded samples. Eligible 16-bit
+  frames use a compact representation between the decode and render workers.
+- The npm release aligns `@ocelli/wasm`, `@ocelli/core` and
+  `@ocelli/react` at 0.1.1.
+
+### Fixed
+
+- Mask and VOI LUT changes attach only to the cached content and dimensions
+  that match the displayed frame. Refreshing the same resident frame keeps
+  its accepted mask and VOI LUT.
+
+### Known limitations
+
+- The legacy Cornerstone viewer opened a fresh study faster and used less
+  CPU and browser memory in the matched trial. At DPR 2 the incumbent
+  draws at CSS resolution. The equal-backing-size comparison used DPR 1.
+  See the [benchmark workloads and measurements](https://github.com/tensorbee/ocelli/blob/v0.1.1/docs/lld/benchmarks.md).
+- The CPU raster reserves geometry and display buffers on first use.
+  The stack path requires `OffscreenCanvas`. Masked linear rendering
+  through the render session can refuse a draw for a Stops linear palette.
+- The stack follows the declared DICOM VOI function. The default LINEAR
+  function can differ from the legacy viewer's LINEAR_EXACT display.
+  Manual windowing reports `voi-lut-active` while a VOI LUT is installed.
+  Palette lookup uses stored samples. CPU decoding applies supported
+  matrix and tone-curve ICC profiles. Unsupported profiles stay unapplied,
+  and GPU ICC is unavailable.
+- The migrated stack expects complete Part 10 instances and cannot decode
+  Float Pixel Data or Double Float Pixel Data on that route. XA, XRF,
+  Enhanced XA and Enhanced XRF skip Modality LUT Sequences. This differs
+  from the legacy viewer for standard XRF and Enhanced XA.
+- Against Cornerstone3D 5.8.2, all 71 judged monochrome stack views and
+  three reformats passed. Every compared pixel was within one 8-bit display
+  code. The report lists 59 unmeasured views and 21 unsupported source rows.
+  The comparison has no qualified perceptual threshold for colour and
+  ultrasound. See the [comparator scope](https://github.com/tensorbee/ocelli/blob/v0.1.1/docs/lld/comparator.md).
+- The 0.x API carries no stability promise. The packages are published to
+  npm. Publication of the Rust crates to crates.io is deferred.
+
 ## v0.1.0
 
 ### Highlights

@@ -1,7 +1,7 @@
 # The comparator, the oracle's judging half
 
-**F-IDs that contributed:** F-011, F-012, F-013, F-015, F-X012, F-X003, F-103, F-X021
-**Last updated:** 2026-11-01
+**F-IDs that contributed:** F-011, F-012, F-013, F-015, F-X012, F-X003, F-103, F-X021, F-322
+**Last updated:** 2026-12-13
 
 HLD section 11 says the harness "pushes the same study through both stacks and
 compares frames within a written per-modality tolerance, with metadata diffed
@@ -1286,8 +1286,19 @@ samples the analytic index. `reslice_nearest` rounds a positive half away
 from zero. The displayed byte is the thin composite of the 1024 colour
 table, not the stack LUT. Four samples around the integer pixel are then
 tested against the projected eight-corner bounds of the index box. A
-partial pixel blends that colour with black by `(value * hits + 2) / 4`.
-A pixel outside the quad is black.
+partial pixel blends that colour with black. A pixel outside the quad
+is black.
+
+The producer reads the SwiftShader backend recorded by the reference
+page for each of stacks and volumes. On Subzero the four coverage samples
+resolve in two stages. Average each pair of bytes rounding up, then
+average the pair results rounding up again. Three white samples and
+one black produce 192. The volume ray matrix also uses separate float32
+products and additions, which can place the box exit exactly at slab
+entry on a grazing ray. On the LLVM reference the producer uses
+`(value * hits + 2) / 4` and one rounding per dot product. Records
+without a backend retain this earlier convention. The comparison
+predicates and reference pixels are independent of this selection.
 
 This matches the three reference frames of
 `volume__synthetic__ct_series_uniform`. Non-uniform spacing is still refused

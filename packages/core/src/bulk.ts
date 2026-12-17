@@ -41,16 +41,35 @@ export interface WasmMemory {
 }
 
 /**
+ * The wire form of one frame's samples.
+ *
+ * `f32` is four little-endian bytes per sample, the form every route sent
+ * before F-325. `u16` is one little-endian word per sample, and is sent only
+ * when the decode route proved every sample is an exact unsigned integer in
+ * `0..=65535`, the rule `new_compact` admits. A receiver never infers the
+ * form from the buffer's length: the handoff names it, and a length that
+ * does not match the named form's rule is refused.
+ */
+export type SampleFormat = "f32" | "u16";
+
+/**
  * Identity and sample length for one section 24 frame transfer.
  *
- * `bytes` is the length `buffer.byteLength` must match. The other fields are
- * the frame identity and are not lengths.
+ * `bytes` is the length `buffer.byteLength` must match, in the form
+ * `sampleFormat` names. The other fields are the frame identity and are not
+ * lengths.
  */
 export interface HandoffMeta {
   readonly series: number;
   readonly instance: number;
   readonly frame: number;
   readonly bytes: number;
+  /**
+   * The wire form of `bytes`. Absent is `f32`, the only form `writeFrame`
+   * sends. The stock decode worker names the form on its port message, and
+   * the stock render worker copies it here before the handoff.
+   */
+  readonly sampleFormat?: SampleFormat;
 }
 
 /** Section 24's decode-to-render message. The buffer is transferred, not copied. */
@@ -82,6 +101,13 @@ export interface BulkSink {
    * returns 0 and leaves the current slot.
    */
   commitAllocated?(ticket: number, len: number, meta: unknown): number;
+  /**
+   * Commit the same slot when the wire is `u16` samples, F-325. A stale
+   * ticket returns 0. A sink without this export refuses a u16 wire rather
+   * than reading its words as f32 samples, which would be a quietly wrong
+   * pixel.
+   */
+  commitAllocatedU16?(ticket: number, len: number, meta: unknown): number;
   /** Drop that same ticket. A foreign ticket does not drop the current slot. */
   releaseAllocated?(ticket: number): void;
 }
@@ -120,6 +146,21 @@ export interface SessionBulkExports extends WasmMemory {
   ): number;
   commit_selected_frame?(ticket: number, len: number, viewport: number, columns: number, rows: number, index: number, epoch: number): number;
   commit_cached_frame?(
+    ticket: number,
+    len: number,
+    viewport: number,
+    columns: number,
+    rows: number,
+    index: number,
+    epoch: number,
+    content: bigint,
+  ): number;
+  /**
+   * F-325. The same commit when the wire is `u16` samples. Optional, so a
+   * module built before the export refuses the route instead of reading the
+   * words as f32 samples.
+   */
+  commit_cached_frame_u16?(
     ticket: number,
     len: number,
     viewport: number,
@@ -292,6 +333,15 @@ export interface DicomwebResponseSink {
  * The view is constructed between `alloc` and `set` and is unreachable
  * afterwards, which is the only arrangement that is safe across a memory
  * growth. Do not refactor the view out of this function.
+ *
+ * The bytes are always f32 samples. A u16 wire goes through
+ * `acceptTransferredFrame`. A sink with `commitAllocated` refuses a
+ * `sampleFormat` key as an unknown `FrameCommitMeta` option, `UnknownOption`
+ * with `error.option` set. A stand-in sink without it does not validate the
+ * meta, so it reads an absent or undefined `sampleFormat` as `"f32"`, as
+ * the handoff does, and refuses any other value but `"f32"` with
+ * `InvalidValue`, the code `acceptTransferredFrame` gives a bad form, before
+ * the allocation.
  */
 export function writeFrame(
   wasm: WasmMemory,
@@ -299,6 +349,15 @@ export function writeFrame(
   bytes: Uint8Array,
   meta: unknown,
 ): void {
+  if (
+    session.commitAllocated === undefined &&
+    typeof meta === "object" &&
+    meta !== null &&
+    (meta as { sampleFormat?: unknown }).sampleFormat !== undefined &&
+    (meta as { sampleFormat?: unknown }).sampleFormat !== "f32"
+  ) {
+    throw new OcelliError("InvalidValue", "writeFrame commits f32 samples only");
+  }
   if (session.commitAllocated !== undefined) {
     // The generic refusal names the type. This message is the one callers match.
     if (typeof meta !== "object" || meta === null) {
@@ -316,7 +375,7 @@ export function writeFrame(
   try {
     // Build the view AFTER the allocation. Use it immediately. Let it go.
     new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
-    const code = commitOwned(session, ptr, bytes.byteLength, meta, ticket);
+    const code = commitOwned(session, ptr, bytes.byteLength, meta, ticket, "f32");
     if (code === 0) {
       throw new OcelliError("CommitRefused", "commit refused");
     }
@@ -418,6 +477,44 @@ export function sessionBulkSink(wasm: SessionBulkExports): BulkSink {
       wasm.release_bulk(presented);
       ticket = 0;
     },
+    /**
+     * F-325. The same slot, committed from a u16 wire. Only a cached stack
+     * frame takes this route: the other commits have no u16 export, and a
+     * u16 wire committed through one would be read as f32 samples. A
+     * content id without both stack positions is the same refusal
+     * `commitAllocated` makes.
+     */
+    commitAllocatedU16(presented: number, len: number, meta: unknown): number {
+      if (presented === 0 || presented !== ticket) {
+        return 0;
+      }
+      const fields = frameCommitMeta(meta);
+      if (
+        fields.stackIndex === undefined ||
+        fields.stackEpoch === undefined ||
+        fields.content === undefined
+      ) {
+        throw new OcelliError(
+          "InvalidValue",
+          "a u16 wire is committed only to a cached stack frame",
+        );
+      }
+      if (!wasm.commit_cached_frame_u16) {
+        throw new OcelliError("ExportUnavailable", "u16 cached-frame export is unavailable");
+      }
+      const code = wasm.commit_cached_frame_u16(
+        presented,
+        len,
+        fields.viewport,
+        fields.columns,
+        fields.rows,
+        fields.stackIndex,
+        fields.stackEpoch,
+        fields.content,
+      );
+      ticket = 0;
+      return code;
+    },
   };
 }
 
@@ -511,6 +608,12 @@ export function exportDecodedFrame(
  * fields are forwarded beside the handoff, so a stack position and a
  * content id select the selected-frame and cached-frame routes through the
  * ticketed sink, as `writeFrame`'s meta does.
+ *
+ * F-325. `meta.sampleFormat` names the wire's form. A u16 handoff is
+ * committed through the sink's u16 export and refused when the sink has
+ * none, and its length must be whole words. The exact rule, one or three
+ * words per extent pixel, is the render worker's to check against the
+ * facts record, which carries the f32 length the decode wrote.
  */
 export function acceptTransferredFrame(
   wasm: WasmMemory,
@@ -524,13 +627,28 @@ export function acceptTransferredFrame(
     throw new OcelliError("InvalidOptions", "frame meta is not an object");
   }
   refuseUnknownOptions("FrameCommitMeta", target, FRAME_COMMIT_META_KEYS);
+  const format = sampleFormatOf(meta.sampleFormat);
   if (buffer.byteLength !== meta.bytes) {
     throw new OcelliError(
       "LengthMismatch",
       `handoff length ${buffer.byteLength} disagrees with meta.bytes ${meta.bytes}`,
     );
   }
+  if (format === "u16" && meta.bytes % 2 !== 0) {
+    throw new OcelliError(
+      "LengthMismatch",
+      `u16 handoff length ${meta.bytes} is not a whole number of words`,
+    );
+  }
   const fields = frameCommitMeta(target);
+  if (
+    format === "u16" &&
+    (fields.stackIndex === undefined || fields.stackEpoch === undefined || fields.content === undefined)
+  ) {
+    // Only a cached stack frame has a u16 export. Refused here, before
+    // `alloc`, like the other target refusals.
+    throw new OcelliError("InvalidValue", "a u16 wire is committed only to a cached stack frame");
+  }
   const committed = { handoff: meta, ...fields };
 
   const len = buffer.byteLength;
@@ -543,7 +661,7 @@ export function acceptTransferredFrame(
   try {
     // Build the view AFTER the allocation. Use it immediately. Let it go.
     new Uint8Array(wasm.memory.buffer, ptr, len).set(new Uint8Array(buffer));
-    const code = commitOwned(session, ptr, len, committed, ticket);
+    const code = commitOwned(session, ptr, len, committed, ticket, format);
     if (code === 0) {
       throw new OcelliError("CommitRefused", "commit refused");
     }
@@ -559,11 +677,39 @@ function commitOwned(
   len: number,
   meta: unknown,
   ticket: number,
+  format: SampleFormat,
 ): number | void {
+  if (format === "u16") {
+    // A u16 wire is committed through the u16 export or not at all: reading
+    // its words as f32 samples would draw a wrong pixel and commit it.
+    if (session.commitAllocatedU16 === undefined) {
+      throw new OcelliError(
+        "ExportUnavailable",
+        "the sink has no u16 frame commit export",
+      );
+    }
+    return session.commitAllocatedU16(ticket, len, meta);
+  }
   if (session.commitAllocated !== undefined) {
     return session.commitAllocated(ticket, len, meta);
   }
   return session.commit_frame(ptr, len, meta);
+}
+
+/**
+ * The wire form a handoff names, checked.
+ *
+ * Absent is `f32`, the form `writeFrame` and every caller before F-325
+ * sends. A u16 wire is never inferred from its length: a length that is
+ * half the f32 length proves nothing about the words, so the form is named
+ * and any other value is refused.
+ */
+function sampleFormatOf(value: unknown): SampleFormat {
+  if (value === undefined) return "f32";
+  if (value !== "f32" && value !== "u16") {
+    throw new OcelliError("InvalidValue", "handoff sampleFormat is not f32 or u16");
+  }
+  return value;
 }
 
 function frameCommitMeta(meta: unknown): FrameCommitMeta {

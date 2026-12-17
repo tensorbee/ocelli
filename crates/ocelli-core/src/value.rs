@@ -12,8 +12,25 @@
 
 /// A raw value from Pixel Data (7FE0,0010), after unpacking and any signed
 /// interpretation, and before any LUT.
-#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, bytemuck::NoUninit)]
 pub struct Stored(pub f32);
+
+impl Stored {
+    /// Little-endian bytes of a slice of stored samples, without copying.
+    ///
+    /// On a little-endian host this is a zero-copy view of the same memory.
+    /// On a big-endian host it returns `None` and the caller must fall back
+    /// to a per-sample copy, because the wire form is little-endian.
+    #[must_use]
+    pub fn as_le_bytes(samples: &[Self]) -> Option<&[u8]> {
+        if cfg!(target_endian = "little") {
+            Some(bytemuck::cast_slice(samples))
+        } else {
+            None
+        }
+    }
+}
 
 /// A value after the modality LUT, which is Hounsfield units for CT.
 #[derive(Clone, Copy, Debug)]

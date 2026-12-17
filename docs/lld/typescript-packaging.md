@@ -1,7 +1,7 @@
 # TypeScript packaging
 
-**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299, F-325
+**Last updated:** 2026-12-16
 
 What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves it.
 
@@ -16,7 +16,11 @@ What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves
 `@ocelli/react` publishes the viewport pump, the hook and the host component.
 F-301 adds `useStackView` and `OcelliStackView` with its props type
 `OcelliStackViewProps`, the binding of `@ocelli/core`'s `createStackView`.
-`jsdom` and `@testing-library/react` are workspace devDependencies used by the
+F-325 adds `OcelliStackView`'s per-render key cache: one `WeakMap` keyed by the
+`entries` array and one by the `display` object, each reusing the last key when
+the array object and its field values are unchanged, and forwarding an entry
+that gains an unknown own key as invalid rather than keying it by its known
+fields. `jsdom` and `@testing-library/react` are workspace devDependencies used by the
 component test. Neither is a dependency of the published package. `@ocelli/core`
 now also publishes F-021's
 bounded DICOMweb transport and one-write response-sink contract, and F-035's
@@ -104,11 +108,12 @@ excludes the two test globs. A compiled test is not a library output. Public mod
 re-exported from `index.ts`, including F-021's DICOMweb client, request
 options, errors, response kinds, sink contract, and one-write helper, and
 F-035's `exportDecodedFrame`, `acceptTransferredFrame` and
-`transferredFrameMessage`.
+`transferredFrameMessage`. F-325 adds `SampleFormat`, the wire form a frame
+message names, `"f32"` or `"u16"`.
 
 | Module | Holds |
 |--------|-------|
-| `bulk.ts` | Frame writes, the F-021 one-write DICOMweb response sink, and the F-035 decode-to-render handoff |
+| `bulk.ts` | Frame writes, the F-021 one-write DICOMweb response sink, and the F-035 decode-to-render handoff, including F-325's `SampleFormat` and the optional u16 commit |
 | `dicomweb.ts` | Bounded WADO-RS, WADO-URI, and QIDO-RS request construction, validation, authentication, cancellation, and response transfer |
 | `ring.ts` | The event ring's consumer side, including `drainRing` over a copied buffer |
 | `commands.ts` | Little-endian packing of the eleven stack commands and one submit per frame |
@@ -209,13 +214,23 @@ message is posted to the page as well as to the port, and no `ArrayBuffer`
 travels from either worker back to the page.
 `commit_cached_frame` takes a target carrying `stackIndex`, `stackEpoch` and
 `content`, `commit_selected_frame` takes the two stack keys without
-`content`, and `commit_frame` takes the generation otherwise. A stale index
+`content`, and `commit_frame` takes the generation otherwise. F-325 adds the
+optional `commit_cached_frame_u16`, which the sink calls when the frame message
+names `sampleFormat: "u16"`, and `SampleFormat = "f32" | "u16"` names the wire.
+The stock pool's decode and render workers ship in the same `@ocelli/core`
+build, so they always agree, and a caller that passes its own `decodeWorker`
+or `renderWorker` factory must supply one from the same build. The render worker requires the field and
+refuses a frame without it with `attribute`. `bulk.ts` alone defaults an absent
+handoff form to `"f32"`, and a sink without the u16 export throws
+`ExportUnavailable` rather than reading the words as f32. A stale index
 or epoch comes back as `OcelliError` code `CommitRefused` with the slot
 already released by the session, and a missing selected-frame or
 cached-frame export throws `ExportUnavailable` and is released through
 `releaseAllocated`. A buffer length that disagrees with `meta.bytes` throws
-`LengthMismatch`, and a lone stack key or a `content` without both stack keys
-throws `InvalidValue`, each before `alloc`, so a refused call neither grows
+`LengthMismatch`, a u16 handoff whose length is not whole words throws
+`LengthMismatch`, and a lone stack key, a `content` without both stack keys or
+a u16 handoff to a target that is not a cached stack frame throws
+`InvalidValue`, each before `alloc`, so a refused call neither grows
 linear memory nor copies. `transferredFrameMessage` returns the section 24 frame
 message and the transfer list `[buffer]`. It does not call `postMessage` and
 it does not build a view. A third production file is still not granted, so
