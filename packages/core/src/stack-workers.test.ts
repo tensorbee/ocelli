@@ -975,6 +975,23 @@ describe("F-302 AC6, releaseBodies() is the page-level purge of staged bodies", 
     pool.close();
   });
 
+  it("counts no slot a lazy stock pool never started", async () => {
+    vi.stubGlobal("navigator", { hardwareConcurrency: 4 });
+    const workers: (Worker & Recorded)[] = [];
+    vi.stubGlobal("Worker", function () {
+      const worker = emptyWorker();
+      workers.push(worker);
+      return worker;
+    });
+    const pool = openStackDecodePool({}, { modules: MODULES });
+    expect(pool.size).toBe(4);
+    // The stock default starts slot 0 at open and the rest on first demand.
+    expect(workers).toHaveLength(1);
+    expect(await pool.releaseBodies()).toBe(0);
+    expect(workers).toHaveLength(1);
+    pool.close();
+  });
+
   it("a closed pool resolves 0 and posts nothing", async () => {
     const worker = emptyWorker();
     const pool = openStackDecodePool({}, { modules: MODULES, decodeWorkers: 1, decodeWorker: () => worker });

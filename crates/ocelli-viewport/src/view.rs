@@ -212,21 +212,39 @@ impl View {
     /// unequal to itself, including a NaN compared with the same bits.
     #[must_use]
     pub fn cache_key(&self) -> [u64; 14] {
+        // Destructured with no rest pattern, so a field added to `View` does
+        // not compile here until the key names it.
+        let Self {
+            pan_x,
+            pan_y,
+            zoom,
+            radians,
+            flip_horizontal,
+            flip_vertical,
+            column_mm,
+            row_mm,
+            shift_col,
+            shift_row,
+            fitted,
+            anchor_x,
+            anchor_y,
+            fit_scale,
+        } = *self;
         [
-            self.pan_x.to_bits(),
-            self.pan_y.to_bits(),
-            self.zoom.to_bits(),
-            self.radians.to_bits(),
-            u64::from(self.flip_horizontal),
-            u64::from(self.flip_vertical),
-            self.column_mm.to_bits(),
-            self.row_mm.to_bits(),
-            self.shift_col.to_bits(),
-            self.shift_row.to_bits(),
-            u64::from(self.fitted),
-            self.anchor_x.to_bits(),
-            self.anchor_y.to_bits(),
-            self.fit_scale.to_bits(),
+            pan_x.to_bits(),
+            pan_y.to_bits(),
+            zoom.to_bits(),
+            radians.to_bits(),
+            u64::from(flip_horizontal),
+            u64::from(flip_vertical),
+            column_mm.to_bits(),
+            row_mm.to_bits(),
+            shift_col.to_bits(),
+            shift_row.to_bits(),
+            u64::from(fitted),
+            anchor_x.to_bits(),
+            anchor_y.to_bits(),
+            fit_scale.to_bits(),
         ]
     }
 
@@ -936,5 +954,113 @@ fn rounded_shift(sig: u64, shift: i32) -> u64 {
         main.saturating_add(1)
     } else {
         main
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::View;
+
+    /// Each camera field changed alone changes the cache key.
+    ///
+    /// The CPU raster reuses its geometry while this key is unchanged, so a
+    /// field the key dropped would let a view with that field changed draw
+    /// through another view's map. `fitted` is the one a draw cannot reach
+    /// through the public setters alone, since `fit` also moves the anchor
+    /// and the fit scale, but `View::decode` builds a fitted view whose other
+    /// fields equal `View::new()`'s, and its inverse differs.
+    #[test]
+    fn every_camera_field_changes_the_cache_key() {
+        let base = View::new();
+        let changed = [
+            ("pan_x", View { pan_x: 1.0, ..base }),
+            ("pan_y", View { pan_y: 1.0, ..base }),
+            ("zoom", View { zoom: 2.0, ..base }),
+            (
+                "radians",
+                View {
+                    radians: 0.5,
+                    ..base
+                },
+            ),
+            (
+                "flip_horizontal",
+                View {
+                    flip_horizontal: true,
+                    ..base
+                },
+            ),
+            (
+                "flip_vertical",
+                View {
+                    flip_vertical: true,
+                    ..base
+                },
+            ),
+            (
+                "column_mm",
+                View {
+                    column_mm: 2.0,
+                    ..base
+                },
+            ),
+            (
+                "row_mm",
+                View {
+                    row_mm: 2.0,
+                    ..base
+                },
+            ),
+            (
+                "shift_col",
+                View {
+                    shift_col: 0.5,
+                    ..base
+                },
+            ),
+            (
+                "shift_row",
+                View {
+                    shift_row: 0.5,
+                    ..base
+                },
+            ),
+            (
+                "fitted",
+                View {
+                    fitted: true,
+                    ..base
+                },
+            ),
+            (
+                "anchor_x",
+                View {
+                    anchor_x: 3.0,
+                    ..base
+                },
+            ),
+            (
+                "anchor_y",
+                View {
+                    anchor_y: 3.0,
+                    ..base
+                },
+            ),
+            (
+                "fit_scale",
+                View {
+                    fit_scale: 2.0,
+                    ..base
+                },
+            ),
+        ];
+        let base_key = base.cache_key();
+        for (field, view) in changed {
+            assert_ne!(
+                view.cache_key(),
+                base_key,
+                "{field} alone must change the key"
+            );
+        }
     }
 }

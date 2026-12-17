@@ -544,7 +544,7 @@ at `usize::MAX`, so a 512 by 512 monochrome frame with neither is 1,048,576 byte
 and a u16 frame is charged the same 4 bytes per sample. That is
 why this crate depends on `ocelli-core`, which `ocelli-pixel` already did.
 
-`crates/ocelli-wasm/src/session.rs` holds one `ImageCache<CommittedFrame>`
+`crates/ocelli-wasm/src/session.rs` holds one `ImageCache<CommittedFrame<CompactSamples>>`
 in the session of the render worker's instance, decision D5 unchanged.
 **The budget is the caller's and the default is 0, which is off.** With a
 budget of 0 a commit inserts nothing and pushes no cache event, so a caller

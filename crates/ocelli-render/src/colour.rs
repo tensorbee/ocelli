@@ -1218,12 +1218,40 @@ mod tests {
         let Ok(sequence) = sequence else {
             unreachable!("a monochrome chain");
         };
+        // An 8-bit item declares 0 to 255, so its scale differs from the
+        // 16-bit item's, the small declared range the address must rescale.
+        let small = ocelli_pixel::LutDescriptor::new(3, 0, 8, vec![0.0, 100.0, 255.0]);
+        let small_modality = ocelli_pixel::ModalityTransform::new(None, Some(1.0), Some(0.0));
+        let (Ok(small), Ok(small_modality)) = (small, small_modality) else {
+            unreachable!("a legal 8-bit item and the identity rescale");
+        };
+        let small_voi = ocelli_pixel::VoiTransform::new(
+            Some(small),
+            &[],
+            &[],
+            0,
+            VoiFunction::Linear,
+            0.0,
+            1.0,
+        );
+        let Ok(small_voi) = small_voi else {
+            unreachable!("an item is always a stage 2");
+        };
+        let small_sequence = ocelli_pixel::LutChain::new(
+            small_modality,
+            small_voi,
+            PhotometricInterpretation::Monochrome2,
+            ocelli_pixel::PresentationLutEvidence::Absent,
+        );
+        let Ok(small_sequence) = small_sequence else {
+            unreachable!("a monochrome chain");
+        };
         for lut_id in [super::PresetId::Grey, super::PresetId::Stops] {
             let lut = super::ColourLut::preset(lut_id, PhotometricInterpretation::Monochrome2);
             let Ok(lut) = lut else {
                 unreachable!("both presets are available");
             };
-            for chain in [&window, &exact, &sequence] {
+            for chain in [&window, &exact, &sequence, &small_sequence] {
                 for ramp in [false, true] {
                     let address = super::PresetAddress::new(&lut, chain, ramp);
                     let Ok(address) = address else {

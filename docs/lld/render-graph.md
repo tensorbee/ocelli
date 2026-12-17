@@ -709,8 +709,9 @@ Settled nearest draws of unmasked, axis-aligned monochrome frames use
 the same inverse at device centres. When both off-diagonal terms are
 zero, a row index depends only on y and a column index only on x. The
 raster maps up to 1024 columns at a time, reuses identical rows and
-checks every column before copying a uniform run pattern. Exact 16-bit
-integer samples resolve through a per-raster preset table of 98,304
+checks every column before copying a uniform run pattern. On every
+nearest monochrome draw, settled or interacting, masked or rotated, exact
+16-bit integer samples resolve through a per-raster preset table of 98,304
 entries, keyed over `[-32768, 65536)` and filled lazily per generation.
 A presentation change advances the generation and invalidates the whole
 table in O(1). The settled nearest geometry, the linear draw's per-axis

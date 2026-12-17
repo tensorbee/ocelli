@@ -962,6 +962,123 @@ describe("AC28 and AC29, prefetch", () => {
     expect(fetches(w.decode)).toHaveLength(before);
   });
 
+  it("prefetches nothing under a zero frame budget", async () => {
+    const w = await world(undefined, 0);
+    w.view.prefetch([4, 5]);
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.prefetch === true)).toHaveLength(0);
+  });
+
+  it("does not prefetch again an index the cache refused to keep", async () => {
+    const w = await world();
+    w.view.prefetch([4]);
+    await settle();
+    const first = fetches(w.decode)[0] as Message;
+    w.render().emit({ kind: "cached", id: first.id, ok: false, index: 4, epoch: first.epoch, code: "cache" });
+    const worker = w.decode.find((candidate) => candidate.messages.includes(first));
+    worker?.emit({
+      kind: "fetched",
+      id: first.id,
+      portId: first.portId,
+      generation: first.generation,
+      ok: true,
+      facts: new ArrayBuffer(76),
+      frames: 1,
+      modality: "OT",
+    });
+    await settle();
+    w.view.prefetch([4]);
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.index === 4)).toHaveLength(1);
+    const shown = w.view.show(4);
+    await settle();
+    const demands = fetches(w.decode).filter((fetch) => fetch.index === 4 && fetch.prefetch !== true);
+    expect(demands).toHaveLength(1);
+    answer(w, demands[0] as Message);
+    expect(await shown).toMatchObject({ status: "shown", index: 4 });
+    // A new stack is a new epoch, whose cache may keep the frame.
+    w.view.setStack(ENTRIES);
+    await settle();
+    const before = fetches(w.decode).filter((fetch) => fetch.index === 4 && fetch.prefetch === true).length;
+    w.view.prefetch([4]);
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.index === 4 && fetch.prefetch === true)).toHaveLength(before + 1);
+  });
+
+  it("prefetches again an index refused for another reason or by an older epoch", async () => {
+    const w = await world();
+    const refuse = (index: number, code: string, epochShift: number): void => {
+      const fetch = fetches(w.decode).filter((each) => each.index === index).at(-1) as Message;
+      w.render().emit({
+        kind: "cached",
+        id: fetch.id,
+        ok: false,
+        index,
+        epoch: (fetch.epoch as number) + epochShift,
+        code,
+      });
+      const worker = w.decode.find((candidate) => candidate.messages.includes(fetch));
+      worker?.emit({
+        kind: "fetched",
+        id: fetch.id,
+        portId: fetch.portId,
+        generation: fetch.generation,
+        ok: true,
+        facts: new ArrayBuffer(76),
+        frames: 1,
+        modality: "OT",
+      });
+    };
+    // A refusal that is not the cache's is transient, so the index stays
+    // prefetchable.
+    w.view.prefetch([4]);
+    await settle();
+    refuse(4, "decode", 0);
+    await settle();
+    w.view.prefetch([4]);
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.index === 4)).toHaveLength(2);
+    // A cache refusal naming another epoch says nothing about this one.
+    w.view.prefetch([5]);
+    await settle();
+    refuse(5, "cache", 1);
+    await settle();
+    w.view.prefetch([5]);
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.index === 5)).toHaveLength(2);
+  });
+
+  it("shows a queued prefetch index once, so a freed decoder does not decode it again", async () => {
+    const w = await world();
+    // Two decode workers: 4 and 5 go now and 6 waits in the queue.
+    w.view.prefetch([4, 5, 6]);
+    await settle();
+    expect(fetches(w.decode).map((fetch) => fetch.index)).toEqual([4, 5]);
+    const shown = w.view.show(6);
+    await settle();
+    for (const fetch of fetches(w.decode).filter((each) => each.index !== 6)) answer(w, fetch);
+    await settle();
+    const sixes = fetches(w.decode).filter((fetch) => fetch.index === 6);
+    expect(sixes).toHaveLength(1);
+    answer(w, sixes[0] as Message);
+    await shown;
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.index === 6)).toHaveLength(1);
+  });
+
+  it("does not prefetch the index a pending show is already fetching", async () => {
+    const w = await world();
+    const shown = w.view.show(2);
+    w.view.prefetch([2]);
+    await settle();
+    const twos = fetches(w.decode).filter((fetch) => fetch.index === 2);
+    expect(twos).toHaveLength(1);
+    answer(w, twos[0] as Message);
+    await shown;
+    await settle();
+    expect(fetches(w.decode).filter((fetch) => fetch.index === 2)).toHaveLength(1);
+  });
+
   it("joins the requested prefetch while it is decoding, then shows the cached frame", async () => {
     const w = await world();
     w.view.prefetch([4]);

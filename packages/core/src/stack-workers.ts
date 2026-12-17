@@ -159,7 +159,11 @@ export interface StackWorkerOptions {
   readonly defaultWindow?: DefaultWindowRule;
   /** F-303. The PET percentile window. Default `null`, off. */
   readonly ptWindow?: PercentileWindowRule | null;
-  /** Starts decode worker `index`, for a host that builds its own workers. */
+  /**
+   * Starts decode worker `index`, for a host that builds its own workers.
+   * Each must come from the same `@ocelli/core` build as the view's render
+   * worker, because the frame message's `sampleFormat` field is required.
+   */
   readonly decodeWorker?: (index: number) => Worker;
   readonly fetch?: StackFetchOptions;
 }

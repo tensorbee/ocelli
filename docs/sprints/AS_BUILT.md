@@ -9605,11 +9605,13 @@ C. The tests run the CPU raster, tier C.
 **User-facing documentation.** No change. The shipped stack worker repairs
 the state from its kept wires and the folder viewer never prefetches, so no
 drawn bytes change today. On a stack that lists one frame twice the cache
-pressure now counts the kept mask and table.
+pressure now counts the kept mask and table, and so does a `setStack` that
+keeps a resident frame's URL and frame, whose next prefetch re-caches it.
 **Deviations from the design plan.** None.
-**Notes for future sessions.** A stack that lists the same URL and frame
-twice maps both indices to one `FrameKey`, which is the only shipped route
-to a same-content re-cache.
+**Notes for future sessions.** Two shipped routes reach a same-content
+re-cache. A stack that lists the same URL and frame twice maps both indices
+to one `FrameKey`, and a `setStack` that keeps a URL and frame keeps the
+cache entry, so the next prefetch of that index re-caches it.
 
 ## F-325, Promote the F-322 CPU experiments, completed 2026-12-16
 
@@ -9623,8 +9625,12 @@ resident show adopts the cache entry's shared sample handle instead of
 copying. The decode worker hands exact 16-bit samples to the render worker
 as a u16 wire, and a cold u16 commit shares one handle with its cache entry
 without filling an f32 plane. F-324's re-cache carry covers the u16 prefetch
-path too. Onepost, wasm SIMD, bulk slot reuse and a GPU tier row were tried
-and left out.
+path too. The stock stack decode pool, with no `decodeWorker` factory and no
+explicit `decodeWorkers` count, starts the slots after slot 0 on their
+first dispatch, a show or a prefetch, so a later slot whose construction
+throws answers `aborted` and the next dispatch retries. `OcelliStackView` keys its stack and display per render
+from caches, so an unchanged prop costs no serialisation. Onepost, wasm SIMD,
+bulk slot reuse and a GPU tier row were tried and left out.
 
 **HLD sections implemented.** Sections 16, 18, 20 and 26 and decisions D3,
 D4 and D5.

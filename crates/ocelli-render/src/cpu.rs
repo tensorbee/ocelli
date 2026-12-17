@@ -599,6 +599,7 @@ impl MonoGeometry {
         view: &View,
         source: [u32; 2],
         target: [u32; 2],
+        device: [u32; 2],
         dpr: f64,
         key: GeometryKey,
     ) -> Result<Self, RasterError> {
@@ -613,7 +614,7 @@ impl MonoGeometry {
             rows: Vec::new(),
             tiles: Vec::new(),
         };
-        let _ = geometry.fill(source, target, dpr)?;
+        let _ = geometry.fill(source, target, device, dpr)?;
         Ok(geometry)
     }
 
@@ -631,6 +632,7 @@ impl MonoGeometry {
         view: &View,
         source: [u32; 2],
         target: [u32; 2],
+        device: [u32; 2],
         dpr: f64,
         key: GeometryKey,
     ) -> Result<u32, RasterError> {
@@ -640,13 +642,23 @@ impl MonoGeometry {
         self.key = None;
         self.map = map;
         self.aligned = aligned;
-        let growths = self.fill(source, target, dpr)?;
+        let growths = self.fill(source, target, device, dpr)?;
         self.key = Some(key);
         Ok(growths)
     }
 
     /// Fill the per-axis maps and tile scans in place.
-    fn fill(&mut self, source: [u32; 2], target: [u32; 2], dpr: f64) -> Result<u32, RasterError> {
+    ///
+    /// `device` is the raster's device extent, as [`css_of`] reads it for a
+    /// reduced interaction target, so the maps agree with the per-pixel draw
+    /// whatever the target, not only when the target is the device.
+    fn fill(
+        &mut self,
+        source: [u32; 2],
+        target: [u32; 2],
+        device: [u32; 2],
+        dpr: f64,
+    ) -> Result<u32, RasterError> {
         self.columns.clear();
         self.rows.clear();
         self.tiles.clear();
@@ -662,7 +674,7 @@ impl MonoGeometry {
         }
         self.columns.resize(width, u32::MAX);
         for (x, column) in (0..target[0]).zip(self.columns.iter_mut()) {
-            let css = css_of(x, target[0], target[0], dpr)?;
+            let css = css_of(x, target[0], device[0], dpr)?;
             let point = map.apply(Pt::new(css, 0.0, 0.0));
             *column = texel_of(point.x + INDEX_TO_IMAGE_CENTRE, source[0]).unwrap_or(u32::MAX);
         }
@@ -671,7 +683,7 @@ impl MonoGeometry {
         }
         self.rows.resize(height, u32::MAX);
         for (y, row) in (0..target[1]).zip(self.rows.iter_mut()) {
-            let css = css_of(y, target[1], target[1], dpr)?;
+            let css = css_of(y, target[1], device[1], dpr)?;
             let point = map.apply(Pt::new(0.0, css, 0.0));
             *row = texel_of(point.y + INDEX_TO_IMAGE_CENTRE, source[1]).unwrap_or(u32::MAX);
         }
@@ -1666,11 +1678,20 @@ impl CpuRaster {
     /// [`RasterError::Length`] when the sample count is not three per pixel.
     /// [`RasterError::Unavailable`] when that RGB resolution is refused.
     pub fn accept_rgb_source(stored: &[Stored], source: [u32; 2]) -> Result<(), RasterError> {
+        Self::accept_rgb_count(stored.len(), source)
+    }
+
+    /// [`Self::accept_rgb_source`] by sample count alone, the check it makes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::accept_rgb_source`].
+    pub fn accept_rgb_count(count: usize, source: [u32; 2]) -> Result<(), RasterError> {
         source_extent(source)?;
         let pixels = pixel_count(source)?;
         let columns = usize::try_from(source[0]).map_err(|_| RasterError::Extent)?;
         interleaved_native_rgb()?
-            .accept_source(stored, pixels, columns)
+            .accept_source_len(count, pixels, columns)
             .map_err(color_error)
     }
 
@@ -1864,7 +1885,7 @@ impl CpuRaster {
             .is_some_and(|geometry| geometry.key == Some(key));
         if !current {
             if let Some(geometry) = self.mono_geometry.as_mut() {
-                let growths = geometry.rebuild(view, source, target, self.dpr, key)?;
+                let growths = geometry.rebuild(view, source, target, self.device, self.dpr, key)?;
                 self.allocations = self.allocations.saturating_add(growths);
             } else {
                 // The first build is this raster's initial geometry
@@ -1872,8 +1893,14 @@ impl CpuRaster {
                 // counted as a growth. Counting them would make a first draw
                 // increment the counter and fail the existing "a draw does
                 // not allocate" assertions, which are left unchanged.
-                self.mono_geometry =
-                    Some(MonoGeometry::build(view, source, target, self.dpr, key)?);
+                self.mono_geometry = Some(MonoGeometry::build(
+                    view,
+                    source,
+                    target,
+                    self.device,
+                    self.dpr,
+                    key,
+                )?);
             }
         }
         let geometry = self.mono_geometry.as_ref().ok_or(RasterError::Extent)?;
@@ -4153,6 +4180,93 @@ mod linear_identity {
         assert_eq!(shipped, reference, "{label}");
     }
 
+    /// One settled draw of `stored` through `presentation`, the frame bytes.
+    fn settled_draw(
+        raster: &mut CpuRaster,
+        view: &View,
+        stored: &[Stored],
+        presentation: &Presentation,
+        source: [u32; 2],
+    ) -> Vec<u8> {
+        raster.invalidate();
+        let target = raster.device();
+        let quality = settled(raster, target);
+        let mut out = vec![0_u8; frame_bytes(target)];
+        let drawn = raster.raster_into(
+            view,
+            presentation,
+            stored,
+            RasterGrid { source, target },
+            quality,
+            &mut out,
+        );
+        assert!(drawn.is_ok_and(|result| result.wrote), "{drawn:?}");
+        out
+    }
+
+    /// A raster for the wrap tests, in `mode`, with its source reserved.
+    fn wrap_raster(mode: u32, source: [u32; 2]) -> CpuRaster {
+        let built = CpuRaster::open(16.0, 16.0, 1.0);
+        let Ok(mut raster) = built else {
+            unreachable!("canvas inputs are finite and positive");
+        };
+        assert!(raster.set_interpolation(mode).is_ok());
+        assert!(raster.reserve_source(source[0], source[1]).is_ok());
+        raster
+    }
+
+    /// The linear epoch's wrap clears the corner memo. The first draw stamps
+    /// its entries with epoch 1, and the wrapped epoch restarts at 1, so
+    /// without the clear the second draw would read the first draw's corner
+    /// displays for a different frame.
+    #[test]
+    fn a_wrapped_linear_epoch_never_serves_an_older_draws_corners() {
+        let grey = presentation(Colormap::Grey, 40.0, 400.0);
+        let source = [16_u32, 16];
+        let mut view = View::new();
+        view.fit(16.0, 16.0, source[0], source[1]);
+        view.set_zoom(Zoom::new(1.5));
+        let first = signed_ct_samples(source[0], source[1]);
+        let second: Vec<Stored> = first.iter().map(|sample| Stored(-sample.0)).collect();
+        let mut raster = wrap_raster(1, source);
+        raster.linear_epoch = 0;
+        let _ = settled_draw(&mut raster, &view, &first, &grey, source);
+        assert_eq!(raster.linear_epoch, 1, "the first draw stamps epoch 1");
+        raster.linear_epoch = u32::MAX;
+        let wrapped = settled_draw(&mut raster, &view, &second, &grey, source);
+        assert_eq!(raster.linear_epoch, 1, "the epoch wrapped past zero to 1");
+        let mut fresh = wrap_raster(1, source);
+        let expected = settled_draw(&mut fresh, &view, &second, &grey, source);
+        assert_eq!(wrapped, expected);
+    }
+
+    /// The table generation's wrap clears the preset table. The first draw
+    /// resolves its entries at generation 1, and the wrapped generation
+    /// restarts at 1, so without the clear the second presentation would be
+    /// served the first presentation's bytes.
+    #[test]
+    fn a_wrapped_table_generation_never_serves_an_older_presentation() {
+        let narrow = presentation(Colormap::Grey, 40.0, 400.0);
+        let wide = presentation(Colormap::Grey, 500.0, 3000.0);
+        let source = [16_u32, 16];
+        let mut view = View::new();
+        view.fit(16.0, 16.0, source[0], source[1]);
+        let samples = signed_ct_samples(source[0], source[1]);
+        let mut raster = wrap_raster(0, source);
+        raster.table_generation = 0;
+        let _ = settled_draw(&mut raster, &view, &samples, &narrow, source);
+        assert_eq!(raster.table_generation, 1, "the first draw resolves at 1");
+        raster.table_generation = u32::MAX;
+        let wrapped = settled_draw(&mut raster, &view, &samples, &wide, source);
+        assert_eq!(
+            raster.table_generation, 1,
+            "the generation wrapped past zero to 1"
+        );
+        let mut fresh = wrap_raster(0, source);
+        let expected = settled_draw(&mut fresh, &view, &samples, &wide, source);
+        assert_eq!(wrapped, expected);
+    }
+
     #[test]
     fn linear_mono_is_byte_identical_on_a_flipped_minified_view() {
         // A horizontal flip walks the source backwards, so the carry takes its
@@ -4684,6 +4798,65 @@ mod linear_identity {
             [columns, rows],
             "camera change",
         );
+    }
+
+    /// The colour routes refresh the cached linear geometry too. A linear
+    /// RGB frame and a linear converted frame are each drawn under one camera
+    /// and then under a zoomed and panned one on the same raster, and the
+    /// second frame must equal a fresh raster's. A route that reused the
+    /// first camera's footprints would resample through the old view.
+    #[test]
+    fn the_colour_routes_rebuild_the_linear_geometry_when_the_camera_changes() {
+        let columns = 64_u32;
+        let rows = 48_u32;
+        let css = 80.0_f64;
+        let stored = rgb_samples(columns, rows, &mut Rng(0x5eed));
+        let mut first = View::new();
+        first.fit(css, css, columns, rows);
+        let mut second = first;
+        second.set_zoom(Zoom::new(3.0));
+        assert!(second.set_pan(Pt::<Canvas>::new(7.5, -3.5, 0.0)).is_ok());
+        let grid = |raster: &CpuRaster| RasterGrid {
+            source: [columns, rows],
+            target: raster.device(),
+        };
+        for converted in [false, true] {
+            let draw = |raster: &mut CpuRaster, view: &View| -> Vec<u8> {
+                let target = raster.device();
+                let quality = settled(raster, target);
+                let mut out = vec![0_u8; frame_bytes(target)];
+                let at = grid(raster);
+                let drawn = if converted {
+                    raster.raster_converted_rgb_into(
+                        view,
+                        &super::ColourWindow::initial(),
+                        &stored,
+                        at,
+                        quality,
+                        &mut out,
+                    )
+                } else {
+                    raster.raster_rgb_into(view, &stored, at, quality, &mut out)
+                };
+                assert!(drawn.is_ok(), "converted {converted}: {drawn:?}");
+                out
+            };
+            let mut raster = opened(css, 1.25);
+            assert!(raster.reserve_source(columns, rows).is_ok());
+            let before = draw(&mut raster, &first);
+            let after = draw(&mut raster, &second);
+            let mut fresh_raster = opened(css, 1.25);
+            assert!(fresh_raster.reserve_source(columns, rows).is_ok());
+            let fresh = draw(&mut fresh_raster, &second);
+            assert_ne!(
+                before, after,
+                "converted {converted}: the camera reaches the bytes"
+            );
+            assert_eq!(
+                after, fresh,
+                "converted {converted}: a stale geometry was served"
+            );
+        }
     }
 
     /// Mutation proof for [`super::TexelDisplay`]'s epoch: a changed window
@@ -5342,6 +5515,84 @@ mod preset_key_identity {
                 unreachable!("the slice is four bytes");
             };
             assert_eq!(actual, expected, "u16 {word}");
+        }
+    }
+
+    /// The compact arm at an exact 2x magnification, the repeat-two path a
+    /// 512 square slice takes in a 512 CSS panel at DPR 2. Every `u16` value
+    /// is drawn compact first, then stored, on one raster, and each source
+    /// texel's two by two block is compared with [`rgba_of_preset`].
+    #[test]
+    fn compact_draw_at_an_exact_double_matches_the_stored_draw() {
+        const SIDE: u32 = 256;
+        const CANVAS: u32 = 2 * SIDE;
+        let mut view = View::new();
+        view.fit(f64::from(CANVAS), f64::from(CANVAS), SIDE, SIDE);
+        let presentation = windowed(Colormap::Grey, VoiFunction::Linear);
+        let tables = preset_tables();
+        assert!(tables.is_ok());
+        let Ok((grey, _)) = tables else {
+            unreachable!("the preset tables are available");
+        };
+        let chain = presentation.chain();
+        let ramp = crate::colour::linear_byte_ramp(chain);
+
+        let words: Vec<u16> = (u16::MIN..=u16::MAX).collect();
+        let stored: Vec<Stored> = words.iter().map(|&word| Stored(f32::from(word))).collect();
+        let canvas = usize::try_from(CANVAS).unwrap_or(0);
+        let bytes = canvas.saturating_mul(canvas).saturating_mul(4);
+
+        let built = CpuRaster::open(f64::from(CANVAS), f64::from(CANVAS), 1.0);
+        assert!(built.is_ok());
+        let Ok(mut raster) = built else {
+            unreachable!("the canvas is finite and positive");
+        };
+        assert!(raster.reserve_source(SIDE, SIDE).is_ok());
+        let target = raster.device();
+        assert_eq!(target, [CANVAS, CANVAS]);
+        let mut compact_out = vec![0_u8; bytes];
+        let mut stored_out = vec![0_u8; bytes];
+
+        for (source, out) in [
+            (MonoSource::Compact(&words), &mut compact_out),
+            (MonoSource::Stored(&stored[..]), &mut stored_out),
+        ] {
+            raster.invalidate();
+            let drawn = raster.raster_mono_into(
+                &view,
+                &presentation,
+                source,
+                RasterGrid {
+                    source: [SIDE, SIDE],
+                    target,
+                },
+                RasterQuality::Settled {
+                    generation: raster.generation(),
+                },
+                out,
+            );
+            assert!(drawn.is_ok_and(|result| result.wrote));
+        }
+
+        assert_eq!(
+            compact_out, stored_out,
+            "the compact arm and the stored arm differ at 2x"
+        );
+        let side = usize::try_from(SIDE).unwrap_or(0);
+        for (index, &word) in words.iter().enumerate() {
+            let sample = Stored(f32::from(word));
+            let expected = rgba_of_preset(&grey, chain, std::slice::from_ref(&sample), 0, ramp);
+            assert!(expected.is_ok());
+            let Ok(expected) = expected else {
+                unreachable!("the chain accepts the sample");
+            };
+            let (x, y) = (index % side, index / side);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let pixel = (2 * y + dy) * canvas + 2 * x + dx;
+                let start = pixel.saturating_mul(4);
+                let actual = compact_out.get(start..start.saturating_add(4));
+                assert_eq!(actual, Some(&expected[..]), "u16 {word} at ({dx}, {dy})");
+            }
         }
     }
 

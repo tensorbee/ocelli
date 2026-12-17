@@ -892,10 +892,14 @@ fn auto_window_histogram(
         at += stride;
         let bits = sample.0.to_bits();
         if bits & 0x7fff_ffff == 0 {
-            // Positive and negative zero share the histogram index but can
-            // have different modality bits, so each is deduplicated alone.
-            // The bit test is `add_counted`'s, and it is the stored-zero rule
-            // for both zeros, so no histogram index is needed.
+            // Positive and negative zero share the histogram index. Each is
+            // deduplicated alone to mirror `add_counted`, which keeps the
+            // first occurrence of each. Merging the two flags gives the same
+            // window, because the left-out fold keeps the first of equal
+            // values, so the split is fidelity to `add_counted` and not a
+            // correctness requirement. The bit test is `add_counted`'s, and
+            // it is the stored-zero rule for both zeros, so no histogram
+            // index is needed.
             let seen = if bits == 0 {
                 &mut positive_zero_seen
             } else {

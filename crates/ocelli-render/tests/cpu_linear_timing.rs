@@ -156,10 +156,11 @@ fn chain_apply_cost_probe() {
     }
     let elapsed = started.elapsed();
     std::hint::black_box(total);
-    let per_call = elapsed.as_nanos() / (u128::from(PIXELS) * DRAWS as u128);
+    let draws = u128::try_from(DRAWS).unwrap_or(u128::MAX);
+    let per_call = elapsed.as_nanos() / (u128::from(PIXELS) * draws);
     println!(
         "chain.apply: {per_call} ns/call over {} calls",
-        u128::from(PIXELS) * DRAWS as u128
+        u128::from(PIXELS) * draws
     );
 }
 

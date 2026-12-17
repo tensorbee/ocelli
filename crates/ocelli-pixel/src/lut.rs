@@ -13,7 +13,9 @@ static LUT_DESCRIPTOR_CLONES: AtomicUsize = AtomicUsize::new(0);
 ///
 /// The counter never wraps in practice, and a value taken from it is never
 /// handed out twice, so a freed descriptor's identity cannot be reused by a
-/// later one even when its buffers land on the same address.
+/// later one even when its buffers land on the same address. The counter
+/// is 64 bits wide, so the crate needs a target with 64-bit atomics, which
+/// every target this repository builds has.
 static NEXT_LUT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 fn next_lut_identity() -> u64 {

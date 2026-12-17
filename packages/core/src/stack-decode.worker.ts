@@ -218,8 +218,12 @@ interface FetchJob {
 
 /**
  * The body read's scratch. One buffer per worker, grown to the largest body
- * this worker has read and bounded by `MAX_FETCH_BYTES`, so a stack of
- * same-shape slices allocates no body buffer per slice. The stream's own
+ * this worker has read since its last release and bounded by
+ * `MAX_FETCH_BYTES`, so a stack of same-shape slices allocates no body buffer
+ * per slice. It is JavaScript heap that no frame budget charges, up to 64 MiB
+ * per worker. A release that drops the body drops the scratch with it, and a
+ * tagged release after a refused stage keeps it until the next untagged
+ * purge. The stream's own
  * chunks are still the browser's. `readBody` returns a view of
  * it, and the fetch chain reads one body at a time, so no two jobs hold it at
  * once.
@@ -751,12 +755,18 @@ function onRelease(data: Record<string, unknown>): void {
 
 /** Remove `portId` from the served set, or every port for null. */
 function releaseFor(portId: number | null): boolean {
+  // An untagged release is the page-level purge, so the read scratch goes
+  // even when a refused stage left nothing to release.
+  if (portId === null) readScratch = new Uint8Array(0);
   if (staged === null && !bodyHeld) return false;
   if (portId !== null && staged !== null) {
     staged.served.delete(portId);
     if (staged.served.size > 0) return false;
   }
   releaseBody();
+  // The body is gone, so the read scratch sized to it goes too, and a worker
+  // between studies keeps no copy of the largest body it ever read.
+  readScratch = new Uint8Array(0);
   return true;
 }
 

@@ -23,6 +23,8 @@ const ASPECT = 2048;
 const FACTS = 4096;
 const VOI = 8192;
 const SAMPLE = 16384;
+/** The u16 wire's own buffer, apart from the f32 samples as in the module. */
+const SAMPLE_U16 = 32768;
 const COLUMNS = 4;
 const ROWS = 3;
 const SAMPLE_BYTES = COLUMNS * ROWS * 4;
@@ -139,7 +141,7 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
       for (let i = 0; i < samples.length; i += 1) samples[i] = frame * 100 + i;
       if (options.u16 === true) {
         // F-325. The same samples as words, the compact form.
-        const words = new Uint16Array(memory.buffer, SAMPLE, COLUMNS * ROWS);
+        const words = new Uint16Array(memory.buffer, SAMPLE_U16, COLUMNS * ROWS);
         for (let i = 0; i < words.length; i += 1) words[i] = (frame * 100 + i) % 65_536;
       }
       writeFacts(memory, frame, staged.frames, options.voiLut === true);
@@ -169,7 +171,7 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
       return rule <= 1 && pt <= 1 ? 1 : 0;
     },
     sample_ptr: () => SAMPLE,
-    sample_u16_ptr: () => (options.u16 === true ? SAMPLE : 0),
+    sample_u16_ptr: () => (options.u16 === true ? SAMPLE_U16 : 0),
     sample_bytes_u16: () => (options.u16 === true ? (options.u16Len ?? SAMPLE_BYTES / 2) : 0),
     facts_ptr: () => FACTS,
     mask_ptr: () => 0,
@@ -831,5 +833,76 @@ describe("F-325, an all-exact frame travels as u16 words", () => {
     expect(frame.sampleFormat).toBe("f32");
     expect(frame.meta.bytes).toBe(SAMPLE_BYTES);
     expect(frame.buffer.byteLength).toBe(SAMPLE_BYTES);
+  });
+});
+
+describe("F-325, the body read scratch", () => {
+  it("is dropped with the body, so a release keeps no copy of the largest body read", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake);
+    connect(send, 1);
+    const big = part10(`2.25.9${"9".repeat(4096)}`, 1);
+    const small = part10("2.25.8", 1);
+    fetchStub(async (url) => new Response(url === URL_A ? big : small));
+    // The scratch is the only Uint8Array the read slices from offset 0 to the
+    // body's length, so each such slice reports the scratch's own size.
+    const scratchSizes: number[] = [];
+    const subarray = Uint8Array.prototype.subarray;
+    vi.spyOn(Uint8Array.prototype, "subarray").mockImplementation(function (
+      this: Uint8Array,
+      begin?: number,
+      end?: number,
+    ) {
+      if (begin === 0 && end === small.byteLength) scratchSizes.push(this.byteLength);
+      return subarray.call(this, begin, end);
+    });
+
+    try {
+      send(fetchMessage(1, 1, URL_A, 0));
+      expect((await reply(1)).ok).toBe(true);
+      // Tagged with the one port served, so the body goes with that port.
+      send({ kind: "release", id: 2, portId: 1 });
+      expect((await reply(2, "released")).released).toBe(true);
+      send(fetchMessage(3, 1, URL_B, 0));
+      expect((await reply(3)).ok).toBe(true);
+
+      expect(scratchSizes.length).toBeGreaterThan(0);
+      for (const size of scratchSizes) expect(size).toBe(small.byteLength);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("is dropped by a purge even when a refused stage left nothing to release", async () => {
+    const fake = fakeDecode();
+    const send = await boot(fake);
+    connect(send, 1);
+    // Not a Part 10 body, so the stage refuses it and nothing stays staged.
+    const big = new TextEncoder().encode(`NOT|${"9".repeat(4096)}|1`).slice().buffer;
+    const small = part10("2.25.8", 1);
+    fetchStub(async (url) => new Response(url === URL_A ? big : small));
+    const scratchSizes: number[] = [];
+    const subarray = Uint8Array.prototype.subarray;
+    vi.spyOn(Uint8Array.prototype, "subarray").mockImplementation(function (
+      this: Uint8Array,
+      begin?: number,
+      end?: number,
+    ) {
+      if (begin === 0 && end === small.byteLength) scratchSizes.push(this.byteLength);
+      return subarray.call(this, begin, end);
+    });
+    try {
+      send(fetchMessage(1, 1, URL_A, 0));
+      await vi.waitFor(() => expect(replies.some((r) => r.id === 1)).toBe(true));
+      send({ kind: "release", id: 2 });
+      expect((await reply(2, "released")).released).toBe(false);
+      send(fetchMessage(3, 1, URL_B, 0));
+      expect((await reply(3)).ok).toBe(true);
+
+      expect(scratchSizes.length).toBeGreaterThan(0);
+      for (const size of scratchSizes) expect(size).toBe(small.byteLength);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

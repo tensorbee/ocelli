@@ -219,7 +219,7 @@ optional `commit_cached_frame_u16`, which the sink calls when the frame message
 names `sampleFormat: "u16"`, and `SampleFormat = "f32" | "u16"` names the wire.
 The stock pool's decode and render workers ship in the same `@ocelli/core`
 build, so they always agree, and a caller that passes its own `decodeWorker`
-factory must supply one from the same build. The render worker requires the field and
+or `renderWorker` factory must supply one from the same build. The render worker requires the field and
 refuses a frame without it with `attribute`. `bulk.ts` alone defaults an absent
 handoff form to `"f32"`, and a sink without the u16 export throws
 `ExportUnavailable` rather than reading the words as f32. A stale index
@@ -227,8 +227,10 @@ or epoch comes back as `OcelliError` code `CommitRefused` with the slot
 already released by the session, and a missing selected-frame or
 cached-frame export throws `ExportUnavailable` and is released through
 `releaseAllocated`. A buffer length that disagrees with `meta.bytes` throws
-`LengthMismatch`, and a lone stack key or a `content` without both stack keys
-throws `InvalidValue`, each before `alloc`, so a refused call neither grows
+`LengthMismatch`, a u16 handoff whose length is not whole words throws
+`LengthMismatch`, and a lone stack key, a `content` without both stack keys or
+a u16 handoff to a target that is not a cached stack frame throws
+`InvalidValue`, each before `alloc`, so a refused call neither grows
 linear memory nor copies. `transferredFrameMessage` returns the section 24 frame
 message and the transfer list `[buffer]`. It does not call `postMessage` and
 it does not build a view. A third production file is still not granted, so

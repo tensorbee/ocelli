@@ -658,8 +658,7 @@ sources, both refusing the toggles by name.
 things here are its.
 
 - **Clear.** `clearCpuCanvas` calls `clearRect` once over the bound
-  context's extent, zeroes the published pixels, and calls
-  `Session::clear_cpu_source`, which drops the committed source and zeroes
+  context's extent and calls `Session::clear_cpu_source`, which drops the committed source and zeroes
   the drawn and presented bytes. A later resize or settle therefore draws
   nothing back, and `clearCpuCanvas` never assigns the canvas's `width` or
   `height`. A frame shown afterwards draws again.

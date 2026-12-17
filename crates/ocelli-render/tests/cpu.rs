@@ -2239,6 +2239,46 @@ fn expanded_mono_matches_full_sampling_across_source_and_display_changes() {
     }
 }
 
+/// A reduced interaction frame samples through the device extent, not the
+/// reduced target, F-325. The cached nearest geometry is built only for a
+/// settled draw, and this pins the reduced draw against the per-pixel
+/// reference so a geometry built for a reduced target cannot pass unseen.
+#[test]
+fn a_reduced_interacting_nearest_draw_matches_the_per_pixel_reference() {
+    let mut raster = require_raster(8.0, 8.0, 1.0);
+    let mut view = View::new();
+    view.fit(8.0, 8.0, 8, 8);
+    let display = passthrough();
+    let values: Vec<f32> = (0..64_u8).map(|i| f32::from(i) * 4.0).collect();
+    let samples = stored(&values);
+    let source = [8, 8];
+    let target = [4, 4];
+    let mut out = [0_u8; 64];
+    let drawn = raster.raster_into(
+        &view,
+        &display,
+        &samples,
+        RasterGrid { source, target },
+        RasterQuality::Interacting,
+        &mut out,
+    );
+    assert!(drawn.is_ok_and(|result| result.wrote));
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            let expected = raster.display_at(&view, &display, &samples, source, target, [x, y]);
+            let Ok(Some(expected)) = expected else {
+                unreachable!("every reduced pixel lands inside the fitted image");
+            };
+            let at = usize::try_from(y * 4 + x).unwrap_or(usize::MAX);
+            let red = out.get(at * 4).copied().unwrap_or(u8::MAX);
+            assert!(
+                (f32::from(red) - expected.round()).abs() == 0.0,
+                "pixel {x},{y} drew {red}, expected {expected}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_partial_second_tile_matches_general_sampling_with_anisotropic_spacing() {
     let mut raster = require_raster(1027.0, 7.0, 1.0);

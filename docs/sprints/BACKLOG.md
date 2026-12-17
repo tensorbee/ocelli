@@ -65,7 +65,7 @@ _Counting rule. Each F-ID is counted exactly once, in the milestone it
 occupies. Phase 2 and Phase 3 rows carry no milestone and no sprint, they are
 tracked but unscheduled. F-202 to F-205 are Phase 1 and are now allocated to the M21
 showcase completion waves. F-285 is an unscheduled Phase 1 benchmark follow-up,
-F-286 and F-287 are unscheduled Phase 1 hardening follow-ups, and F-288's
+F-286 and F-287 are unscheduled Phase 1 hardening follow-ups, F-326 is an unscheduled Phase 1 render-session follow-up found by the S53.1 sprint review, and F-288's
 measured comparison is scheduled in S49.
 Phase 2 and Phase 3 rows remain unscheduled._
 
@@ -510,6 +510,7 @@ Qualify the packaged stack and target cine after the first npm release milestone
 | F-323 | E17.17 | S53.1 | A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1 | Rust | 1w | F-301 | done |
 | F-324 | E17.18 | S53.1 | A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1 | Rust | 1w | F-301 | done |
 | F-325 | E17.19 | S53.1 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w | F-322 | done |
+| F-326 | E17.20 | - | A masked Stops linear monochrome draw through the render session reserves the display and colour planes it reads, or is refused as unavailable by name, rather than refused with Extent on every frame, predates S53.1 | Rust | 1w | F-301 | pending |
 
 ### M14, Out-of-core volume streaming
 

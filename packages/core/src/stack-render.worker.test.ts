@@ -44,6 +44,8 @@ interface FakeRender {
    * committed, so a resident show answers from the worker's own kept map.
    */
   releaseKeeps: boolean;
+  /** The cache export accepts the wire but the session keeps nothing. */
+  cacheKeepsNothing: boolean;
 }
 
 /** Count the packed records and read the Scroll steps, transport only. */
@@ -68,7 +70,11 @@ function fakeRender(): FakeRender {
   let epoch = 0;
   let selected = 0;
   let lutInstalled = false;
-  const committed = new Set<number>();
+  // Each kept index with the identity the session keys it by: content,
+  // columns and rows, so a residency query must name all three.
+  const committed = new Map<number, string>();
+  const identity = (content: unknown, columns: unknown, rows: unknown): string =>
+    `${String(content)} ${String(columns)} ${String(rows)}`;
   const fake: FakeRender = {
     namespace: {},
     calls,
@@ -78,6 +84,7 @@ function fakeRender(): FakeRender {
     inverts: [],
     ring: null,
     releaseKeeps: false,
+    cacheKeepsNothing: false,
   };
   const record = (name: string, args: unknown[]): void => {
     calls.push({ name, args });
@@ -116,7 +123,7 @@ function fakeRender(): FakeRender {
       record("commit_cached_frame", args);
       const index = args[5] as number;
       if (args[6] !== epoch || index !== selected || args[1] !== allocated) return 0;
-      committed.add(index);
+      committed.set(index, identity(args[7], args[3], args[4]));
       lutInstalled = false;
       return 1;
     },
@@ -125,7 +132,7 @@ function fakeRender(): FakeRender {
       record("commit_cached_frame_u16", args);
       const index = args[5] as number;
       if (args[6] !== epoch || index !== selected || args[1] !== allocated) return 0;
-      committed.add(index);
+      committed.set(index, identity(args[7], args[3], args[4]));
       lutInstalled = false;
       return 1;
     },
@@ -150,7 +157,8 @@ function fakeRender(): FakeRender {
       return state;
     },
     set_frame_budget: () => 1,
-    frame_resident: (index: number, presentedEpoch: number) => (presentedEpoch === epoch && committed.has(index) ? 1 : 0),
+    frame_resident: (index: number, presentedEpoch: number, content: bigint, columns: number, rows: number) =>
+      presentedEpoch === epoch && committed.get(index) === identity(content, columns, rows) ? 1 : 0,
     show_resident: (...args: unknown[]) => {
       record("show_resident", args);
       const hit = args[1] === epoch && committed.has(args[0] as number);
@@ -169,7 +177,7 @@ function fakeRender(): FakeRender {
       record("cache_frame", args);
       const index = args[5] as number;
       if (args[6] !== epoch || args[1] !== allocated) return 0;
-      committed.add(index);
+      if (!fake.cacheKeepsNothing) committed.set(index, identity(args[7], args[3], args[4]));
       return 1;
     },
     // F-325. The same cache-only accept when the wire is u16 words.
@@ -177,7 +185,7 @@ function fakeRender(): FakeRender {
       record("cache_frame_u16", args);
       const index = args[5] as number;
       if (args[6] !== epoch || args[1] !== allocated) return 0;
-      committed.add(index);
+      if (!fake.cacheKeepsNothing) committed.set(index, identity(args[7], args[3], args[4]));
       return 1;
     },
     clearCpuCanvas: () => record("clearCpuCanvas", []),
@@ -1020,6 +1028,19 @@ describe("F-325, a u16 frame's wire", () => {
     expect(fake.calls.filter((call) => call.name === "cache_frame")).toHaveLength(0);
   });
 
+  it("reports a prefetch the session kept nothing of as not cached", async () => {
+    const fake = fakeRender();
+    fake.cacheKeepsNothing = true;
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan, { format: "u16" });
+    frame.message.prefetch = true;
+    deliver(decodePort(), frame);
+    const cached = await reply("cached", 1);
+    expect(cached.ok).toBe(false);
+    expect(cached.code).toBe("cache");
+    expect(fake.calls.filter((call) => call.name === "cache_frame_u16")).toHaveLength(1);
+  });
+
   it("refuses a u16 frame whose length is the f32 length", async () => {
     const fake = fakeRender();
     const { decodePort, epoch } = await boot(fake);
@@ -1081,6 +1102,35 @@ describe("F-325, a u16 frame's wire", () => {
     expect(answer.ok).toBe(false);
     expect(answer.code).toBe("attribute");
     expect(fake.calls.filter((call) => call.name === "commit_cached_frame_u16")).toHaveLength(0);
+  });
+
+  it("refuses a prefetched frame with no sampleFormat and caches nothing", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan);
+    frame.message.prefetch = true;
+    delete frame.message.sampleFormat;
+    deliver(decodePort(), frame);
+    const answer = await reply("cached", 1);
+    expect(answer.ok).toBe(false);
+    expect(answer.code).toBe("attribute");
+    expect(fake.calls.filter((call) => call.name === "cache_frame")).toHaveLength(0);
+    expect(fake.calls.filter((call) => call.name === "cache_frame_u16")).toHaveLength(0);
+  });
+
+  it("refuses a prefetched colour u16 frame carrying the mono length", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake);
+    const frame = frameMessage(1, 0, epoch, 0xaan, { kind: 1, format: "u16" });
+    frame.message.prefetch = true;
+    frame.message.buffer = new ArrayBuffer(16);
+    (frame.message.meta as { bytes: number }).bytes = 16;
+    frame.transfer[0] = frame.message.buffer as ArrayBuffer;
+    deliver(decodePort(), frame);
+    const answer = await reply("cached", 1);
+    expect(answer.ok).toBe(false);
+    expect(answer.code).toBe("attribute");
+    expect(fake.calls.filter((call) => call.name === "cache_frame_u16")).toHaveLength(0);
   });
 
   // D1. The render worker requires `sampleFormat` and refuses an absent one

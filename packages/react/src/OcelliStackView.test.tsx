@@ -295,8 +295,13 @@ interface MutableEntry {
   url: string;
   frame: number;
 }
+interface MutableWindow {
+  center: number;
+  width: number;
+  fn?: NonNullable<StackWindow["fn"]>;
+}
 interface MutableDisplay {
-  window: StackWindow | null;
+  window: MutableWindow | null;
   invert: boolean;
   zoom: number;
   pan: { x: number; y: number };
@@ -350,10 +355,39 @@ describe("F-325, the per-render key", () => {
     await act(async () => undefined);
     expect(calls.slice(6)).toEqual(["setStack 2", "show 1"]);
 
+    // The same array shortened in place: the stack and the show.
+    held.pop();
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(8)).toEqual(["setStack 1", "show 0"]);
+
     // A new array with changed contents: the stack and the show.
     view.rerender(<OcelliStackView pool={pool} entries={mutableEntries().slice(0, 1)} index={0} display={display()} />);
     await act(async () => undefined);
-    expect(calls.slice(8)).toEqual(["setStack 1", "show 0"]);
+    expect(calls.slice(10)).toEqual(["setStack 1", "show 0"]);
+  });
+
+  it("forwards an entry deleted in place and the hole refilled in place", async () => {
+    const held = mutableEntries();
+    const view = render(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    const calls = made[0]?.calls ?? [];
+    expect(calls).toEqual(["setDisplay 1", "setStack 2", "show 0"]);
+    const second = held[1];
+    if (second === undefined) throw new Error("the fixture has no second entry");
+
+    // A hole where an entry was: the length is unchanged and the stack is not.
+    delete held[1];
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    const afterDelete = calls.slice(3);
+    expect(afterDelete).toContain("setStack 2");
+
+    // The same entry put back in the hole: the stack again.
+    held[1] = second;
+    view.rerender(<OcelliStackView pool={pool} entries={held} index={0} display={display()} />);
+    await act(async () => undefined);
+    expect(calls.slice(3 + afterDelete.length)).toContain("setStack 2");
   });
 
   it("records the setDisplay calls across same, equal and mutated displays", async () => {
@@ -390,6 +424,23 @@ describe("F-325, the per-render key", () => {
     view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={held} />);
     await act(async () => undefined);
     expect(calls.slice(6)).toEqual(["setDisplay 2"]);
+
+    // Each remaining field mutated in place alone: one setDisplay per step.
+    const steps: [string, () => void][] = [
+      ["invert", () => { held.invert = !held.invert; }],
+      ["window.center", () => { if (held.window !== null) held.window.center = 30; }],
+      ["window.width", () => { if (held.window !== null) held.window.width = 50; }],
+      ["window.fn", () => { if (held.window !== null) held.window.fn = "sigmoid"; }],
+      ["pan.y", () => { held.pan.y = 7; }],
+    ];
+    let seen = 7;
+    for (const [field, mutate] of steps) {
+      mutate();
+      view.rerender(<OcelliStackView pool={pool} entries={entries()} index={1} display={held} />);
+      await act(async () => undefined);
+      expect(calls.slice(seen), field).toEqual(["setDisplay 2"]);
+      seen += 1;
+    }
   });
 
   it("forwards an entry that gains an unknown own key in place", async () => {

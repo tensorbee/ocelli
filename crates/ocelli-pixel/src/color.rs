@@ -1154,6 +1154,23 @@ impl ColorTransform {
         pixels: usize,
         columns: usize,
     ) -> Result<(), PixelError> {
+        self.accept_source_len(source.len(), pixels, columns)
+    }
+
+    /// [`Self::accept_source`] for a source known only by its sample count.
+    ///
+    /// The check reads nothing but the count, so a caller holding samples in
+    /// another form need not materialise them to ask.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::accept_source`].
+    pub fn accept_source_len(
+        &self,
+        len: usize,
+        pixels: usize,
+        columns: usize,
+    ) -> Result<(), PixelError> {
         if self.space == ColorSpace::YbrPartial420 {
             return Err(PixelError::VideoPlanesRequired);
         }
@@ -1165,7 +1182,7 @@ impl ColorTransform {
         let expected = pixels
             .checked_mul(self.space.stored_samples_per_pixel())
             .ok_or(PixelError::LengthOverflow)?;
-        if source.len() != expected {
+        if len != expected {
             return Err(PixelError::SourceLength);
         }
         Ok(())

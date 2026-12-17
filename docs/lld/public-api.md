@@ -702,8 +702,15 @@ the exported `FrameMessage` type. `"f32"` is four little-endian bytes per sample
 form every route sent before. `"u16"` is one little-endian word per sample and
 is sent only when the decode route proved every sample is an exact unsigned
 integer in `0..=65535`. The stock pool's decode and render workers ship in the same `@ocelli/core`
-build, so they always agree, and a caller that passes its own `decodeWorker`
-factory to `openStackDecodePool` must supply one from the same build. The render worker
+build, so they always agree. A caller that passes its own `decodeWorker`
+factory to `openStackDecodePool`, or its own `renderWorker` factory to
+`createStackView`, must supply one from the same build, because each worker
+names or reads the field the other expects. The `modules.render` and
+`modules.decode` URLs must likewise come from the `@ocelli/wasm` version this
+`@ocelli/core` depends on. A module from another version is unsupported. No
+version is checked, only the exports each worker calls: an older decode module
+lacks `sample_bytes_u16` and refuses every frame, and an older render module
+lacks `commit_cached_frame_u16` and refuses the u16 frames. The render worker
 requires the field and refuses a frame without it with `attribute`, and
 `bulk.ts` alone defaults an absent handoff form to `"f32"`. A receiver never
 infers the form from the buffer length: a length that disagrees with the named
@@ -749,8 +756,8 @@ F-325 starts only slot 0 for the stock default. A supplied `decodeWorker`
 factory or an explicit `decodeWorkers` count starts every slot eagerly, as
 before, and the stock default creates later slots on first dispatch, so an
 environment error still surfaces at open. A later slot whose stock
-construction throws answers its demand `aborted`, and the next demand for that
-slot tries again. `warmStackDecoder(pool)`, internal to
+construction throws answers that dispatch, a show or a prefetch, `aborted`,
+and the next dispatch for that slot tries again. `warmStackDecoder(pool)`, internal to
 `@ocelli/core`, posts one `warm` message to slot 0's worker on the first show,
 once per pool. A custom factory owns its workers and is never warmed, and later
 calls post nothing.
@@ -868,7 +875,9 @@ round robin. A newer demand on a worker aborts that view's older request
 there. When the requested frame is already in flight as a prefetch,
 the view waits for cache admission. It retires a superseded demand on
 the render worker before waiting, so a late delivery cannot draw. A
-failed admission falls back to a demand fetch. `rows`, `columns` and
+failed admission falls back to a demand fetch, and so does a frame
+charged above the budget, because the render worker reports admission only
+for a resident frame. Under a zero budget the view prefetches nothing. `rows`, `columns` and
 `facts` are the shown frame's, null before the first.
 
 `prefetch(indices)` caches frames without drawing them, one at a time on
@@ -1057,8 +1066,12 @@ optional `budget`. `display { id, seq, buffer, invert, window, fileLut }`,
 with `buffer` the packed `Zoom` and `Pan`, answers `displayed { ok, seq,
 state }` or `{ ok: false, code }`, `voi-lut-active` among the codes. `clear`
 answers `cleared`. A port frame carrying `prefetch: true` is cached through
-the session's `cache_frame` export, never committed, selected or
-published, and answered `cached { ok, index, epoch, facts }`. Every
+the session's `cache_frame` export, or `cache_frame_u16` for a u16 wire,
+never committed, selected or published, and answered `cached { ok, index,
+epoch, facts }`. A frame the session kept nothing of, under a zero budget
+or charged above the budget, is answered `cached { ok: false, index, epoch,
+code }` with code `cache`, and the view prefetches that index no more in
+that epoch. A zero budget prefetches nothing. Every
 `presented`, `shown`, `displayed` and `resized` reply for a frame on screen
 carries `seq` and `state`, the readback copy.
 
@@ -1119,7 +1132,7 @@ calls each. The migration target's cache calls map as follows.
 | a purge on sign-out, 401, permission change or another tab's clear | `view.destroy()` from each view's `onClear` handler, then `pool.close()` |
 | a load landing after a purge is dropped (`purgeEpoch`) | `setStack` and `clear` install a new epoch, and the render worker refuses an older epoch's frame before it is cached, so the app keeps no epoch of its own |
 | `removeImageLoadObject(imageId)` | `view.releaseFrame(index)` |
-| `dataSetCacheManager.unload(uri)` | nothing per file: a decode worker holds one staged body, replaced by its next fetch and dropped by `releaseBodies()` |
+| `dataSetCacheManager.unload(uri)` | nothing per file: a decode worker holds one staged body, replaced by its next fetch, and a read buffer sized to the largest body it read since its last release, at most 64 MiB, both dropped by `releaseBodies()` |
 
 `releaseBodies()` aborts every view's fetch in flight, so a study change
 calls it before the new study's first `show`, not after.

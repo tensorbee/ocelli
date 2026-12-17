@@ -15,7 +15,7 @@
  * ## Messages, caller to worker
  *
  *   start      { kind, module }                        once, first
- *   connect    { kind, portId, ports, slot? }          one port per decode worker
+ *   connect    { kind, portId, ports, slot? }          one port per pool slot
  *   disconnect { kind, portId }
  *   request    { kind, portId, generation, index, epoch }  the view's newest intent
  *   supersede  { kind }                                retire demand before a prefetch join
@@ -54,9 +54,12 @@
  * or a duplicate frame, changes nothing. A resident `show` supersedes every
  * request known so far. The viewport is then selected at the requested
  * index only, and the frame commits at that stack position through
- * `commit_cached_frame`, or `commit_cached_frame_u16` for a u16 frame. A `connect` naming a `slot` replaces that slot's
- * port, closing it, when the pool started a decode worker in a trapped
- * one's place. The frame's own stage 2 then follows the
+ * `commit_cached_frame`, or `commit_cached_frame_u16` for a u16 frame. The first
+ * `connect` carries one port per pool slot, and a slot whose decode worker
+ * the pool has not started yet gets a closed placeholder port. A `connect`
+ * naming a `slot` replaces that slot's port, closing the old one, whenever
+ * the pool starts that slot's worker: the first start of a lazy slot, or a
+ * worker started in a trapped one's place. The frame's own stage 2 then follows the
  * session's rule, F-300 decision 6: the session drops any installed VOI LUT
  * at the commit, and this worker installs the frame's own item with
  * `accept_voi_lut(enable 1)` naming the frame, or sends `enable 0` naming
@@ -120,9 +123,11 @@
  * follows a changed box, ratio, extent or aspect and keeps the caller's
  * zoom and pan, decision 6.
  *
- * A frame carrying `prefetch: true` is cached through `cache_frame` and
- * never committed, selected or published. It is kept for a later resident
- * show and answered `cached`. The pool tells this worker no request for a
+ * A frame carrying `prefetch: true` is cached through `cache_frame`, or
+ * `cache_frame_u16` for a u16 wire, and never committed, selected or
+ * published. It is kept for a later resident show and answered `cached`.
+ * A frame the session kept nothing of, a zero budget or a frame charged
+ * above the budget, is answered `cached { ok: false }` with code `cache`. The pool tells this worker no request for a
  * prefetch, so it never makes the view's newest show stale.
  *
  * `clear` blanks the canvas with `clearCpuCanvas`, releases every series of
@@ -893,6 +898,13 @@ function cacheFrame(message: Record<string, unknown>, id: number, index: number,
         : call("cache_frame")(ticket, len, VIEWPORT_ID, facts.columns, facts.rows, index, epoch, facts.content),
     );
     if (code !== 1) throw new FrameRefused("cache");
+    // The export answers 1 for an accepted wire even when the session keeps
+    // nothing, a zero budget or a frame larger than the budget. Report
+    // admission only for a frame the cache now holds, so a show joining this
+    // prefetch falls back to a demand fetch instead of waiting for nothing.
+    if (call("frame_resident")(index, epoch, facts.content, facts.columns, facts.rows) !== 1) {
+      throw new FrameRefused("cache");
+    }
     kept.set(index, {
       index,
       epoch,

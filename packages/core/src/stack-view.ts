@@ -103,7 +103,12 @@ export interface StackViewOptions {
   readonly pool: StackDecodePool;
   /** A u32 byte budget for the render worker's frame cache. Default 134217728. */
   readonly frameBudgetBytes?: number;
-  /** Builds the render worker, a test and CSP hook. */
+  /**
+   * Builds the render worker, a test and CSP hook. The worker must come from
+   * the same `@ocelli/core` build as the pool's decode workers, because the
+   * frame message's `sampleFormat` field is required by this build's render
+   * worker and refused by an older one.
+   */
   readonly renderWorker?: () => Worker;
 }
 
@@ -479,6 +484,10 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   let epoch = 0;
   /** Facts of every frame kept in the render worker this epoch. */
   const kept = new Map<number, FrameFacts>();
+  // Indices this epoch's cache refused to keep, a frame charged above the
+  // budget. The prefetch pump drops them, so a frame the cache cannot hold
+  // is decoded once by prefetch and then only by the demand that shows it.
+  const uncacheable = new Set<number>();
   /**
    * Prefetches waiting for a render cache reply in this epoch. The decode worker's
    * `fetched` and the render worker's `cached` cross different channels, so
@@ -840,6 +849,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
     epoch = 0;
     generation += 1;
     kept.clear();
+    uncacheable.clear();
     caching.clear();
     queue.length = 0;
     shownIndex = -1;
@@ -928,7 +938,7 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
         queue.shift();
         continue;
       }
-      if (kept.has(index)) {
+      if (kept.has(index) || uncacheable.has(index)) {
         queue.shift();
         continue;
       }
@@ -949,6 +959,14 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
             reply.facts !== undefined
           ) {
             kept.set(index, reply.facts);
+          } else if (
+            reply.ok === false &&
+            reply.code === "cache" &&
+            reply.epoch === epoch &&
+            atEpoch === epoch &&
+            atGeneration === generation
+          ) {
+            uncacheable.add(index);
           }
         })
         .catch(() => undefined)
@@ -1309,7 +1327,8 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       live();
       if (!Array.isArray(indices)) throw new OcelliError("InvalidValue", "prefetch takes a list of indices");
       const checked = indices.map((index) => checkIndex(index));
-      if (!available) return;
+      // A zero budget keeps no frame, so a prefetch would only decode twice.
+      if (!available || budget === 0) return;
       for (const index of checked) {
         if (showing?.index === index || kept.has(index) || (index === shownIndex && shownEpoch === epoch) || requested(index)) continue;
         queue.push(index);

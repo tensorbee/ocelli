@@ -66,7 +66,8 @@ export interface HandoffMeta {
   readonly bytes: number;
   /**
    * The wire form of `bytes`. Absent is `f32`, the only form `writeFrame`
-   * sends; a decode worker always names one.
+   * sends. The stock decode worker names the form on its port message, and
+   * the stock render worker copies it here before the handoff.
    */
   readonly sampleFormat?: SampleFormat;
 }
@@ -337,7 +338,8 @@ export interface DicomwebResponseSink {
  * `acceptTransferredFrame`. A sink with `commitAllocated` refuses a
  * `sampleFormat` key as an unknown `FrameCommitMeta` option, `UnknownOption`
  * with `error.option` set. A stand-in sink without it does not validate the
- * meta, so a `sampleFormat` other than `"f32"` is refused there with
+ * meta, so it reads an absent or undefined `sampleFormat` as `"f32"`, as
+ * the handoff does, and refuses any other value but `"f32"` with
  * `InvalidValue`, the code `acceptTransferredFrame` gives a bad form, before
  * the allocation.
  */
@@ -351,7 +353,7 @@ export function writeFrame(
     session.commitAllocated === undefined &&
     typeof meta === "object" &&
     meta !== null &&
-    "sampleFormat" in meta &&
+    (meta as { sampleFormat?: unknown }).sampleFormat !== undefined &&
     (meta as { sampleFormat?: unknown }).sampleFormat !== "f32"
   ) {
     throw new OcelliError("InvalidValue", "writeFrame commits f32 samples only");
@@ -639,6 +641,14 @@ export function acceptTransferredFrame(
     );
   }
   const fields = frameCommitMeta(target);
+  if (
+    format === "u16" &&
+    (fields.stackIndex === undefined || fields.stackEpoch === undefined || fields.content === undefined)
+  ) {
+    // Only a cached stack frame has a u16 export. Refused here, before
+    // `alloc`, like the other target refusals.
+    throw new OcelliError("InvalidValue", "a u16 wire is committed only to a cached stack frame");
+  }
   const committed = { handoff: meta, ...fields };
 
   const len = buffer.byteLength;

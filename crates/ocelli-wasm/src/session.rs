@@ -2369,7 +2369,7 @@ impl Session {
     fn stored_plane_buffer(&self) -> Option<(usize, usize)> {
         self.stored_samples
             .get()
-            .map(|plane| (plane.as_ptr() as usize, plane.capacity()))
+            .map(|plane| (plane.as_ptr().addr(), plane.capacity()))
     }
 
     /// Test-only capacity of the spare plane buffer, which keeps the
@@ -2491,11 +2491,12 @@ impl Session {
         let meta = self.last_meta.ok_or(RasterError::Canvas)?;
         let source = [meta.columns, meta.rows];
         match self.shade {
-            // The count is the whole check here, so a compact frame is
-            // accepted without materializing its plane.
+            // The count is the whole check for every shade, so a compact
+            // frame is accepted without materializing its plane, and the
+            // draw that follows materializes it once through the spare.
             CpuShade::Mono => CpuRaster::accept_mono_count(self.displayed_sample_count(), source),
             CpuShade::Rgb | CpuShade::Converted => {
-                CpuRaster::accept_rgb_source(self.stored_samples(), source)
+                CpuRaster::accept_rgb_count(self.displayed_sample_count(), source)
             }
         }
     }
@@ -5478,6 +5479,75 @@ mod tests {
                     Some(first_buffer) => assert_eq!(buffer, first_buffer, "round {round}"),
                 }
             }
+        }
+
+        /// A clear after a resident show drops the shown frame's handle.
+        ///
+        /// The show leaves the samples in the cache's shared handle and
+        /// materializes no plane, so the clear must drop that handle too. A
+        /// handle left behind would answer `stored_samples` and `last_frame`
+        /// with the cleared frame and keep its samples alive outside the
+        /// budget.
+        #[test]
+        fn a_clear_after_a_resident_show_answers_no_samples() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(4096), 1);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            let mono = [1.0_f32, 2.0, 3.0, 4.0];
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &mono);
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &mono);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            session.clear_cpu_source();
+            assert!(session.last_meta().is_none());
+            assert!(
+                session.stored_samples().is_empty(),
+                "the shown handle survived the clear"
+            );
+            assert!(session.last_frame().is_empty());
+        }
+
+        /// An interaction draw of a compact colour frame reuses the spare.
+        ///
+        /// The interaction path checks the frame's layout before it draws.
+        /// That check reads the sample count, so it must not materialise a
+        /// fresh plane through a shared borrow, which would leave the spare
+        /// untouched and allocate one plane per new frame dragged during a
+        /// colour cine. The draw takes the spare instead, so it is empty
+        /// after the draw.
+        #[test]
+        fn a_colour_interaction_draw_of_a_compact_frame_takes_the_spare() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(4096), 1);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            let rgb: Vec<f32> = (0..12)
+                .map(|index| f32::from(u16::try_from(index).unwrap_or(0)))
+                .collect();
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &rgb);
+            assert!(session.select_supported_color(1).is_ok());
+            assert!(session.draw_committed_rgb().is_ok());
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &rgb);
+            assert!(session.draw_committed_rgb().is_ok());
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(
+                session.spare_plane_capacity(),
+                12,
+                "the show kept the plane"
+            );
+            assert!(
+                session.draw_interaction().is_ok(),
+                "the colour interaction draw"
+            );
+            assert_eq!(
+                session.spare_plane_capacity(),
+                0,
+                "the interaction draw took the spare instead of allocating"
+            );
         }
 
         /// The resident show and the draw that follows, timed natively.
@@ -9656,7 +9726,9 @@ mod tests {
         fn a_three_samples_per_pixel_u16_commit_matches_the_f32_route() {
             const COLUMNS: u32 = 5;
             const ROWS: u32 = 3;
-            const SAMPLES: usize = (COLUMNS as usize) * (ROWS as usize) * 3;
+            // COLUMNS * ROWS * 3, written out because a const cannot convert.
+            const SAMPLES: usize = 45;
+            assert_eq!(u64::from(COLUMNS) * u64::from(ROWS) * 3, 45);
 
             let keys = [key(5, 0), key(5, 1)];
             let mut session = Session::new(require_viewport(7));
@@ -9849,6 +9921,24 @@ mod tests {
                 _ => unreachable!("both entries are the compact one"),
             }
             assert_eq!(charge(&mut session, 0, 0xa1), charge(&mut session, 1, 0xb2));
+        }
+
+        /// F-325. A non-square u16 prefetch is kept at columns by rows, the
+        /// order the residency query and the resident show name it in, so a
+        /// 3 by 2 frame is resident as 3 by 2 and not as 2 by 3.
+        #[test]
+        fn a_non_square_u16_prefetch_is_resident_in_columns_by_rows() {
+            let keys = [key(5, 0), key(5, 1)];
+            let (mut session, epoch) = cached_session(&keys);
+            assert_eq!(session.set_frame_budget(16 * 1024 * 1024), 1);
+            let words: Vec<u16> = (1..=6).collect();
+            let (ticket, len) = staged(&mut session, &u16_wire(&words));
+            assert_eq!(
+                session.cache_frame_u16(ticket, len, meta(3, 2), 1, epoch, 0xd4),
+                Ok(())
+            );
+            assert!(session.frame_resident(1, epoch, 0xd4, 3, 2));
+            assert!(!session.frame_resident(1, epoch, 0xd4, 2, 3));
         }
 
         /// F-325. A same-content same-extent `cache_frame_u16` of the

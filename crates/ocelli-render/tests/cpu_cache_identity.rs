@@ -106,7 +106,8 @@ fn voi_lut_reversed() -> LutDescriptor {
 }
 
 fn samples(columns: u32, rows: u32, seed: u32) -> Vec<Stored> {
-    let mut out = Vec::with_capacity((columns * rows) as usize);
+    let mut out =
+        Vec::with_capacity(usize::try_from(u64::from(columns) * u64::from(rows)).unwrap_or(0));
     for y in 0..rows {
         for x in 0..columns {
             let value = (x
@@ -614,7 +615,7 @@ fn a_reallocated_lut_at_a_freed_address_is_not_served_from_the_table() {
     let Some(lut_a) = presentation_a.chain().voi().lut() else {
         unreachable!("the item was installed");
     };
-    let address_a = lut_a.values().as_ptr() as usize;
+    let address_a = lut_a.values().as_ptr().addr();
     let before = draw(&mut raster, &view, &presentation_a, &stored, [SIDE, SIDE]);
     drop(presentation_a);
 
@@ -622,7 +623,7 @@ fn a_reallocated_lut_at_a_freed_address_is_not_served_from_the_table() {
     // last-in-first-out allocator can hand back the freed chunk. The
     // descriptor's own inputs buffer is allocated after this one.
     let lut_b = voi_lut_reversed();
-    let address_b = lut_b.values().as_ptr() as usize;
+    let address_b = lut_b.values().as_ptr().addr();
     let reused = address_a == address_b;
     println!("LUT values buffer address reused: {reused} ({address_a:#x} -> {address_b:#x})");
 
@@ -1079,6 +1080,72 @@ fn assert_table_rebuilds(label: &str, first: &Presentation, second: &Presentatio
         after,
         fresh_draw(&state, &view, second, &stored, [SIDE, SIDE]),
         "{label}: the table served the previous presentation"
+    );
+}
+
+/// A monochrome presentation whose stage 1 is a 4096-entry 16-bit Modality
+/// LUT, PS3.3 C.11.1, forward or reversed over the stored range.
+fn modality_lut(reversed: bool) -> Presentation {
+    let values = (0..4096_u32)
+        .map(|value| {
+            let entry = if reversed { 4095 - value } else { value };
+            f32::from(u16::try_from(entry).unwrap_or(0))
+        })
+        .collect();
+    let lut = LutDescriptor::new(4096, 0, 16, values);
+    assert!(lut.is_ok());
+    let Ok(lut) = lut else {
+        unreachable!("the ramp is a 16-bit LUT with integral values");
+    };
+    let modality = ModalityTransform::new(Some(lut), None, None);
+    assert!(modality.is_ok());
+    let Ok(modality) = modality else {
+        unreachable!("a Modality LUT needs no rescale");
+    };
+    let voi = VoiTransform::new(
+        None,
+        &[2048.0],
+        &[4096.0],
+        0,
+        VoiFunction::Linear,
+        0.0,
+        255.0,
+    );
+    assert!(voi.is_ok());
+    let Ok(voi) = voi else {
+        unreachable!("the window is inside the VOI domain");
+    };
+    let built = LutChain::new(
+        modality,
+        voi,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    );
+    assert!(built.is_ok());
+    let Ok(chain) = built else {
+        unreachable!("the monochrome chain is in domain");
+    };
+    Presentation::new(
+        chain,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    )
+}
+
+/// A Modality LUT replaced by one of the same shape and different data is
+/// a new table, and so is a rescale replaced by a Modality LUT.
+#[test]
+fn a_modality_lut_replacement_is_not_served_from_the_table() {
+    assert_table_rebuilds(
+        "modality LUT data",
+        &modality_lut(false),
+        &modality_lut(true),
+    );
+    assert_table_rebuilds(
+        "rescale to modality LUT",
+        &rescaled(1.0, 0.0, 0.0, 255.0),
+        &modality_lut(true),
     );
 }
 

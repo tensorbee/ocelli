@@ -1458,8 +1458,10 @@ impl StagedDecode {
                 .ok_or(RemoteError::WrongUid)?;
             // F-325. A decode that refuses before its samples are written
             // must not leave the previous frame's u16 wire answering for
-            // this one. Zero the length before every refusal below, so the
-            // accessor answers zero rather than the last decode's length.
+            // this one. The length is zeroed here and set only once the
+            // decode has succeeded, beside the mask and VOI LUT lengths, so
+            // after any refusal the accessor answers zero rather than a
+            // length.
             staged.u16_len = 0;
             // The retained triple was validated before staging. Exact
             // comparison also refuses malformed foreign strings, without
@@ -1651,12 +1653,14 @@ impl StagedDecode {
         // unsigned integer in `0..=65535` the same frame travels as one
         // little-endian word per sample, and the render worker builds its
         // compact cache entry from the words with no eligibility pass of its
-        // own. Until this instance's first eligible decode the probe runs on
-        // every decode, because the guard is the reserved buffer's address.
-        // That first eligible decode scans the samples twice, once to admit
-        // them and once to write the words, and reserves the buffer it never
-        // resizes, so no per-frame allocation belongs to it. Every decode
-        // after the reservation writes in one pass. A frame that is not all
+        // own. The buffer belongs to the staged instance, so it is reserved
+        // once per staged body and dropped with it. Until that body's first
+        // eligible decode the probe runs on every decode, because the guard is
+        // the reserved buffer's address. That first eligible decode scans the
+        // samples twice, once to admit them and once to write the words, and
+        // reserves the half-frame buffer. Later frames of the same body write
+        // in one pass into it. A stack of single-frame instances therefore
+        // pays the two scans and one half-frame reservation per slice. A frame that is not all
         // exact reports 0 and leaves the f32 wire the only one it can send.
         let u16_len = if staged.u16_address == 0 {
             if !samples_all_exact(staged.samples.as_slice()) {
@@ -1687,7 +1691,6 @@ impl StagedDecode {
                 None => 0,
             }
         };
-        staged.u16_len = u16_len;
 
         // The window the record carries: the frame's VOI LUT item, the PET
         // percentile window, the frame's own usable pair, a computed window
@@ -1890,6 +1893,7 @@ impl StagedDecode {
         );
         staged.mask_len = mask_len;
         staged.voi_len = voi_len;
+        staged.u16_len = u16_len;
         Ok(sample_len_u32)
     }
 
@@ -3740,6 +3744,11 @@ mod metadata_tests {
     }
 
     fn stage(file: &[u8]) -> StagedDecode {
+        stage_frames(file, 1)
+    }
+
+    /// Stage a body whose instance reports `frames` frames.
+    fn stage_frames(file: &[u8], frames: u32) -> StagedDecode {
         let body = multipart(file);
         let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny body"));
         let mut route = StagedDecode::new();
@@ -3754,7 +3763,7 @@ mod metadata_tests {
             route
                 .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
                 .map_err(RemoteError::code),
-            Ok(1)
+            Ok(frames)
         );
         route
     }
@@ -4161,6 +4170,30 @@ mod metadata_tests {
         part10_u16_rescale(intercept, "1", pixels)
     }
 
+    /// A multi-frame 2 by 2 file: `frames` frames of `pixels` in order.
+    fn part10_u16_frames(intercept: &str, frames: u16, pixels: &[u16]) -> Vec<u8> {
+        let mut file = part10_header(SOP, EXPLICIT_LE, false);
+        file.extend(us(2, 1));
+        file.extend(text(0x28, 4, "CS", "MONOCHROME2"));
+        file.extend(text(0x28, 8, "IS", &frames.to_string()));
+        file.extend(us(0x10, 2));
+        file.extend(us(0x11, 2));
+        file.extend(us(0x100, 16));
+        file.extend(us(0x101, 16));
+        file.extend(us(0x102, 15));
+        file.extend(us(0x103, 0));
+        file.extend(text(0x28, 0x1050, "DS", "10"));
+        file.extend(text(0x28, 0x1051, "DS", "20"));
+        file.extend(text(0x28, 0x1052, "DS", intercept));
+        file.extend(text(0x28, 0x1053, "DS", "1"));
+        let mut raw = Vec::new();
+        for pixel in pixels {
+            raw.extend_from_slice(&pixel.to_le_bytes());
+        }
+        file.extend(el(0x7fe0, 0x10, "OW", &raw));
+        file
+    }
+
     /// The same file with a named Rescale Slope, so a fixture can write a
     /// negative zero from slope `-1` and intercept `-0`.
     fn part10_u16_rescale(intercept: &str, slope: &str, pixels: &[u16]) -> Vec<u8> {
@@ -4206,6 +4239,7 @@ mod metadata_tests {
         let mut exact = stage(&part10_u16("0", &[0, 1, 65_535, 7]));
         assert_eq!(exact.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
         assert_eq!(exact.sample_bytes_u16(), 8);
+        assert_ne!(exact.sample_u16_ptr(), 0);
         let words = exact.u16_wire().to_vec();
         assert_eq!(words, vec![0_u8, 0, 1, 0, 255, 255, 7, 0]);
         let samples = exact.samples().to_vec();
@@ -4229,10 +4263,45 @@ mod metadata_tests {
         assert_eq!(exact.u16_wire(), words.as_slice());
         assert_eq!(exact.release_body(), 1);
 
+        // Two frames of one body: frame 0 is exact, 20 - 10 = 10, and
+        // reserves the buffer. Frame 1 has one negative sample, 3 - 10 = -7,
+        // and reports no u16 wire, so frame 0's words left in the reserved
+        // buffer never travel as frame 1's.
+        let mut frames = stage_frames(
+            &part10_u16_frames("-10", 2, &[20, 20, 20, 20, 20, 20, 20, 3]),
+            2,
+        );
+        assert_eq!(frames.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(frames.sample_bytes_u16(), 8);
+        assert_ne!(frames.sample_u16_ptr(), 0);
+        assert_eq!(frames.decode_staged(1, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_ne!(frames.sample_u16_ptr(), 0, "the buffer stays reserved");
+        assert_eq!(frames.sample_bytes_u16(), 0);
+        assert_eq!(frames.release_body(), 1);
+
+        // Two exact frames of one body: frame 0 reserves the half-frame
+        // buffer and frame 1 writes into the same one, the one-pass branch,
+        // so a multi-frame cine allocates once per body and not per frame.
+        let mut both = stage_frames(&part10_u16_frames("0", 2, &[1, 2, 3, 4, 5, 6, 7, 8]), 2);
+        assert_eq!(both.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
+        let reserved = both.sample_u16_ptr();
+        assert_ne!(reserved, 0);
+        assert_eq!(both.decode_staged(1, STUDY, SERIES, INSTANCE), Ok(16));
+        assert_eq!(
+            both.sample_u16_ptr(),
+            reserved,
+            "frame 1 reuses frame 0's buffer"
+        );
+        assert_eq!(both.sample_bytes_u16(), 8);
+        assert_eq!(both.u16_wire(), [5, 0, 6, 0, 7, 0, 8, 0].as_slice());
+        assert_eq!(both.release_body(), 1);
+
         // One sample above the range: 3 + 65_533 = 65_536.
         let mut above = stage(&part10_u16("65533", &[0, 0, 0, 3]));
         assert_eq!(above.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
         assert_eq!(above.sample_bytes_u16(), 0);
+        // An instance that has seen no exact frame reserves no buffer.
+        assert_eq!(above.sample_u16_ptr(), 0);
         assert!(above.u16_wire().is_empty());
         assert_eq!(above.release_body(), 1);
 
@@ -4240,12 +4309,18 @@ mod metadata_tests {
         let mut negative = stage(&part10_u16("-10", &[20, 20, 20, 3]));
         assert_eq!(negative.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
         assert_eq!(negative.sample_bytes_u16(), 0);
+        // An instance that has seen no exact frame reserves no buffer.
+        assert_eq!(negative.sample_u16_ptr(), 0);
+        assert!(negative.u16_wire().is_empty());
         assert_eq!(negative.release_body(), 1);
 
         // One fraction: 3 + 0.5 = 3.5.
         let mut fraction = stage(&part10_u16("0.5", &[0, 0, 0, 3]));
         assert_eq!(fraction.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(16));
         assert_eq!(fraction.sample_bytes_u16(), 0);
+        // An instance that has seen no exact frame reserves no buffer.
+        assert_eq!(fraction.sample_u16_ptr(), 0);
+        assert!(fraction.u16_wire().is_empty());
         assert_eq!(fraction.release_body(), 1);
     }
 
