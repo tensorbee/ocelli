@@ -2,7 +2,7 @@
 
 **Status**: approved
 **Epic ref**: E17.21
-**Sprint**: S54
+**Sprint**: S54.2
 **Estimate**: 1w
 
 ## Normative source, transcribed
@@ -163,8 +163,7 @@ the CSS-resolution behavior and the supported installed-consumer path.
 
 ## Open questions
 
-The operator approved the patch scope and S54 placement. AC4 requires
+The operator scheduled this work on the Mac after Windows-only S54.1. AC4 requires
 an equipped workstation with approved anonymised PT, CT and MR inputs
-and the matched target checkout. The previously approved anonymised input directory is present on this
-Mac. Use that Mac with approved Chrome for the comparison and keep
-the inputs local.
+and the matched target checkout. Use the approved Mac inputs and approved Chrome for the comparison,
+including the two-pane Assurance route. Keep the inputs local.

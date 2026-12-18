@@ -108,7 +108,7 @@ existing guard tooling instead of a second advisory register.
 ## Dependencies, write ownership and resources
 
 F-327 is complete. F-330 precedes final consumer remediation evidence.
-F-328 shares Core package and consumer smoke checks.
+F-328 will reuse the Core package and consumer smoke checks in S54.2.
 Coordinate Cargo.lock with F-121, F-122, F-311 and F-312. This story
 owns dependency inputs and advisory checks. Serialise the oracle and
 GPU observations. Preserve the earlier raw audit records only as

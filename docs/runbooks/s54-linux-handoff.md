@@ -39,10 +39,8 @@ Playwright Chromium, Git hooks and enough disk space for release builds.
 Confirm the approved Chrome version and real WebGPU/Tier A and WebGL2/Tier B
 adapters. The S53.1 Linux receipt used Chrome 159.0.8154.107. Check the exact
 current version and report any required qualification. Run
-`python3 scripts/corpus_check.py` using the approved local corpus. Check for
-access to the separately approved, anonymised PT/CT/MR comparison inputs
-and the pinned target patch before F-328. Keep the target app read-only
-during comparison. Keep source data off Git and out of logs and receipts.
+`python3 scripts/corpus_check.py` using the approved local corpus.
+Keep source data off Git and out of logs and receipts.
 
 ## Run up to two DeepSeek lanes
 
@@ -79,12 +77,16 @@ GPU checks. Send no patient data to either lane.
   control and predicts candidates along its signed depth axis. Plain wheel
   zoom remains. Budget 3D atlas/indirection storage and preserve visible
   image and pin ownership under pressure.
-- **F-328, opt-in PET smoothing.** Move the tested target-app patch into
+
+## Follow-up sprints
+
+- **F-312** was carried into **Windows-only S54.1**. Its Windows draft and
+  milestone are in the bundle.
+- **F-328, Mac S54.2 after Windows S54.1.** Keep the target app read-only.
+  Move the tested PET smoothing patch into
   the Ocelli package and verify the shipped entry point against approved
   anonymised PT, CT and MR inputs. Include PT cine, masking alignment,
   fit/pan/zoom, and include the target's two-pane Assurance route in that product comparison.
-- **F-312** was carried into **Windows-only S54.1**. Its Windows draft and
-  milestone are in the bundle.
 
 ## Evidence available from the Mac
 

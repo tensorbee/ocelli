@@ -7109,7 +7109,7 @@
       "epic": "E17 Migration & rollout",
       "epic_key": "E17",
       "story": "Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment",
-      "sprint": "S54",
+      "sprint": "S54.2",
       "weeks": 1,
       "layer": "All",
       "milestone": "M23",
@@ -7121,7 +7121,7 @@
         "F-307",
         "F-325"
       ],
-      "notes": "Operator requested the upstream story during S53.1 closure. Port the target app's tested frontend/scripts/ocelli-pet.patch.txt from dicom-tools commit 7715244e to the current Ocelli source. Keep smoothing opt-in and limited to monochrome PT, with linear sampling at CSS resolution. Preserve the PT marker across decode, prefetched and resident frames, the presented pixel map used by masks, and the existing CT, MR and RGB path. Compare the supported routes and playback against the patched target with approved anonymised DICOM, including cold and resident cine and mask alignment at fit, pan and zoom. Prove an installed package can replace the target app's build patch. One engineer-week is provisional."
+      "notes": "Operator requested the upstream story during S53.1 closure. Port the target app's tested frontend/scripts/ocelli-pet.patch.txt from dicom-tools commit 7715244e to the current Ocelli source. Keep smoothing opt-in and limited to monochrome PT, with linear sampling at CSS resolution. Preserve the PT marker across decode, prefetched and resident frames, the presented pixel map used by masks, and the existing CT, MR and RGB path. Compare the supported routes and playback against the patched target with approved anonymised DICOM, including cold and resident cine and mask alignment at fit, pan and zoom. Prove an installed package can replace the target app's build patch. One engineer-week is provisional. The operator moved this work to the Mac in S54.2 after Windows-only S54.1. Include the two-pane Assurance route."
     },
     {
       "fid": "F-329",
