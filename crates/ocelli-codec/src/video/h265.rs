@@ -126,7 +126,7 @@ pub(crate) struct Sps {
     log2_max_poc_lsb: u8,
     coded_size: FrameSize,
     visible_size: FrameSize,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) platform_layout: Option<super::PlatformVideoLayout>,
     signal: Option<SignalType>,
     field_seq: bool,
@@ -484,7 +484,7 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
         width: cropped(coded_size.width, sub_width * (left + right))?,
         height: cropped(coded_size.height, sub_height * (top + bottom))?,
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let platform_layout = if !field_seq
         && chroma_format_idc == 1
         && bit_depth_luma == bit_depth_chroma
@@ -509,7 +509,7 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
                 .map_err(|_| bits.malformed("a bit width over 255"))?,
             coded_size,
             visible_size,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             platform_layout,
             signal,
             field_seq,

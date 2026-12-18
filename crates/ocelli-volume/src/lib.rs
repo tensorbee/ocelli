@@ -710,21 +710,24 @@ impl Volume {
         BrickGrid::new(self.dims, BrickWidth::from(self.voxel))
     }
 
-    /// F-121. The per-request scratch capacities a ray worker reserves at
-    /// row registration: level 0's step count and the graph's brick slot
-    /// cap.
+    /// F-121 and F-122. The per-request scratch capacities a ray worker
+    /// reserves at row registration: level 0's step count and the admitted
+    /// atlas cell capacity.
     ///
     /// Level 0 is the finest grid, so no selected level's step count
     /// exceeds its `dims[2]`, and no binding holds more bricks than the
-    /// slot cap. Both vectors therefore keep their capacity across a
-    /// coarse-to-finer zoom.
+    /// admitted cell capacity. Both vectors therefore keep their capacity
+    /// across a coarse-to-finer zoom.
     ///
     /// # Errors
     ///
     /// [`VolumeError::LevelAbsent`] when level 0 is absent.
-    pub fn ray_scratch_capacities(&self, slots: u32) -> Result<(usize, usize), VolumeError> {
+    pub fn ray_scratch_capacities(
+        &self,
+        admitted_capacity: u32,
+    ) -> Result<(usize, usize), VolumeError> {
         let full = self.level(0)?;
-        Ok((full.dims[2] as usize, slots as usize))
+        Ok((full.dims[2] as usize, admitted_capacity as usize))
     }
 
     /// Assemble a candidate into a volume, or refuse it with the reason.
@@ -914,12 +917,31 @@ impl Volume {
     /// [`VolumeError::BrickNotReady`] when the brick still has an absent
     /// slice. [`VolumeError::BrickCut`] when the level 0 prefix cannot be cut.
     pub fn cut_ready_brick(&self, brick: [u32; 3]) -> Result<Brick, VolumeError> {
-        if !self.ready_bricks().contains(&brick) {
+        self.cut_ready_brick_into(brick, Vec::new())
+    }
+
+    /// Copy one ready brick into a caller-provided sample buffer.
+    ///
+    /// Readiness is the same predicate [`Volume::ready_bricks`] uses, tested
+    /// on the one brick rather than by scanning the grid, so the hot ray path
+    /// does not allocate to ask whether a brick may be cut.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::BrickNotReady`] when the brick still has an absent
+    /// slice. [`VolumeError::BrickCut`] when the level 0 prefix cannot be cut.
+    pub fn cut_ready_brick_into(
+        &self,
+        brick: [u32; 3],
+        samples: Vec<u8>,
+    ) -> Result<Brick, VolumeError> {
+        let grid = self.brick_grid();
+        if !brick_is_ready(&grid, &self.present, brick) {
             return Err(VolumeError::BrickNotReady { brick });
         }
-        let grid = self.brick_grid();
         let prefix = level0_prefix(self)?;
-        Brick::cut(&grid, brick, prefix, BrickSample::from(self.voxel)).map_err(brick_cut_error)
+        Brick::cut_into(&grid, brick, prefix, BrickSample::from(self.voxel), samples)
+            .map_err(brick_cut_error)
     }
 
     /// One present slice as little-endian container values in `f32`.

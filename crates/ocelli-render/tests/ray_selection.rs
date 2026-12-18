@@ -348,6 +348,7 @@ fn bind(
             origin_mm: [source.origin.x, source.origin.y, source.origin.z],
             direction: [column(0), column(1), column(2)],
             residency_capacity: 0,
+            depth_mm: None,
             opacity_reference_step_mm: ocelli_viewport::view::f32_from_f64(
                 source.spacing.iter().copied().fold(f64::INFINITY, f64::min),
             ),
@@ -527,8 +528,10 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
     // Decision 11, review pass 3 D1. Both rows bind, so nothing is released.
     assert_eq!(graph.settle_volume_ray_bricks(id), 0);
     assert_eq!(graph.volume_brick_textures(id), 9);
-    // One row binds one brick, the volume fits the slots, so the eight
-    // culled textures stay for the next camera.
+    // F-122. The bank grows to its doubled target, so the nine uploaded
+    // cells leave free cells and the settle retains every culled cell. A
+    // rebind that holds one brick leaves eight unpinned cells, and none of
+    // them is evicted while the bank has headroom.
     bind(
         &mut graph,
         &context,
@@ -540,7 +543,17 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
     graph.remove(full.id)?;
     assert_eq!(graph.settle_volume_ray_bricks(id), 0);
     assert_eq!(graph.volume_brick_textures(id), 9);
-    // No row binds the volume, so nothing can reuse a texture: all go.
+    let bound = every.first().copied().ok_or("nine bricks")?;
+    let retained = every.get(1).copied().ok_or("nine bricks")?;
+    assert!(
+        graph.brick_atlas_cell(&bound).is_some(),
+        "the bound cell was retained"
+    );
+    assert!(
+        graph.brick_atlas_cell(&retained).is_some(),
+        "the unbound cell stayed while the bank had headroom"
+    );
+    // No row binds the volume, so every remaining cell is released.
     graph.remove(culled.id)?;
     assert_eq!(graph.settle_volume_ray_bricks(id), 9);
     assert_eq!(graph.volume_brick_textures(id), 0);

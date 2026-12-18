@@ -1233,10 +1233,15 @@ IRAP picture, 16 to 23, as the stream's own fact beside the container's
 
 Decode is split by codec and consumer. F-242's `Mpeg2Session` handles
 MPEG-2. The macOS folder viewer uses hardware VideoToolbox for eligible
-H.264 and HEVC. Its prepared source owns the decoder, the decode-order
-index and a bounded queue of retained surfaces. The source checks the
-coded and visible dimensions against the stream and checks the output
-timestamp before copying a surface. The browser library and the folder
+H.264 and HEVC, and the Linux folder viewer uses direct VA-API VLD on the
+render node for the same codecs. Each prepared source owns the decoder, the
+decode-order index and a bounded queue of retained surfaces. The source
+checks the coded and visible dimensions against the stream and checks the
+output timestamp before copying a surface. The Linux adapter allocates one
+surface pool sized to the stream's reference or DPB count plus the current
+picture, reuses one linear NV12 readback image, and accounts every live
+backing byte once, pool plus readback, so admission covers what is really
+allocated rather than one surface. The browser library and the folder
 viewer's portable route use WebCodecs `VideoDecoder` in a worker. The
 same Rust demuxer and `ColorTransform::map_video_planes` serve both routes.
 The bridge and the Wasm 4:2:0 conversion entry live in the `video-worker`

@@ -1231,13 +1231,17 @@ in `crates/ocelli-wasm/Cargo.toml`, which its comment records and
 `scripts/decode_graph_check.py` pins.
 
 The macOS folder viewer links the platform VideoToolbox, CoreMedia,
-CoreVideo and IOSurface frameworks through its local C adapter. The
-generated C ABI is private to that target. The platform adapter has no
-link from the Linux folder viewer or the Wasm package modules.
+CoreVideo and IOSurface frameworks through its local C adapter. The Linux
+folder viewer links libva through a local C adapter that decodes directly
+with VA-API VLD on the render node, with no FFmpeg and no software
+fallback. Each generated C ABI is private to its target. The platform
+adapters have no link from the Wasm package modules, and the Linux adapter
+is compiled only when the libva development files are present, so an
+ordinary Linux build reports `none` rather than failing.
 `ocelli-folder-viewer --native-video-capability` prints which backend the
 binary compiled, whether its adapter registered and whether it decoded the
 priming clip, and exits without a listener. Verification reads that line
-rather than the target name (F-310).
+rather than the target name (F-310, F-311).
 
 **AC27, no software H.264 or HEVC decoder in a shipped graph, recorded
 S49.** Each command is `cargo tree ... -e normal --prefix none --locked`,

@@ -887,7 +887,7 @@ export async function runVideoScrubber({ binary, corpus, manifest, assetManifest
   if (nativeOnly) {
     const capability = resolveNativeVideo(binary);
     assert.equal(capability.state, "available",
-      `the equipped native Scrubber requires an available native video backend, the viewer reports none on ${capability.host}`);
+      `the equipped native Scrubber requires an available native video backend, the viewer reports ${capability.backend} on ${capability.host}`);
   }
   const tree = nativeOnly ? equippedTree() : undefined;
   const manifestSha256 = digest(await readFile(manifest));

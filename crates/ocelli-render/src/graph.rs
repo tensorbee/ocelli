@@ -35,13 +35,18 @@
 
 use std::collections::BTreeMap;
 
-use ocelli_cache::{Brick, BrickKey, VolumeId};
+use ocelli_cache::{
+    AtlasFormat, Brick, BrickKey, BrickSample, Residency, ResidencyConfig, VolumeId,
+};
 use ocelli_core::Stored;
 use ocelli_pixel::LutChain;
 use ocelli_volume::{OrthoImage, PlaneSample, SlabImage, Volume};
 use wgpu::util::DeviceExt;
 
-use crate::brick_upload::{BrickResidency, BrickUploadError, brick_format};
+use crate::brick_upload::{
+    AtlasBank, BrickUploadError, atlas_format, brick_bytes_match, brick_format, brick_plan,
+    create_indirection, indirection_extent, write_indirection,
+};
 use crate::caps::Tier;
 use crate::clip::{CLIP_UNIFORM_BYTES, ClipList, PatientFrame};
 use crate::colour::{ColourLut, ColourParams, RAY_COLOUR_BYTES, VolumeRayColour};
@@ -446,6 +451,19 @@ pub enum GraphError {
     /// not draw a subset of the bricks the caller passed.
     #[error("the ready brick count does not fit the sampled-texture limit")]
     SampledTextureLimit,
+    /// F-122. The byte budget cannot admit the mandatory visible set.
+    ///
+    /// The previous binding, every accepted row and the held image stay. The
+    /// caller retries after queue-safe retirement or at a coarser level. It
+    /// never draws a subset of the mandatory set.
+    #[error("the GPU residency budget cannot admit the mandatory visible set")]
+    ResourcePressure,
+    /// F-122. The level's indirection grid is larger than the device 3D limit.
+    ///
+    /// One texel per brick maps logical coordinates to atlas cells. A grid
+    /// past `max_texture_dimension_3d` is refused by name before allocation.
+    #[error("the level indirection grid is larger than the device 3D texture limit")]
+    IndirectionLimit,
     /// The ray has no brick, the flags do not match the axis, or its format
     /// or geometry cannot be drawn.
     #[error("the volume ray has no matching integer bricks and geometry")]
@@ -1095,55 +1113,26 @@ const RAYCAST_WGSL: &str = include_str!("../shaders/raycast.wgsl");
 
 /// Fragment module for the composite volume ray on tier A and tier B.
 ///
-/// `slots` is the number of `texture_3d<u32>` bindings. The residency
-/// texture is one more sampled binding, so a ready set of `slots + 1`
-/// bricks does not fit. The window functions stay the F-041 text. The ray
-/// entry has no compute and no storage buffer.
-pub fn volume_ray_module(slots: u32) -> String {
-    ray_module_for(slots, false)
+/// F-122. One atlas texture per sample format and one indirection texture
+/// replace the per-slot brick bindings. The residency texture and the folded
+/// modality table are the other two sampled bindings. The window functions
+/// stay the F-041 text. The ray entry has no compute and no storage buffer.
+pub fn volume_ray_module() -> String {
+    ray_module_for(false)
 }
 
-fn ray_module_for(slots: u32, signed: bool) -> String {
-    let array_slots = slots.max(1);
+fn ray_module_for(signed: bool) -> String {
     let element = if signed { "i32" } else { "u32" };
-    let mut bindings = String::new();
-    for index in 0..slots {
-        bindings.push_str(&format!(
-            "@group(1) @binding({index}) var brick_{index} : texture_3d<{element}>;\n"
-        ));
-    }
-    let residency = slots;
-    bindings.push_str(&format!(
-        "@group(1) @binding({residency}) var resident_tex : texture_2d<u32>;\n"
-    ));
-    let mut cases = String::new();
-    for index in 0..slots {
-        cases.push_str(&format!(
-            "case {index}u: {{ return f32(textureLoad(brick_{index}, coord, 0).r); }}\n        "
-        ));
-    }
     format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{UNORM8_WGSL}{RAYCAST_WGSL}")
-        .replace("__RAY_SLOTS__", &array_slots.to_string())
-        .replace("__BRICK_BINDINGS__", &bindings)
-        .replace("__BRICK_CASES__", &cases)
+        .replace("__ATLAS_ELEMENT__", element)
 }
 
-const _: () = assert!(std::mem::size_of::<RayHeader>() == 64);
+const _: () = assert!(std::mem::size_of::<RayHeader>() == 96);
 
-/// Bytes of the ray uniform, header then one `vec4<u32>` per compiled slot.
-fn ray_uniform_bytes(header: &RayHeader, coords: &[[u32; 3]], slots: u32) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(bytemuck::bytes_of(header));
-    let array_len = usize::try_from(slots.max(1)).unwrap_or(1);
-    for index in 0..array_len {
-        let coord = coords.get(index).copied().unwrap_or([0, 0, 0]);
-        bytes.extend_from_slice(&coord[0].to_le_bytes());
-        bytes.extend_from_slice(&coord[1].to_le_bytes());
-        bytes.extend_from_slice(&coord[2].to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-    }
-    bytes
-}
+/// Sampled bindings the atlas ray path composes: the atlas, the indirection
+/// table, the residency row and the folded modality table. A device below
+/// four refuses the ray by name.
+pub const RAY_SAMPLED_BINDINGS: u32 = 4;
 
 /// True extent of one brick clipped to `dims`. `None` when the brick starts
 /// outside the volume.
@@ -1165,47 +1154,15 @@ fn clipped_brick(dims: [u32; 3], coord: [u32; 3], edge: u32) -> Option<[u32; 3]>
 
 /// Brick textures that fit beside the residency texture and the table.
 ///
-/// The ray's fragment stage samples the brick slots, that one residency
-/// texture and the folded modality table, so the per-stage sampled limit
-/// has to hold `slots + 2`. The bind-group limit has to hold the bricks
-/// and the residency texture in group 1, so it bounds `slots + 1`. A
-/// smaller ready set is not substituted when the count does not fit.
-/// F-316 bounds both by [`RAY_BRICK_SLOT_CAP`].
-fn brick_slot_count(limits: &wgpu::Limits) -> u32 {
-    let sampled = limits.max_sampled_textures_per_shader_stage;
-    let group = limits.max_bindings_per_bind_group;
-    sampled
-        .saturating_sub(2)
-        .min(group.saturating_sub(1))
-        .min(RAY_BRICK_SLOT_CAP)
+/// The ray's fragment stage samples one atlas, one indirection table, the
+/// residency texture and the folded modality table, four bindings in total.
+/// The bind-group limit has to hold the atlas, the indirection and the
+/// residency row in group 1, three bindings. A smaller ready set is not
+/// substituted when the device cannot bind them.
+fn ray_bindings_fit(limits: &wgpu::Limits) -> bool {
+    limits.max_sampled_textures_per_shader_stage >= RAY_SAMPLED_BINDINGS
+        && limits.max_bindings_per_bind_group >= 3
 }
-
-/// F-316. The most brick slots a volume ray compiles, whatever the adapter
-/// reports.
-///
-/// The ray binds the level 0 bricks of one residency, and the volume worker
-/// admits a residency only within `VOLUME_RESIDENCY_BYTES` in `ocelli-wasm`,
-/// 256 MiB of assembled volume, HLD section 8's one budget. A whole brick is
-/// `edge^3 * bytes_per_voxel` with the edges of `ocelli_cache::BrickGrid::new`:
-/// 128 at one byte is 2 MiB, 64 at two bytes is 512 KiB and 64 at four bytes
-/// is 1 MiB. The budget therefore holds at most `256 MiB / 512 KiB = 512`
-/// whole bricks, at sixteen bits, and 128 or 256 at the other widths. A
-/// volume whose axes are not multiples of the edge has clipped edge bricks
-/// and can count more, `513 x 513 x 449` at sixteen bits is 648, and a view
-/// of all of them is refused above the cap as it is below 94 today.
-///
-/// The measured default and M4 Max limits compile 14 and 94 slots, both
-/// below the cap. Before the cap the Quadro P400's Vulkan device derived
-/// 524,286 slots and never finished building the module, so it drew no ray.
-/// A visible
-/// set above the compiled slots is still refused with `RayCapacity` by the
-/// worker and `SampledTextureLimit` by the graph, never drawn as a subset.
-/// `ocelli-wasm` pins this value against its budget.
-///
-/// The ray uniform holds one 16-byte coordinate per slot after a 64-byte
-/// header, so 512 slots is 8256 bytes, inside wgpu's WebGL2 downlevel 16 KiB
-/// for `max_uniform_buffer_binding_size`, and so inside WebGPU's 64 KiB.
-pub const RAY_BRICK_SLOT_CAP: u32 = 512;
 
 fn clip_error(error: crate::clip::ClipError) -> GraphError {
     match error {
@@ -1218,11 +1175,11 @@ fn clip_error(error: crate::clip::ClipError) -> GraphError {
 /// Whether a volume ray may be bound on `tier`.
 ///
 /// Tier C returns [`GraphError::TierCUnavailable`] and produces no image.
-/// A sampled-texture limit of zero, a ready count of zero, or a ready
-/// count that leaves no binding for the residency texture and the folded
-/// modality table, returns [`GraphError::SampledTextureLimit`]. Nothing is
-/// drawn in either case. A ready count that fits is not reduced to a
-/// smaller set.
+/// A sampled-texture limit below [`RAY_SAMPLED_BINDINGS`], a bind-group limit
+/// below three, or a ready count of zero returns
+/// [`GraphError::SampledTextureLimit`]. Nothing is drawn in either case. A
+/// ready set larger than the former direct slots is admitted when the atlas
+/// and the device limits admit it, which is AC6's intended change.
 ///
 /// # Errors
 ///
@@ -1235,10 +1192,7 @@ pub fn volume_ray_admission(
     if tier == Tier::Cpu {
         return Err(GraphError::TierCUnavailable);
     }
-    // The residency texture and the modality table are the two sampled
-    // bindings the ray composes beside its bricks.
-    let room = sampled_limit.saturating_sub(2);
-    if sampled_limit == 0 || ready_bricks == 0 || ready_bricks > room {
+    if sampled_limit < RAY_SAMPLED_BINDINGS || ready_bricks == 0 {
         return Err(GraphError::SampledTextureLimit);
     }
     Ok(())
@@ -1491,6 +1445,10 @@ struct GpuSlot {
     stored: Option<StoredTexture>,
     /// Brick view, residency and ray uniforms. Absent until [`RenderGraph::bind_volume_ray`].
     ray: Option<VolumeRayBinding>,
+    /// F-122. The residency row width fixed at the first bind. It survives a
+    /// dropped binding, as an atlas growth does, so a later coarse-to-finer
+    /// rebind keeps the room the first bind reserved.
+    ray_capacity: Option<u32>,
     /// Slab value texture, mask and bind groups. Absent until [`RenderGraph::show_slab`].
     slab: Option<SlabBinding>,
     /// The optional RGBA overlay for the exact held orthographic plane.
@@ -1603,6 +1561,11 @@ pub struct VolumeRaySource<'a> {
     /// `max_texture_dimension_2d`, and refuses a later request above that
     /// capacity before any upload. Zero keeps the single-level rule.
     pub residency_capacity: u32,
+    /// F-122. The camera-forward depth band position in `[0, 1]`, or `None`
+    /// for the full volume. One third of the projected volume depth is the
+    /// band width. The graph computes the same clipped interval the worker
+    /// used for brick selection.
+    pub depth_mm: Option<f64>,
 }
 
 /// Complete appearance retained when a ray's GPU binding is replaced.
@@ -1629,11 +1592,26 @@ impl Default for RayAppearance {
 struct VolumeRayBinding {
     capacity: u32,
     residency: wgpu::Texture,
+    /// F-122. One texel per brick of the level grid, mapping a brick
+    /// coordinate to an atlas cell plus one. Kept beside the bind group so
+    /// the row owns the texture it samples.
+    #[allow(dead_code)]
+    indirection: wgpu::Texture,
     params: wgpu::Buffer,
     camera: wgpu::Buffer,
     camera_state: Option<VolumeRayCamera>,
     geometry: RayGeometry,
     signed: bool,
+    /// F-122. The atlas bank this binding samples, so an atlas growth can
+    /// retarget the binding's source group to the new texture.
+    format: AtlasFormat,
+    /// F-122. The accepted Depth position, so a camera change recomputes the
+    /// same band without another bind.
+    depth: Option<f64>,
+    /// F-122. The header last written, for the depth-band rewrite.
+    header: RayHeader,
+    /// F-122. The row whose indirection bytes this binding charges.
+    row: u32,
     /// 1024 bytes. Created at bind. `set_opacity` writes it and does not
     /// replace it.
     opacity: wgpu::Buffer,
@@ -1646,16 +1624,17 @@ struct VolumeRayBinding {
     clip: wgpu::Buffer,
     bind_uniform: wgpu::BindGroup,
     bind_source: wgpu::BindGroup,
-    /// Bricks whose views this binding samples. A later upload of one of
-    /// these keys replaces the texture and drops the binding.
+    /// Bricks whose cells this binding samples. A later upload of a resident
+    /// key writes the same cell and marks the row data-dirty. A format change
+    /// drops the binding.
     keys: Vec<BrickKey>,
 }
 
 /// Fixed prefix of the ray uniform. Field order matches `raycast.wgsl`.
 ///
-/// The brick-coordinate array follows these 64 bytes, one `vec4<u32>` per
-/// compiled slot, because a `vec4` array has 16-byte alignment. `edge` is
-/// the brick edge. `brick_count` is the ready set.
+/// F-122. There is no per-slot coordinate array. The atlas cell grid, the
+/// indirection extent, the camera-forward depth band and the header are the
+/// whole uniform, 96 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct RayHeader {
@@ -1667,7 +1646,14 @@ struct RayHeader {
     steps: u32,
     kind: u32,
     edge: u32,
-    brick_count: u32,
+    atlas_cells_x: u32,
+    atlas_cells_y: u32,
+    ind_x: u32,
+    ind_y: u32,
+    ind_z: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
     /// Millimetres between columns. These are the sampled level's spacing
     /// and drive the gradient differentials. They are not shade weights.
     spacing_x: f32,
@@ -1679,8 +1665,12 @@ struct RayHeader {
     /// 30.1's `ds_ref`. The composite divides a segment's physical length
     /// by this, never by the sampled level's own spacing.
     opacity_reference_step_mm: f32,
-    /// The `vec4` array's 16-byte alignment after the four trailing floats.
-    _pad: [f32; 3],
+    /// F-122. The camera-forward band on the ray parameter, in patient
+    /// millimetres. A full-volume view writes the whole traversal.
+    depth_near_mm: f32,
+    depth_far_mm: f32,
+    _pad3: f32,
+    _pad4: f32,
 }
 
 /// What an accepted upload writes, decided before anything is written.
@@ -1785,13 +1775,10 @@ struct CompiledGraph {
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
-    ray_sources: [RayPipeline; 2],
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
     ortho_overlay_pipeline: Option<wgpu::RenderPipeline>,
     labelmap_layout: wgpu::BindGroupLayout,
-    /// `texture_3d` bindings compiled into the volume shader.
-    brick_slots: u32,
     keys: Vec<CompiledKey>,
     pipelines: Vec<wgpu::RenderPipeline>,
 }
@@ -1799,14 +1786,11 @@ struct CompiledGraph {
 struct RayPipeline {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    /// 1×1×1 stand-in for a brick slot the ready set does not use.
-    dummy: wgpu::Texture,
 }
 
 impl RayPipeline {
     fn compile(
         device: &wgpu::Device,
-        slots: u32,
         uniforms: &wgpu::BindGroupLayout,
         color: wgpu::TextureFormat,
         signed: bool,
@@ -1826,14 +1810,19 @@ impl RayPipeline {
             },
             count: None,
         };
-        let mut entries: Vec<_> = (0..slots)
-            .map(|binding| texture_binding(binding, wgpu::TextureViewDimension::D3, sample_type))
-            .collect();
-        entries.push(texture_binding(
-            slots,
-            wgpu::TextureViewDimension::D2,
-            wgpu::TextureSampleType::Uint,
-        ));
+        let entries = [
+            texture_binding(0, wgpu::TextureViewDimension::D3, sample_type),
+            texture_binding(
+                1,
+                wgpu::TextureViewDimension::D3,
+                wgpu::TextureSampleType::Uint,
+            ),
+            texture_binding(
+                2,
+                wgpu::TextureViewDimension::D2,
+                wgpu::TextureSampleType::Uint,
+            ),
+        ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli volume ray source"),
             entries: &entries,
@@ -1845,7 +1834,7 @@ impl RayPipeline {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ocelli volume ray"),
-            source: wgpu::ShaderSource::Wgsl(ray_module_for(slots, signed).into()),
+            source: wgpu::ShaderSource::Wgsl(ray_module_for(signed).into()),
         });
         let pipeline = fragment_pipeline(
             device,
@@ -1856,30 +1845,7 @@ impl RayPipeline {
             &[unorm8_constant(color)],
             None,
         );
-        let format = if signed {
-            wgpu::TextureFormat::R16Sint
-        } else {
-            wgpu::TextureFormat::R8Uint
-        };
-        let dummy = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ocelli ray empty brick"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        Self {
-            layout,
-            pipeline,
-            dummy,
-        }
+        Self { layout, pipeline }
     }
 }
 
@@ -1976,14 +1942,28 @@ pub struct RenderGraph {
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
-    ray_sources: [RayPipeline; 2],
+    /// F-122. The volume-only ray pipelines, compiled on the first bind.
+    /// The render worker never binds a volume ray, so the shipping render
+    /// module does not link the ray shader text or compile it at startup.
+    ray_sources: Option<[RayPipeline; 2]>,
     slab_uniform_layout: wgpu::BindGroupLayout,
     slab_source_layout: wgpu::BindGroupLayout,
     ortho_overlay_pipeline: Option<wgpu::RenderPipeline>,
     labelmap_layout: wgpu::BindGroupLayout,
     solid_surface: Option<SolidSurfacePipeline>,
-    /// Brick bindings the volume shader was compiled with.
-    brick_slots: u32,
+    /// F-122. The byte budget for atlas cells, indirection and reserves.
+    ray_budget: usize,
+    /// F-122. The one admission, pin and retirement map for atlas cells.
+    residency: Residency,
+    /// F-122. One 3D atlas per sample format, created on first use.
+    atlas_banks: BTreeMap<AtlasFormat, AtlasBank>,
+    /// F-122. The true extent of each resident brick, for growth replay.
+    brick_extents: BTreeMap<BrickKey, [u32; 3]>,
+    /// F-122. Reused scratch for the keys of one volume. The settle and
+    /// release paths clear and refill it instead of collecting a new Vec.
+    volume_keys: Vec<BrickKey>,
+    /// F-122. A generation stamp for atlas content and stale prefetch.
+    atlas_generation: u64,
     format: wgpu::TextureFormat,
     tier: Tier,
     submissions: u64,
@@ -2000,11 +1980,16 @@ pub struct RenderGraph {
     /// `uploads` does not count slabs, so this is the only observable a
     /// no-restage claim on a slab row can assert on.
     slab_stagings: u64,
-    /// One 3D texture per uploaded brick. `set_voi` does not touch this.
-    bricks: BrickResidency,
-    /// Bytes last accepted for each brick. Cleared with the textures.
+    /// Bytes last accepted for each brick. Cleared with the atlases.
     /// A missing key is not a texture of zeros.
     brick_stamps: BTreeMap<BrickKey, Vec<u8>>,
+    /// Released replay stamps kept for reuse by the next brick miss. The
+    /// worker cuts into one of these buffers and the upload moves it into
+    /// `brick_stamps`, so a miss does not allocate a second copy.
+    stamp_pool: Vec<Vec<u8>>,
+    /// Successful brick uploads. A refusal and a device-loss restore do not
+    /// increment it.
+    brick_uploads: u64,
     /// Fusion resources, compiled when the fusion view is bound.
     ///
     /// This is not a [`Pass`]. A viewport with no fusion binding keeps its
@@ -2025,6 +2010,11 @@ pub struct RenderGraph {
 /// Blend compiled for the stack and the volume ray.
 /// The slab pass also compiles MIP, MinIP and average.
 const COMPILED_BLEND: BlendMode = BlendMode::Composite;
+
+/// F-122. The product default GPU ray residency budget, HLD section 8's
+/// 256 MiB. A focused fixture instantiates a smaller one through
+/// [`RenderGraph::new_with_budget`].
+pub const DEFAULT_RAY_RESIDENCY_BYTES: usize = 268_435_456;
 
 impl RenderGraph {
     /// Whether this story compiles a fragment pipeline for a key.
@@ -2137,7 +2127,7 @@ impl RenderGraph {
     /// One per successful [`RenderGraph::upload_brick`]. A refusal, a window
     /// change and a device-loss restore do not increment it.
     pub fn brick_uploads(&self) -> u64 {
-        self.bricks.uploads()
+        self.brick_uploads
     }
 
     /// Dirt flags for a registered viewport.
@@ -2205,64 +2195,226 @@ impl RenderGraph {
             .ok_or(GraphError::UnknownViewport)
     }
 
-    /// The 3D texture held for `key`, when an upload has been accepted and
-    /// not dropped by a restore.
+    /// The atlas texture holding `key`, when a cell is committed.
+    ///
+    /// F-122. Every resident brick shares its format's atlas. The returned
+    /// texture's extent is the atlas, not the brick; [`Self::brick_extent`]
+    /// is the brick's true extent.
     pub fn brick_texture(&self, key: &BrickKey) -> Option<&wgpu::Texture> {
-        self.bricks.texture(key)
+        let format = self.residency.cell_format(key)?;
+        self.atlas_banks.get(&format).map(|bank| &bank.texture)
     }
 
-    /// The texture size of `key`, which is the brick extent that was uploaded.
+    /// The true extent of `key`, which is the extent that was uploaded.
     pub fn brick_extent(&self, key: &BrickKey) -> Option<[u32; 3]> {
-        self.bricks.extent_of(key)
+        self.brick_extents.get(key).copied()
     }
 
-    /// Actual capacity of the precompiled ray pipelines for one ready set.
+    /// The atlas cell origin and extent of `key` inside its format bank.
+    pub fn brick_atlas_cell(&self, key: &BrickKey) -> Option<([u32; 3], [u32; 3])> {
+        let format = self.residency.cell_format(key)?;
+        let index = self.residency.cell_index(key)?;
+        let bank = self.atlas_banks.get(&format)?;
+        Some((bank.cell_origin(index), *self.brick_extents.get(key)?))
+    }
+
+    /// The admitted atlas cell capacity for one sample format and level grid.
+    ///
+    /// This is the budget and device bound the worker uses for its scratch
+    /// and binding plan. It configures the bank if it is not yet present, so
+    /// a first ray knows the capacity before any upload. The indirection a
+    /// row will own for `dims` and `edge` is deducted without being charged,
+    /// so an upload admitted at this capacity always leaves room for the
+    /// table.
     #[must_use]
-    pub fn volume_ray_brick_slots(&self) -> u32 {
-        self.brick_slots
+    pub fn volume_ray_cell_capacity(
+        &mut self,
+        ctx: &GpuContext,
+        sample: BrickSample,
+        dims: [u32; 3],
+        edge: u32,
+    ) -> u32 {
+        let format = AtlasFormat::of_sample(sample);
+        let max_dim = ctx.device().limits().max_texture_dimension_3d;
+        if self.residency.configure_bank(format, max_dim).is_err() {
+            return 0;
+        }
+        let Some(grid) = indirection_extent(dims, edge) else {
+            return 0;
+        };
+        self.residency
+            .max_cells_less(format, indirection_bytes(grid))
     }
 
-    /// How many brick textures `volume` holds, bound by a row or retained.
+    /// The GPU ray residency budget in bytes.
+    #[must_use]
+    pub fn ray_residency_budget(&self) -> usize {
+        self.ray_budget
+    }
+
+    /// The current pressure reading of the ray residency budget.
+    pub fn ray_residency_pressure(&self) -> ocelli_cache::Pressure {
+        self.residency.pressure()
+    }
+
+    /// The observable residency counters for a focused receipt.
+    pub fn ray_residency_stats(&self) -> ocelli_cache::ResidencyStats {
+        self.residency.stats()
+    }
+
+    /// A released replay-stamp buffer for the next brick miss, empty when the
+    /// pool has none. The worker cuts into it and the upload moves it into
+    /// `brick_stamps`, so a miss allocates only when the pool is empty.
+    pub fn take_stamp_buffer(&mut self) -> Vec<u8> {
+        self.stamp_pool.pop().unwrap_or_default()
+    }
+
+    /// Return a buffer the worker took but did not upload, so a refused cut
+    /// or a refused upload does not lose the pool's capacity.
+    pub fn recycle_stamp_buffer(&mut self, samples: Vec<u8>) {
+        self.recycle_stamp(samples);
+    }
+
+    fn recycle_stamp(&mut self, samples: Vec<u8>) {
+        const POOL_BUFFERS: usize = 8;
+        if self.stamp_pool.len() < POOL_BUFFERS {
+            self.stamp_pool.push(samples);
+        }
+    }
+
+    fn remove_stamp(&mut self, key: &BrickKey) {
+        if let Some(samples) = self.brick_stamps.remove(key) {
+            self.recycle_stamp(samples);
+        }
+    }
+
+    /// The atlas format of a resident cell, or `None` when `key` is absent.
+    pub fn residency_format(&self, key: &BrickKey) -> Option<AtlasFormat> {
+        self.residency.cell_format(key)
+    }
+
+    /// Pin one resident candidate for the whole admission. A key that is not
+    /// resident yet returns false and is pinned after its own upload.
+    pub fn pin_ray_key(&mut self, key: &BrickKey) -> bool {
+        self.residency.pin(key)
+    }
+
+    /// Release one admission pin.
+    pub fn unpin_ray_key(&mut self, key: &BrickKey) {
+        self.residency.unpin(key);
+    }
+
+    /// Record the accepted bind's reuse and promote the speculative cells it
+    /// samples. Called once after `bind_volume_ray` succeeds.
+    pub fn note_ray_bind(&mut self, keys: &[BrickKey], hits: u64, misses: u64) {
+        self.residency.note_bind(keys, hits, misses);
+    }
+
+    /// How many brick cells `volume` holds, bound by a row or retained.
     pub fn volume_brick_textures(&self, volume: VolumeId) -> usize {
-        self.bricks.count_of(volume)
+        self.residency.keys_of_volume(volume).len()
     }
 
     /// Release a retired source's unbound bricks, including an upload
     /// whose candidate binding refused. Other rows keep their ready keys.
     pub fn release_unused_volume_ray_bricks(&mut self, volume: VolumeId) {
-        let gpu = &self.gpu;
-        let keep = |key: &BrickKey| {
-            key.volume != volume
-                || gpu
-                    .iter()
-                    .flatten()
-                    .filter_map(|slot| slot.ray.as_ref())
-                    .any(|ray| ray.keys.contains(key))
-        };
-        self.bricks.retain(keep);
-        self.brick_stamps.retain(|key, _| keep(key));
+        let mut keys = core::mem::take(&mut self.volume_keys);
+        self.residency.keys_of_volume_into(volume, &mut keys);
+        for &key in &keys {
+            if self.key_is_bound(&key) {
+                continue;
+            }
+            if self.residency.release(&key) {
+                self.remove_stamp(&key);
+                self.brick_extents.remove(&key);
+            }
+        }
+        self.volume_keys = keys;
     }
 
-    /// F-120. Settle `volume`'s textures after a ray frame has finished.
+    /// Whether any bound ray row holds `key`.
+    fn key_is_bound(&self, key: &BrickKey) -> bool {
+        self.gpu
+            .iter()
+            .flatten()
+            .filter_map(|slot| slot.ray.as_ref())
+            .any(|ray| ray.keys.contains(key))
+    }
+
+    /// Evict one unpinned cell of `format` that no row binds, reclaiming
+    /// only the one slot a mandatory admission needs. Speculative cells
+    /// sort first, then least-recently-used, then `BrickKey`.
+    fn evict_one_unbound(&mut self, format: AtlasFormat) -> bool {
+        let Some(victim) = self.residency.lru_unpinned_one(format) else {
+            return false;
+        };
+        if self.key_is_bound(&victim) || !self.residency.evict(&victim) {
+            return false;
+        }
+        self.remove_stamp(&victim);
+        self.brick_extents.remove(&victim);
+        true
+    }
+
+    /// Release every speculative prefetch cell of `volume` after queue
+    /// safety. A direction reversal calls this before the next mandatory
+    /// admission, so the stale lookahead consumes no budget.
+    pub fn release_speculative_volume(&mut self, volume: VolumeId) -> usize {
+        let keys: Vec<BrickKey> = self
+            .residency
+            .keys_of_volume(volume)
+            .into_iter()
+            .filter(|key| self.residency.is_speculative(key))
+            .collect();
+        let mut released = 0;
+        for key in keys {
+            if self.residency.pinned(&key) == 0 && self.residency.release(&key) {
+                self.remove_stamp(&key);
+                self.brick_extents.remove(&key);
+                released += 1;
+            }
+        }
+        self.residency.settle();
+        released
+    }
+
+    /// F-120 and F-122. Settle `volume`'s cells after a ray frame.
     ///
-    /// Textures no row binds are released when the volume holds more than
-    /// the ray slots, or when no row binds any texture of the volume,
-    /// because then nothing can reuse them.
-    /// Otherwise culled textures stay, so a camera change on a volume that
-    /// fits the slots uploads nothing again. Returns how many were released.
+    /// Cells no row binds are released when no row binds the volume at all.
+    /// Otherwise they stay while their bank has a free cell, so a camera
+    /// change that returns to a seen region uploads nothing again. A bank
+    /// with no free cell evicts the least-recently-used unbound cells, in
+    /// `BrickKey` order on a use tie, until one slot is free. Retirement
+    /// becomes reusable only here, after the frame's queue safety.
+    /// Returns how many cells were released or evicted.
     pub fn settle_volume_ray_bricks(&mut self, volume: VolumeId) -> usize {
-        let held = self.bricks.count_of(volume);
-        let slots = usize::try_from(self.brick_slots).unwrap_or(usize::MAX);
+        let held = self.residency.volume_resident(volume);
         let bound = self
             .gpu
             .iter()
             .flatten()
             .filter_map(|slot| slot.ray.as_ref())
             .any(|ray| ray.keys.iter().any(|key| key.volume == volume));
-        if held > slots || !bound {
+        if !bound {
             self.release_unused_volume_ray_bricks(volume);
+            self.residency.settle();
+            return held;
         }
-        held.saturating_sub(self.bricks.count_of(volume))
+        // A retiring cell is already out of `committed`, so settle will
+        // make it reusable. Reclaim exactly one cell only when the bank is
+        // full with no pending retirement. The former loop read
+        // `free_slots`, which subtracts retiring, so each eviction lowered
+        // it again and the loop emptied every unpinned cell.
+        for format in AtlasFormat::ALL {
+            if !self.residency.volume_has_format(volume, format)
+                || self.residency.reusable_slots(format) > 0
+            {
+                continue;
+            }
+            self.evict_one_unbound(format);
+        }
+        self.residency.settle();
+        held.saturating_sub(self.residency.volume_resident(volume))
     }
 
     /// The colour format the pipelines were compiled for.
@@ -2284,6 +2436,25 @@ impl RenderGraph {
         ctx: &mut GpuContext,
         capacity: usize,
         format: wgpu::TextureFormat,
+    ) -> Result<Self, GraphError> {
+        Self::new_with_budget(ctx, capacity, format, DEFAULT_RAY_RESIDENCY_BYTES)
+    }
+
+    /// Create a graph with an explicit GPU ray residency budget.
+    ///
+    /// The budget is the own-resource ceiling for atlas cells, indirection
+    /// tables and the staging and retiring reserves. A focused fixture uses a
+    /// smaller number. The product default is
+    /// [`DEFAULT_RAY_RESIDENCY_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::TierCUnavailable`] when the context reports tier C.
+    pub fn new_with_budget(
+        ctx: &mut GpuContext,
+        capacity: usize,
+        format: wgpu::TextureFormat,
+        budget: usize,
     ) -> Result<Self, GraphError> {
         let tier = ctx.caps().tier;
         if tier == Tier::Cpu {
@@ -2312,13 +2483,18 @@ impl RenderGraph {
             uniform_layout: compiled.uniform_layout,
             source_layout: compiled.source_layout,
             volume_uniform_layout: compiled.volume_uniform_layout,
-            ray_sources: compiled.ray_sources,
+            ray_sources: None,
             slab_uniform_layout: compiled.slab_uniform_layout,
             slab_source_layout: compiled.slab_source_layout,
             ortho_overlay_pipeline: compiled.ortho_overlay_pipeline,
             labelmap_layout: compiled.labelmap_layout,
             solid_surface: None,
-            brick_slots: compiled.brick_slots,
+            ray_budget: budget,
+            residency: Residency::new(ResidencyConfig::new(budget)),
+            atlas_banks: BTreeMap::new(),
+            brick_extents: BTreeMap::new(),
+            volume_keys: Vec::with_capacity(16),
+            atlas_generation: 1,
             format,
             tier,
             submissions: 0,
@@ -2326,8 +2502,9 @@ impl RenderGraph {
             lut_uploads: 0,
             modality_uploads: 0,
             slab_stagings: 0,
-            bricks: BrickResidency::new(),
             brick_stamps: BTreeMap::new(),
+            stamp_pool: Vec::new(),
+            brick_uploads: 0,
             fusion: None,
             fusion_surface: None,
             fusion_revision: 0,
@@ -2376,7 +2553,6 @@ impl RenderGraph {
             label: Some("ocelli render graph"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let brick_slots = brick_slot_count(&device.limits());
         let uniform_binding = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -2441,20 +2617,9 @@ impl RenderGraph {
             bind_group_layouts: &[Some(&uniform_layout), Some(&source_layout)],
             immediate_size: 0,
         });
-        let ray_sources = [false, true].map(|signed| {
-            RayPipeline::compile(device, brick_slots, &volume_uniform_layout, format, signed)
-        });
         let stack_key = CompiledKey {
             key: PipelineKey {
                 pass: PassKind::Stack,
-                blend: COMPILED_BLEND,
-                tier,
-            },
-            family: PipelineFamily::Fragment,
-        };
-        let volume_key = CompiledKey {
-            key: PipelineKey {
-                pass: PassKind::VolumeRaycast,
                 blend: COMPILED_BLEND,
                 tier,
             },
@@ -2508,8 +2673,8 @@ impl RenderGraph {
             bind_group_layouts: &[Some(&slab_uniform_layout), Some(&slab_source_layout)],
             immediate_size: 0,
         });
-        let mut keys = vec![stack_key, volume_key];
-        let mut pipelines = vec![pipeline, ray_sources[0].pipeline.clone()];
+        let mut keys = vec![stack_key];
+        let mut pipelines = vec![pipeline];
         for (key, code) in slab::slab_compile_list(tier) {
             let label = match key.blend {
                 BlendMode::Composite => "ocelli slab composite",
@@ -2614,12 +2779,10 @@ impl RenderGraph {
             uniform_layout,
             source_layout,
             volume_uniform_layout,
-            ray_sources,
             slab_uniform_layout,
             slab_source_layout,
             ortho_overlay_pipeline,
             labelmap_layout,
-            brick_slots,
             keys,
             pipelines,
         }
@@ -2627,6 +2790,37 @@ impl RenderGraph {
 
     fn pipeline(&self, key: &PipelineKey, family: PipelineFamily) -> Option<&wgpu::RenderPipeline> {
         pipeline_index(&self.keys, key, family).and_then(|index| self.pipelines.get(index))
+    }
+
+    /// F-122. Compile the volume-only ray pipelines on the first bind.
+    ///
+    /// The render worker never binds a volume ray. Compiling these in
+    /// [`Self::compile`] would link the ray shader text and its Naga module
+    /// into the shipping render module for a pass it cannot reach. The
+    /// volume worker's first bind pays the compile once, and every later
+    /// bind reuses the cached pair.
+    fn ensure_ray_pipelines(&mut self, ctx: &GpuContext) {
+        if self.ray_sources.is_some() {
+            return;
+        }
+        let compiled = [false, true].map(|signed| {
+            RayPipeline::compile(
+                ctx.device(),
+                &self.volume_uniform_layout,
+                self.format,
+                signed,
+            )
+        });
+        self.keys.push(CompiledKey {
+            key: PipelineKey {
+                pass: PassKind::VolumeRaycast,
+                blend: COMPILED_BLEND,
+                tier: self.tier,
+            },
+            family: PipelineFamily::Fragment,
+        });
+        self.pipelines.push(compiled[0].pipeline.clone());
+        self.ray_sources = Some(compiled);
     }
 
     /// Register a viewport rendering `pass` into `target` from `source`.
@@ -2902,6 +3096,7 @@ impl RenderGraph {
             bind_source,
             stored,
             ray: None,
+            ray_capacity: None,
             slab: None,
             ortho_overlay: None,
             labelmap: None,
@@ -2959,6 +3154,14 @@ impl RenderGraph {
             *held = None;
         }
         if let Some(slot) = self.gpu.get_mut(index) {
+            if let Some(ray) = slot.as_ref().and_then(|slot| slot.ray.as_ref()) {
+                let keys = ray.keys.clone();
+                let row = ray.row;
+                for key in &keys {
+                    self.residency.unpin(key);
+                }
+                self.residency.release_indirection(row);
+            }
             *slot = None;
         }
         Ok(())
@@ -4311,14 +4514,15 @@ impl RenderGraph {
         Ok(())
     }
 
-    /// Copy one brick into a 3D texture at its true extent.
+    /// Copy one brick into its format atlas at its true extent.
     ///
     /// The bytes are the volume's container bytes. They are not windowed.
     /// The format is [`brick_format`] for `brick.sample`, and features are
-    /// read for that format only. A second upload of `key` replaces the
-    /// texture and increments [`RenderGraph::brick_uploads`] again. On
-    /// refusal the brick is returned and the counter stays put, so a tier C
-    /// caller can keep the host buffer.
+    /// read for that format only. The brick is admitted under the graph's
+    /// byte budget and gets a padded atlas cell. A second upload of `key`
+    /// replaces the cell and increments [`RenderGraph::brick_uploads`]
+    /// again. On refusal the brick is returned and the counter stays put, so
+    /// a tier C caller can keep the host buffer.
     ///
     /// # Errors
     ///
@@ -4331,19 +4535,294 @@ impl RenderGraph {
         key: BrickKey,
         brick: Brick,
     ) -> Result<(), (Brick, BrickUploadError)> {
-        let format = brick_format(brick.sample);
-        let features = adapter.wgpu_adapter().get_texture_format_features(format);
-        self.bricks.upload(ctx, format, features, key, brick)?;
-        // The new texture is a different object. A ray that still holds the
-        // old view would sample the bytes this upload replaced.
+        self.upload_brick_with(ctx, adapter, key, brick, false)
+    }
+
+    /// Upload one brick as speculative prefetch rather than mandatory demand.
+    ///
+    /// Speculation never grows a bank, so it can only use cells the budget
+    /// has already admitted. A refusal is ordinary pressure and the caller
+    /// ignores it: the mandatory image is already complete.
+    ///
+    /// # Errors
+    ///
+    /// The same refusals as [`RenderGraph::upload_brick`].
+    pub fn upload_speculative_brick(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        key: BrickKey,
+        brick: Brick,
+    ) -> Result<(), (Brick, BrickUploadError)> {
+        self.upload_brick_with(ctx, adapter, key, brick, true)
+    }
+
+    fn upload_brick_with(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        key: BrickKey,
+        brick: Brick,
+        speculative: bool,
+    ) -> Result<(), (Brick, BrickUploadError)> {
+        let sample = brick.sample;
+        let format = AtlasFormat::of_sample(sample);
+        let wgpu_format = brick_format(sample);
+        let features = adapter
+            .wgpu_adapter()
+            .get_texture_format_features(wgpu_format);
+        let caps = ctx.caps();
+        let plan = match brick_plan(caps.tier, caps.max_tex_3d, wgpu_format, features, &brick) {
+            Ok(plan) => plan,
+            Err(error) => return Err((brick, error)),
+        };
+        if let Err(error) = brick_bytes_match(&brick) {
+            return Err((brick, error));
+        }
+        let max_dim = ctx.device().limits().max_texture_dimension_3d;
+        if self.residency.configure_bank(format, max_dim).is_err() {
+            return Err((brick, BrickUploadError::Residency));
+        }
+        // A resident key keeps its cell index and takes the new bytes in
+        // place, so a bound row reads them without another bind. Only a miss
+        // admits a fresh cell.
+        if let Some(index) = self.residency.replace(&key, format, speculative) {
+            let extent = plan.extent();
+            let bytes_per_row = plan.bytes_per_row();
+            let Some(bank) = self.atlas_banks.get(&format) else {
+                return Err((brick, BrickUploadError::Residency));
+            };
+            bank.write(ctx.queue(), index, extent, bytes_per_row, &brick.samples);
+            self.brick_extents.insert(key, extent);
+            if let Some(old) = self.brick_stamps.insert(key, brick.samples) {
+                self.recycle_stamp(old);
+            }
+            self.brick_uploads = self.brick_uploads.saturating_add(1);
+            // The cell index did not change, so a bound row keeps sampling it.
+            // Mark the row data-dirty so the next tick redraws the new bytes
+            // without another bind.
+            self.mark_ray_key_dirty(key);
+            return Ok(());
+        }
+        if self.residency.is_resident(&key) {
+            // The format changed for the same key. Drop any bound row, retire
+            // the old cell, and admit a fresh one below.
+            self.drop_ray_bound_to(key);
+            let _ = self.residency.release(&key);
+        }
+        let trial = match self.residency.begin(
+            format,
+            core::slice::from_ref(&key),
+            self.atlas_generation,
+            speculative,
+        ) {
+            Ok(trial) => trial,
+            Err(_) if !speculative => {
+                // Mandatory demand may displace stale unbound capacity. The
+                // bank can be full with no free slot and no room to grow, so
+                // evict one unpinned cell, settle the queue-safe slot, and
+                // retry the same admission once. Speculation never displaces.
+                if !self.evict_one_unbound(format) {
+                    return Err((brick, BrickUploadError::Residency));
+                }
+                self.residency.settle();
+                match self.residency.begin(
+                    format,
+                    core::slice::from_ref(&key),
+                    self.atlas_generation,
+                    false,
+                ) {
+                    Ok(trial) => trial,
+                    Err(_) => return Err((brick, BrickUploadError::Residency)),
+                }
+            }
+            Err(_) => return Err((brick, BrickUploadError::Residency)),
+        };
+        let grown = trial.grown.is_some();
+        // One key is admitted, so its cell index is read before the commit
+        // consumes the trial. No upload vector clone and no pin vector clone
+        // are needed on this path.
+        let upload_index = trial
+            .upload
+            .iter()
+            .find_map(|(upload_key, index)| (*upload_key == key).then_some(*index));
+        self.residency.commit(trial);
+        // The single-key admission pinned exactly `key` and the commit kept
+        // that pin. An upload is not a row, so the pin goes here.
+        self.residency.unpin(&key);
+        if grown {
+            self.rebuild_atlas(ctx, format);
+        }
+        let extent = plan.extent();
+        let bytes_per_row = plan.bytes_per_row();
+        if let (Some(index), Some(bank)) = (upload_index, self.atlas_banks.get(&format)) {
+            bank.write(ctx.queue(), index, extent, bytes_per_row, &brick.samples);
+        }
+        self.brick_extents.insert(key, extent);
+        // The cut buffer becomes the replay stamp, so the upload neither
+        // clones nor allocates a second copy.
+        if let Some(old) = self.brick_stamps.insert(key, brick.samples) {
+            self.recycle_stamp(old);
+        }
+        self.brick_uploads = self.brick_uploads.saturating_add(1);
+        // The cell now holds different bytes. A ray bound to this key must
+        // rebind through the new indirection entry.
         self.drop_ray_bound_to(key);
         Ok(())
     }
 
+    /// Recreate one format's atlas at the current committed cell grid,
+    /// replay every resident brick from its stamp, and retarget every ray
+    /// bound to that format at the new texture.
+    fn rebuild_atlas(&mut self, ctx: &GpuContext, format: AtlasFormat) {
+        let cells = self.residency.cells(format);
+        let bank = AtlasBank::create(ctx.device(), format, cells);
+        self.atlas_banks.insert(format, bank);
+        self.replay_atlas(ctx, format);
+        self.retarget_atlas_rays(ctx, format);
+    }
+
+    /// Write every committed cell of `format` into its atlas from the stored
+    /// stamp.
+    fn replay_atlas(&mut self, ctx: &GpuContext, format: AtlasFormat) {
+        let Some(bank) = self.atlas_banks.get(&format) else {
+            return;
+        };
+        let keys: Vec<BrickKey> = self
+            .residency
+            .resident_keys()
+            .into_iter()
+            .filter(|key| self.residency.cell_format(key) == Some(format))
+            .collect();
+        let bytes_per_voxel = format.bytes_per_voxel();
+        for key in keys {
+            let Some(index) = self.residency.cell_index(&key) else {
+                continue;
+            };
+            let (Some(extent), Some(samples)) = (
+                self.brick_extents.get(&key).copied(),
+                self.brick_stamps.get(&key),
+            ) else {
+                continue;
+            };
+            let Some(bytes_per_row) = extent[0].checked_mul(bytes_per_voxel) else {
+                continue;
+            };
+            bank.write(ctx.queue(), index, extent, bytes_per_row, samples);
+        }
+    }
+
+    /// Drop every ray sampling any resident key of `format`, and mark those
+    /// viewports data-dirty.
+    /// Point every binding that samples `format` at the rebuilt atlas.
+    ///
+    /// The cells, their indices and every indirection entry are unchanged by
+    /// growth, so a bound row keeps sampling the same bricks. Only the atlas
+    /// texture object and its cell grid in the params header change.
+    fn retarget_atlas_rays(&mut self, ctx: &GpuContext, format: AtlasFormat) {
+        let Some(bank) = self.atlas_banks.get(&format) else {
+            return;
+        };
+        let atlas_view = bank.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ocelli brick atlas"),
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+        let [cells_x, cells_y, _] = bank.cells;
+        let device = ctx.device();
+        let queue = ctx.queue();
+        let RenderGraph {
+            gpu,
+            ray_sources,
+            registry,
+            ..
+        } = self;
+        let Some([unsigned_source, signed_source]) = ray_sources.as_ref() else {
+            return;
+        };
+        for index in 0..gpu.len() {
+            let Some(slot) = gpu.get_mut(index).and_then(Option::as_mut) else {
+                continue;
+            };
+            let Some(binding) = slot.ray.as_mut() else {
+                continue;
+            };
+            if binding.format != format {
+                continue;
+            }
+            let indirection_view = binding
+                .indirection
+                .create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("ocelli ray indirection"),
+                    format: Some(wgpu::TextureFormat::R32Uint),
+                    dimension: Some(wgpu::TextureViewDimension::D3),
+                    ..Default::default()
+                });
+            let residency_view = binding.residency.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("ocelli ray residency"),
+                format: Some(wgpu::TextureFormat::R32Uint),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                ..Default::default()
+            });
+            let layout = if binding.signed {
+                &signed_source.layout
+            } else {
+                &unsigned_source.layout
+            };
+            binding.bind_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ocelli volume ray source"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&indirection_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&residency_view),
+                    },
+                ],
+            });
+            binding.header.atlas_cells_x = cells_x;
+            binding.header.atlas_cells_y = cells_y;
+            queue.write_buffer(&binding.params, 0, bytemuck::bytes_of(&binding.header));
+            let id = ViewportId(u32::try_from(index).unwrap_or(u32::MAX));
+            if let Some(state) = registry.state_mut(id) {
+                state.dirty.data = true;
+            }
+        }
+    }
+
+    /// Mark every ray that samples `key` data-dirty without dropping it.
+    ///
+    /// F-122. A re-upload of a resident key writes the same atlas cell, so a
+    /// bound row needs no rebind and only a redraw of the new bytes.
+    fn mark_ray_key_dirty(&mut self, key: BrickKey) {
+        for index in 0..self.gpu.len() {
+            let holds = self
+                .gpu
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|slot| slot.ray.as_ref())
+                .is_some_and(|ray| ray.keys.contains(&key));
+            if !holds {
+                continue;
+            }
+            let id = ViewportId(u32::try_from(index).unwrap_or(u32::MAX));
+            if let Some(state) = self.registry.state_mut(id) {
+                state.dirty.data = true;
+            }
+        }
+    }
+
     /// Drop every ray that samples `key`, and mark that viewport data-dirty.
     ///
-    /// `bind_volume_ray` is what builds views of the texture now stored for
-    /// the key. Until that call, the viewport cannot encode, so `tick`
+    /// `bind_volume_ray` is what builds views of the atlas cell now stored
+    /// for the key. Until that call, the viewport cannot encode, so `tick`
     /// reports it unavailable and keeps the dirt.
     fn drop_ray_bound_to(&mut self, key: BrickKey) {
         for index in 0..self.gpu.len() {
@@ -4357,6 +4836,14 @@ impl RenderGraph {
                 continue;
             }
             if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
+                let keys = slot
+                    .ray
+                    .as_ref()
+                    .map(|ray| ray.keys.clone())
+                    .unwrap_or_default();
+                for bound in &keys {
+                    self.residency.unpin(bound);
+                }
                 slot.ray = None;
             }
             let id = ViewportId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -4394,10 +4881,12 @@ impl RenderGraph {
             .and_then(Option::as_ref)
             .ok_or(GraphError::ViewportNotRebound)?;
         let device_max = ctx.device().limits().max_texture_dimension_2d;
-        let capacity = match slot.ray.as_ref() {
-            Some(existing) => existing.capacity,
-            None => requested.max(residency_capacity).min(device_max),
-        };
+        let capacity = slot
+            .ray
+            .as_ref()
+            .map(|existing| existing.capacity)
+            .or(slot.ray_capacity)
+            .unwrap_or_else(|| requested.max(residency_capacity).min(device_max));
         if requested > capacity || steps > capacity {
             return Err(GraphError::CapacityExhausted);
         }
@@ -4406,20 +4895,27 @@ impl RenderGraph {
 
     /// Bind the bricks in `source` and a residency row for a volume viewport.
     ///
-    /// The residency texture is `R32Uint`, one texel per step of the view
-    /// axis, written with `write_texture`. Its width is fixed at the first
-    /// bind from `max(dims, residency_capacity)`. A later bind that needs a
-    /// longer axis returns [`GraphError::CapacityExhausted`] and keeps the
-    /// previous binding. [`volume_ray_admission`] runs before any texture is
-    /// created. A residency row longer than the device
-    /// `max_texture_dimension_2d` is [`GraphError::RayUnavailable`] before
-    /// that texture is created. The previous binding stays.
+    /// F-122. Every ready brick must already hold an atlas cell of one sample
+    /// format. The binding creates one `R32Uint` indirection texture of one
+    /// texel per brick of the level grid, maps each ready coordinate to its
+    /// atlas cell plus one, and samples the format atlas at binding 0. A
+    /// zero entry is an absent brick. The residency texture is `R32Uint`, one
+    /// texel per step of the view axis. Its width is fixed at the first bind
+    /// from `max(dims, residency_capacity)`.
+    ///
+    /// The previous binding stays pinned until the new one is complete. A
+    /// refusal keeps it and leaves its pins alone. The graph charges the
+    /// row's indirection bytes against the same budget before creating the
+    /// texture.
     ///
     /// # Errors
     ///
     /// [`GraphError::TierCUnavailable`], [`GraphError::SampledTextureLimit`],
     /// [`GraphError::UnknownViewport`], [`GraphError::ViewportNotRebound`],
-    /// [`GraphError::RayUnavailable`], [`GraphError::CapacityExhausted`].
+    /// [`GraphError::RayUnavailable`], [`GraphError::CapacityExhausted`],
+    /// [`GraphError::IndirectionLimit`] when the grid is past the device 3D
+    /// limit, and [`GraphError::ResourcePressure`] when a ready brick is not
+    /// resident or the indirection cannot be charged.
     pub fn bind_volume_ray(
         &mut self,
         ctx: &GpuContext,
@@ -4438,10 +4934,22 @@ impl RenderGraph {
             direction,
             opacity_reference_step_mm,
             residency_capacity,
+            depth_mm,
         } = source;
         let ready_bricks = u32::try_from(bricks.len()).map_err(|_| GraphError::RayUnavailable)?;
         volume_ray_admission(self.tier, ready_bricks, sampled_limit)?;
+        if !ray_bindings_fit(&ctx.device().limits()) {
+            return Err(GraphError::SampledTextureLimit);
+        }
+        // F-122. The volume worker's first bind compiles the ray pipelines.
+        // The render worker never reaches this call.
+        self.ensure_ray_pipelines(ctx);
         if !opacity_reference_step_mm.is_finite() || opacity_reference_step_mm <= 0.0 {
+            return Err(GraphError::RayUnavailable);
+        }
+        if let Some(depth) = depth_mm
+            && (!depth.is_finite() || !(0.0..=1.0).contains(&depth))
+        {
             return Err(GraphError::RayUnavailable);
         }
         if !spacing_mm_ok(spacing_mm)
@@ -4456,9 +4964,6 @@ impl RenderGraph {
         let Some(frame) = PatientFrame::try_new(origin_mm, direction) else {
             return Err(GraphError::RayUnavailable);
         };
-        if ready_bricks > self.brick_slots {
-            return Err(GraphError::SampledTextureLimit);
-        }
         let (axis, from_far, appearance, declared) = {
             let state = self.slot_state(id)?;
             match &state.pass {
@@ -4483,17 +4988,18 @@ impl RenderGraph {
         if steps > requested {
             return Err(GraphError::RayUnavailable);
         }
-        let device_max = ctx.device().limits().max_texture_dimension_2d;
+        let device_max_2d = ctx.device().limits().max_texture_dimension_2d;
         let capacity = {
             let slot = self
                 .gpu
                 .get(index)
                 .and_then(Option::as_ref)
                 .ok_or(GraphError::ViewportNotRebound)?;
-            match slot.ray.as_ref() {
-                Some(existing) => existing.capacity,
-                None => requested.max(residency_capacity).min(device_max),
-            }
+            slot.ray
+                .as_ref()
+                .map(|existing| existing.capacity)
+                .or(slot.ray_capacity)
+                .unwrap_or_else(|| requested.max(residency_capacity).min(device_max_2d))
         };
         if requested > capacity || steps > capacity {
             return Err(GraphError::CapacityExhausted);
@@ -4501,32 +5007,21 @@ impl RenderGraph {
         if edge == 0 {
             return Err(GraphError::RayUnavailable);
         }
-        let mut brick_format = None;
-        for (index, ready) in bricks.iter().enumerate() {
-            for earlier in bricks.iter().take(index) {
+        let mut format = None;
+        for (position, ready) in bricks.iter().enumerate() {
+            for earlier in bricks.iter().take(position) {
                 if earlier.coord == ready.coord {
                     return Err(GraphError::RayUnavailable);
                 }
             }
-            let Some(texture) = self.bricks.texture(&ready.key) else {
-                return Err(GraphError::RayUnavailable);
+            let Some(cell_format) = self.residency.cell_format(&ready.key) else {
+                return Err(GraphError::ResourcePressure);
             };
-            let format = texture.format();
-            if !matches!(
-                format,
-                wgpu::TextureFormat::R8Uint
-                    | wgpu::TextureFormat::R16Uint
-                    | wgpu::TextureFormat::R16Sint
-            ) {
+            if format.is_some_and(|held| held != cell_format) {
                 return Err(GraphError::RayUnavailable);
             }
-            if let Some(held) = brick_format
-                && held != format
-            {
-                return Err(GraphError::RayUnavailable);
-            }
-            brick_format = Some(format);
-            let Some(extent) = self.bricks.extent_of(&ready.key) else {
+            format = Some(cell_format);
+            let Some(extent) = self.brick_extent(&ready.key) else {
                 return Err(GraphError::RayUnavailable);
             };
             let Some(need) = clipped_brick(dims, ready.coord, edge) else {
@@ -4536,16 +5031,19 @@ impl RenderGraph {
                 return Err(GraphError::RayUnavailable);
             }
         }
-        // The declaration is the source of truth for the table. The bricks'
-        // own format must agree with it, and neither silently overrides the
-        // other: a PreApplied declaration cannot serve raw integer bricks,
-        // and a Tabled declaration for the wrong container is refused.
-        let brick_format = brick_format.ok_or(GraphError::RayUnavailable)?;
-        if !ray_route_agrees(declared, brick_format) {
+        let format = format.ok_or(GraphError::RayUnavailable)?;
+        let wgpu_format = atlas_format(format);
+        if !ray_route_agrees(declared, wgpu_format) {
             return Err(GraphError::RayUnavailable);
         }
-        let signed = brick_format == wgpu::TextureFormat::R16Sint;
-        let [unsigned_source, signed_source] = &self.ray_sources;
+        let Some(bank) = self.atlas_banks.get(&format) else {
+            return Err(GraphError::ResourcePressure);
+        };
+        let signed = wgpu_format == wgpu::TextureFormat::R16Sint;
+        let Some(sources) = self.ray_sources.as_ref() else {
+            return Err(GraphError::RayUnavailable);
+        };
+        let [unsigned_source, signed_source] = sources;
         let pipeline = if signed {
             signed_source
         } else {
@@ -4564,9 +5062,38 @@ impl RenderGraph {
         if !residency_features.allowed_usages.contains(needed) {
             return Err(GraphError::RayUnavailable);
         }
-        if !residency_row_fits(capacity, ctx.device().limits().max_texture_dimension_2d) {
+        if !residency_row_fits(capacity, device_max_2d) {
             return Err(GraphError::RayUnavailable);
         }
+        let Some(grid) = indirection_extent(dims, edge) else {
+            return Err(GraphError::RayUnavailable);
+        };
+        let max_3d = ctx.device().limits().max_texture_dimension_3d;
+        if grid.iter().any(|axis| *axis > max_3d) {
+            return Err(GraphError::IndirectionLimit);
+        }
+        let row_bytes = indirection_bytes(grid);
+        let row = id.0;
+        if self.residency.charge_indirection(row, row_bytes).is_err() {
+            return Err(GraphError::ResourcePressure);
+        }
+        let entries: Vec<(BrickKey, [u32; 3], u32)> = bricks
+            .iter()
+            .filter_map(|ready| {
+                self.residency
+                    .cell_index(&ready.key)
+                    .map(|cell| (ready.key, ready.coord, cell))
+            })
+            .collect();
+        let device = ctx.device();
+        let queue = ctx.queue();
+        let (indirection, indirection_view) = create_indirection(device, grid);
+        write_indirection(queue, &indirection, grid, &entries);
+        let atlas_view = bank.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ocelli brick atlas"),
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
         let texel_count = usize::try_from(capacity).map_err(|_| GraphError::RayUnavailable)?;
         let mut texels = vec![0u32; texel_count];
         for (offset, flag) in flags.iter().copied().enumerate() {
@@ -4575,8 +5102,7 @@ impl RenderGraph {
             };
             *cell = flag;
         }
-        let row = capacity.checked_mul(4).ok_or(GraphError::RayUnavailable)?;
-        let device = ctx.device();
+        let row_stride = capacity.checked_mul(4).ok_or(GraphError::RayUnavailable)?;
         let residency = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ocelli ray residency"),
             size: wgpu::Extent3d {
@@ -4591,7 +5117,7 @@ impl RenderGraph {
             usage: needed,
             view_formats: &[],
         });
-        ctx.queue().write_texture(
+        queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &residency,
                 mip_level: 0,
@@ -4601,7 +5127,7 @@ impl RenderGraph {
             bytemuck::cast_slice(&texels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(row),
+                bytes_per_row: Some(row_stride),
                 rows_per_image: Some(1),
             },
             wgpu::Extent3d {
@@ -4616,22 +5142,14 @@ impl RenderGraph {
             dimension: Some(wgpu::TextureViewDimension::D2),
             ..Default::default()
         });
-        let mut brick_views = Vec::new();
-        for ready in bricks {
-            let Some(texture) = self.bricks.texture(&ready.key) else {
-                return Err(GraphError::RayUnavailable);
-            };
-            brick_views.push(texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("ocelli ray brick"),
-                dimension: Some(wgpu::TextureViewDimension::D3),
-                ..Default::default()
-            }));
-        }
-        let dummy_view = pipeline.dummy.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("ocelli ray empty brick"),
-            dimension: Some(wgpu::TextureViewDimension::D3),
-            ..Default::default()
-        });
+        let retained_camera = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.ray.as_ref())
+            .and_then(|ray| ray.camera_state);
+        let (depth_near_mm, depth_far_mm) = depth_band_for(retained_camera, depth_mm);
+        let [cells_x, cells_y, _] = bank.cells;
         let header = RayHeader {
             axis: axis.code(),
             from_far: u32::from(from_far),
@@ -4641,18 +5159,26 @@ impl RenderGraph {
             steps,
             kind: 0,
             edge,
-            brick_count: ready_bricks,
+            atlas_cells_x: cells_x,
+            atlas_cells_y: cells_y,
+            ind_x: grid[0],
+            ind_y: grid[1],
+            ind_z: grid[2],
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
             spacing_x: spacing_mm[0],
             spacing_y: spacing_mm[1],
             spacing_z: spacing_mm[2],
             opacity_reference_step_mm,
-            _pad: [0.0; 3],
+            depth_near_mm,
+            depth_far_mm,
+            _pad3: 0.0,
+            _pad4: 0.0,
         };
-        let coords: Vec<[u32; 3]> = bricks.iter().map(|ready| ready.coord).collect();
-        let uniform = ray_uniform_bytes(&header, &coords, self.brick_slots);
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ocelli ray params"),
-            contents: &uniform,
+            contents: bytemuck::bytes_of(&header),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let slot = self
@@ -4752,49 +5278,39 @@ impl RenderGraph {
                 ],
             })
         };
-        let mut source_entries = Vec::new();
-        for (binding, view) in brick_views.iter().enumerate() {
-            let Ok(index) = u32::try_from(binding) else {
-                return Err(GraphError::RayUnavailable);
-            };
-            source_entries.push(wgpu::BindGroupEntry {
-                binding: index,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-        }
-        let slot_count = usize::try_from(self.brick_slots).unwrap_or(usize::MAX);
-        for binding in brick_views.len()..slot_count {
-            let Ok(index) = u32::try_from(binding) else {
-                return Err(GraphError::RayUnavailable);
-            };
-            source_entries.push(wgpu::BindGroupEntry {
-                binding: index,
-                resource: wgpu::BindingResource::TextureView(&dummy_view),
-            });
-        }
-        source_entries.push(wgpu::BindGroupEntry {
-            binding: self.brick_slots,
-            resource: wgpu::BindingResource::TextureView(&residency_view),
-        });
         let bind_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ocelli volume ray source"),
             layout: &pipeline.layout,
-            entries: &source_entries,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&indirection_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&residency_view),
+                },
+            ],
         });
-        let slot = self
-            .gpu
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(GraphError::ViewportNotRebound)?;
-        let keys = bricks.iter().map(|ready| ready.key).collect();
+        let keys: Vec<BrickKey> = bricks.iter().map(|ready| ready.key).collect();
+        let bound_keys = keys.clone();
         let binding = VolumeRayBinding {
             capacity,
             residency,
+            indirection,
             params: params_buffer,
             camera: camera_buffer,
             camera_state: retained.map(|(camera, _)| camera),
             geometry,
             signed,
+            format,
+            depth: depth_mm,
+            header,
+            row,
             opacity: opacity_buffer,
             colour: colour_buffer,
             shade: shade_buffer,
@@ -4803,9 +5319,7 @@ impl RenderGraph {
             bind_source,
             keys,
         };
-        // The texture and the uniforms stay on the slot. Dropping any of
-        // them would free a resource the bind group samples.
-        let uniform_bytes = 64u64 + u64::from(self.brick_slots.max(1)) * 16;
+        let uniform_bytes = u64::try_from(core::mem::size_of::<RayHeader>()).unwrap_or(u64::MAX);
         if binding.residency.size().width != binding.capacity
             || binding.params.size() != uniform_bytes
             || binding.opacity.size() != 1024
@@ -4813,9 +5327,42 @@ impl RenderGraph {
             || binding.shade.size() != 16
             || binding.clip.size() != u64::try_from(CLIP_UNIFORM_BYTES).unwrap_or(u64::MAX)
         {
+            self.residency.release_indirection(row);
             return Err(GraphError::RayUnavailable);
         }
+        // Pin the new keys before the previous binding lets go of its own.
+        let mut pinned = Vec::with_capacity(bound_keys.len());
+        for key in &bound_keys {
+            if !self.residency.pin(key) {
+                for held in pinned {
+                    self.residency.unpin(&held);
+                }
+                self.residency.release_indirection(row);
+                return Err(GraphError::ResourcePressure);
+            }
+            pinned.push(*key);
+        }
+        let previous_keys = {
+            let slot = self
+                .gpu
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or(GraphError::ViewportNotRebound)?;
+            slot.ray
+                .as_ref()
+                .map(|ray| ray.keys.clone())
+                .unwrap_or_default()
+        };
+        for key in &previous_keys {
+            self.residency.unpin(key);
+        }
+        let slot = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
         slot.ray = Some(binding);
+        slot.ray_capacity = Some(capacity);
         if let Some(state) = self.registry.state_mut(id) {
             state.frame = frame;
             state.dirty.data = true;
@@ -5139,13 +5686,27 @@ impl RenderGraph {
         let uniform = camera
             .uniform(ray.geometry, target)
             .ok_or(GraphError::RayCameraUnavailable)?;
-        if ray.camera_state == Some(camera) {
-            return Ok(());
+        let camera_changed = ray.camera_state != Some(camera);
+        if camera_changed {
+            ctx.queue()
+                .write_buffer(&ray.camera, 0, bytemuck::bytes_of(&uniform));
+            ray.camera_state = Some(camera);
         }
-        ctx.queue()
-            .write_buffer(&ray.camera, 0, bytemuck::bytes_of(&uniform));
-        ray.camera_state = Some(camera);
-        if let Some(state) = self.registry.state_mut(id) {
+        // F-122. The depth band follows the camera, so a camera change with an
+        // accepted Depth position rewrites the same interval the worker
+        // selected with. A full-volume view keeps the wide band.
+        let (near, far) = depth_band_for(Some(camera), ray.depth);
+        let band_changed = ray.header.depth_near_mm.to_bits() != near.to_bits()
+            || ray.header.depth_far_mm.to_bits() != far.to_bits();
+        if band_changed {
+            ray.header.depth_near_mm = near;
+            ray.header.depth_far_mm = far;
+            ctx.queue()
+                .write_buffer(&ray.params, 0, bytemuck::bytes_of(&ray.header));
+        }
+        if (camera_changed || band_changed)
+            && let Some(state) = self.registry.state_mut(id)
+        {
             state.dirty.camera = true;
         }
         Ok(())
@@ -5411,9 +5972,10 @@ impl RenderGraph {
     /// write. A brick `ready_bricks` omits is not uploaded and is not filled
     /// with zeros. Recovery drops brick textures and their stamps, and the
     /// next sync uploads ready bricks again. An upload that replaces a
-    /// texture a volume ray is bound to drops that ray. The viewport stays
-    /// data-dirty, and the next tick is unavailable until
-    /// [`RenderGraph::bind_volume_ray`] builds views of the new texture.
+    /// resident key a volume ray is bound to keeps the cell index and the
+    /// binding, and marks the viewport data-dirty for the next tick. A format
+    /// change drops that ray, and the next tick is unavailable until
+    /// [`RenderGraph::bind_volume_ray`] builds views of the new cell.
     ///
     /// # Errors
     ///
@@ -6210,12 +6772,11 @@ impl RenderGraph {
         self.uniform_layout = compiled.uniform_layout;
         self.source_layout = compiled.source_layout;
         self.volume_uniform_layout = compiled.volume_uniform_layout;
-        self.ray_sources = compiled.ray_sources;
+        self.ray_sources = None;
         self.slab_uniform_layout = compiled.slab_uniform_layout;
         self.slab_source_layout = compiled.slab_source_layout;
         self.labelmap_layout = compiled.labelmap_layout;
         self.ortho_overlay_pipeline = compiled.ortho_overlay_pipeline;
-        self.brick_slots = compiled.brick_slots;
         self.keys = compiled.keys;
         self.pipelines = compiled.pipelines;
         if self.solid_surface.is_some() {
@@ -6253,8 +6814,11 @@ impl RenderGraph {
         self.fusion = None;
         self.fusion_surface = None;
         self.volume_surface = None;
-        self.bricks.clear();
         self.brick_stamps.clear();
+        self.stamp_pool.clear();
+        self.brick_extents.clear();
+        self.atlas_banks.clear();
+        self.residency.clear();
         for held in &mut self.frame_textures {
             *held = None;
         }
@@ -6676,9 +7240,10 @@ impl RenderGraph {
                         .ray
                         .as_ref()
                         .filter(|_| key.pass == PassKind::VolumeRaycast);
-                    let [_, signed] = ray_sources;
                     let pipeline = if ray.is_some_and(|bound| bound.signed) {
-                        &signed.pipeline
+                        ray_sources
+                            .as_ref()
+                            .map_or(pipeline, |[_, signed]| &signed.pipeline)
                     } else {
                         pipeline
                     };
@@ -7550,6 +8115,42 @@ fn residency_row_fits(capacity: u32, max_texture_dimension_2d: u32) -> bool {
     capacity <= max_texture_dimension_2d
 }
 
+/// Bytes one row's indirection texture charges: one `R32Uint` texel per brick.
+fn indirection_bytes(extent: [u32; 3]) -> usize {
+    let count = usize::try_from(extent[0])
+        .ok()
+        .and_then(|x| {
+            usize::try_from(extent[1])
+                .ok()
+                .and_then(|y| x.checked_mul(y))
+        })
+        .and_then(|xy| {
+            usize::try_from(extent[2])
+                .ok()
+                .and_then(|z| xy.checked_mul(z))
+        })
+        .unwrap_or(0);
+    count.saturating_mul(4)
+}
+
+/// The shader depth band for a camera and an accepted Depth position. A full
+/// volume is `[0, f32::MAX]`, which clips nothing.
+fn depth_band_for(camera: Option<VolumeRayCamera>, depth: Option<f64>) -> (f32, f32) {
+    match (camera, depth) {
+        (Some(camera), Some(depth)) => {
+            camera
+                .depth_band(depth)
+                .map_or((0.0, f32::MAX), |(near, far)| {
+                    (
+                        ocelli_viewport::view::f32_from_f64(near),
+                        ocelli_viewport::view::f32_from_f64(far),
+                    )
+                })
+        }
+        _ => (0.0, f32::MAX),
+    }
+}
+
 fn colour_texel_count(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
@@ -7907,7 +8508,7 @@ mod tests {
         use wgpu::naga::{TypeInner, front::wgsl, valid};
 
         for signed in [false, true] {
-            let source = super::ray_module_for(4, signed);
+            let source = super::ray_module_for(signed);
             let shader = wgsl::parse_str(&source).map_err(|error| error.emit_to_string(&source))?;
             valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
                 .validate(&shader)
@@ -8408,8 +9009,8 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     use super::{
-        ContentKind, EffectiveRoute, RAY_BRICK_SLOT_CAP, Registry, RouteError, SlabPass, StackPass,
-        StoredRoute, brick_slot_count, modality_table_height, route_decision,
+        ContentKind, EffectiveRoute, Registry, RouteError, SlabPass, StackPass, StoredRoute,
+        modality_table_height, route_decision,
     };
     use crate::graph::{BlendMode, Pass, SegPass};
 
@@ -8475,72 +9076,6 @@ mod route_tests {
         assert!(route_decision(&stack, tabled_16).is_ok());
         assert!(route_decision(&slab, StoredRoute::PreApplied).is_ok());
         assert!(route_decision(&overlay, StoredRoute::PreApplied).is_ok());
-    }
-
-    /// **AC11's slot arithmetic.**
-    ///
-    /// The ray's fragment stage samples the brick slots, the residency
-    /// texture and the folded modality table, so a 16 per-stage limit
-    /// compiles 14 slots and the M4 Max's 96 compiles 94. The bind-group
-    /// limit of `u32::MAX`, which the Metal backend reports as No limit,
-    /// never binds first.
-    #[test]
-    fn brick_slots_leave_room_for_the_residency_and_the_table() {
-        let sixteen = wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 16,
-            max_bindings_per_bind_group: 1000,
-            ..wgpu::Limits::default()
-        };
-        assert_eq!(brick_slot_count(&sixteen), 14);
-        let metal = wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 96,
-            max_bindings_per_bind_group: u32::MAX,
-            ..wgpu::Limits::default()
-        };
-        assert_eq!(brick_slot_count(&metal), 94);
-        let floor = wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 2,
-            max_bindings_per_bind_group: 1000,
-            ..wgpu::Limits::default()
-        };
-        assert_eq!(brick_slot_count(&floor), 0);
-    }
-
-    /// **F-316's cap, at the limits a device reports.**
-    ///
-    /// The Quadro P400's Vulkan device reports 524,288 sampled textures per
-    /// stage and `u32::MAX` bindings per group, which derived
-    /// `min(524288 - 2, u32::MAX - 1) = 524,286` slots before F-316. The
-    /// residency bound is `256 MiB / (64^3 * 2 bytes) = 268,435,456 /
-    /// 524,288 = 512`, so it derives 512 now. The browser's default limits,
-    /// 16 sampled and 1000 per group, still derive `min(14, 999) = 14`, and
-    /// the M4 Max's 96 still derives 94. 514 sampled is the first limit the
-    /// cap binds at.
-    #[test]
-    fn brick_slots_stop_at_the_residency_bound() {
-        let p400 = wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 524_288,
-            max_bindings_per_bind_group: u32::MAX,
-            ..wgpu::Limits::default()
-        };
-        assert_eq!(brick_slot_count(&p400), 512);
-        let browser = wgpu::Limits::default();
-        assert_eq!(browser.max_sampled_textures_per_shader_stage, 16);
-        assert_eq!(browser.max_bindings_per_bind_group, 1000);
-        assert_eq!(brick_slot_count(&browser), 14);
-        let edge = |sampled| wgpu::Limits {
-            max_sampled_textures_per_shader_stage: sampled,
-            max_bindings_per_bind_group: u32::MAX,
-            ..wgpu::Limits::default()
-        };
-        assert_eq!(brick_slot_count(&edge(513)), 511);
-        assert_eq!(brick_slot_count(&edge(514)), 512);
-        assert_eq!(brick_slot_count(&edge(515)), 512);
-        let uniform = 64 + u64::from(RAY_BRICK_SLOT_CAP) * 16;
-        assert_eq!(uniform, 8256);
-        assert!(
-            uniform <= wgpu::Limits::downlevel_webgl2_defaults().max_uniform_buffer_binding_size
-        );
     }
 
     /// **AC15 and AC16's height arithmetic.**

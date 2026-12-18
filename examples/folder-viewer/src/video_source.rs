@@ -50,7 +50,7 @@ pub(crate) enum SourceError {
     /// The source is decoded by this process, so its stream is not served.
     #[error("the video source is decoded by the local process")]
     NativeProducer,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error("the platform video decoder refused the output")]
     PlatformOutput,
     #[error("the video sample table was refused: {0}")]
@@ -85,7 +85,7 @@ pub(crate) struct PreparedFolderVideo {
     /// description, or none for the PS3.3 default the stream's silence
     /// gives. The facts path reads this stored value.
     mpeg2_colour: Option<ColourDescription>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     platform: Option<crate::native_video::NativeVideo>,
     charged: usize,
 }
@@ -127,7 +127,7 @@ impl PreparedFolderVideo {
         input: &[u8],
         native_platform: bool,
     ) -> Result<Self, SourceError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = native_platform;
         if input.len() > SOURCE_BYTE_CAP {
             return Err(SourceError::TooLarge);
@@ -248,7 +248,7 @@ impl PreparedFolderVideo {
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let platform = if native_platform {
             crate::native_video::NativeVideo::open(&table, &stream, codec, bits_stored)?
         } else {
@@ -289,7 +289,7 @@ impl PreparedFolderVideo {
             transform,
             mpeg2,
             mpeg2_colour,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             platform,
             charged: 0,
         };
@@ -305,7 +305,7 @@ impl PreparedFolderVideo {
             .and_then(|n| n.checked_add(source.transform.heap_bytes()))
             .and_then(|n| n.checked_add(source.mpeg2.as_ref().map_or(0, |native| native.bound)))
             .ok_or(SourceError::TooLarge)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(platform) = &source.platform {
             source.charged = source
                 .charged
@@ -316,19 +316,19 @@ impl PreparedFolderVideo {
     }
 
     pub(crate) fn decodes_locally(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.platform.is_some() {
             return true;
         }
         self.mpeg2.is_some()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn platform(&self) -> Option<&crate::native_video::NativeVideo> {
         self.platform.as_ref()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn codec(&self) -> Result<VideoCodec, SourceError> {
         codec_for_transfer_syntax(self.uid).ok_or(SourceError::NotVideo)
     }

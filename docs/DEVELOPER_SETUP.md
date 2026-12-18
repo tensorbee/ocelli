@@ -149,6 +149,19 @@ release module and approved Chrome settings for headed stack measurements.
 The [workflow](../.claude/WORKFLOW.md#equipped-viewer-verification) defines
 the evidence for native video on each platform.
 
+On Linux the folder viewer's native video backend is built only when the
+libva development files are discoverable through `pkg-config`. Point
+`PKG_CONFIG_PATH` at the directory holding `libva.pc` and, when the
+headers and libraries live under a sysroot, set `PKG_CONFIG_SYSROOT_DIR`
+to that sysroot. The build then compiles the direct VA-API VLD adapter and
+the viewer reports `vaapi`. A plain build without those files still
+compiles, links no libva and reports `none`, so the capability line, not
+the presence of an adapter, is what verification reads. At run time the
+driver is selected by the standard libva variables, `LIBVA_DRIVER_NAME`
+and `LIBVA_DRIVERS_PATH`, and `NVD_BACKEND=direct` selects the direct
+backend for the NVIDIA VA driver. Keep FFmpeg as an independent test tool
+for the NV12 gold, never as a decode path in the product.
+
 ## Running the example viewer
 
 ```bash

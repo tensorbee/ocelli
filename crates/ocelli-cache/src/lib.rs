@@ -41,8 +41,8 @@ pub mod telemetry;
 pub mod tier;
 
 pub use brick::{
-    Brick, BrickCache, BrickError, BrickGrid, BrickKey, BrickSample, BrickWidth, ReleaseSummary,
-    VolumeId,
+    AtlasFormat, Brick, BrickCache, BrickError, BrickGrid, BrickKey, BrickSample, BrickWidth,
+    ReleaseSummary, Residency, ResidencyConfig, ResidencyStats, Trial, VolumeId,
 };
 pub use image::{
     CacheEvent, CacheEvents, CommittedFrame, CommittedSource, CompactSamples, ContentId,

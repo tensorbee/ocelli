@@ -304,14 +304,21 @@ pub fn parse_part10_with_limits(
 ///
 /// The bytes are the bounded, structurally preflighted data set of a Part 10
 /// file, before dicom-rs collects it into an object and before any character
-/// set is applied. A document codec needs both: the raw bytes let it read a
-/// string under the file's own Specific Character Set, and the preflight
-/// refuses excessive depth, odd lengths, truncated containers and an
-/// over-sized deflated stream before the walk starts.
+/// set is applied. A document codec needs the raw bytes, so it can read a
+/// string under the file's own Specific Character Set, and the preflight,
+/// which refuses excessive depth, odd lengths, truncated containers and an
+/// over-sized deflated stream before the walk starts. The File Meta
+/// Information rides along so the codec recognises this package's own output
+/// from the Implementation Class UID without reading the envelope again.
 #[derive(Debug)]
 pub(crate) struct AdaptedDocument {
     /// The data set bytes after transfer-syntax adaptation.
     pub(crate) bytes: Vec<u8>,
+    /// The File Meta Information, whose Implementation Class UID identifies a
+    /// file this package wrote. PS3.10 Table 7.1-1 makes the meta group
+    /// Explicit VR Little Endian whatever the data set's syntax, so it is
+    /// always readable here and never re-parsed from the file.
+    pub(crate) meta: FileMetaTable,
     /// The parser path the File Meta Information selected.
     pub(crate) dispatch: DispatchPath,
 }
@@ -383,9 +390,11 @@ pub(crate) fn adapt_document(
     decoded_dataset_max: usize,
 ) -> Result<AdaptedDocument, ParseError> {
     let adapted = adapt_part10(bytes, Some(decoded_dataset_max), DeflatePadding::Lenient)?;
+    let dispatch = adapted.info.dispatch_path();
     Ok(AdaptedDocument {
         bytes: adapted.data_set,
-        dispatch: adapted.info.dispatch_path(),
+        meta: adapted.meta,
+        dispatch,
     })
 }
 

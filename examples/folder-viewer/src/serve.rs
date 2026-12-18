@@ -291,7 +291,7 @@ pub fn serve() -> std::io::Result<()> {
         crate::dicomweb::viewer_dicomweb_config_from_os(studies.as_deref(), wado.as_deref())?;
     let listener = TcpListener::bind(("127.0.0.1", chosen_port()?))?;
     let addr = listener.local_addr()?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::native_video::prime();
     let mut viewer = Viewer::server(config);
     viewer.enable_native_platform_video();
@@ -13943,9 +13943,9 @@ mod video_http_tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    #[ignore = "requires access to macOS VideoToolbox hardware"]
+    #[ignore = "requires the platform video decoder hardware"]
     fn native_video_cannot_publish_after_a_slot_release_or_file_retirement() -> Result<(), String> {
         for forget in [false, true] {
             let mut viewer = Viewer::server(ViewerConfig {

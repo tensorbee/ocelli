@@ -414,6 +414,11 @@ struct Parsed {
     dataset: Dataset,
     deflated: bool,
     little: bool,
+    /// The file meta names Ocelli's fixed Implementation Class UID and the
+    /// file is not deflated, so this is a file this package's writer
+    /// produced. Its writer never deflates, so a deflated stream is not its
+    /// own output whatever the meta says.
+    ocelli_writer: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -695,11 +700,9 @@ fn vr_for_tag(tag: Tag) -> Option<VR> {
         | TAG_STUDY_ID
         | TAG_CODE_VALUE
         | TAG_CODING_SCHEME
-        | TAG_CODING_SCHEME_VERSION
-        | TAG_CODING_SCHEME_NAME => Some(VR::SH),
-        TAG_MANUFACTURER | TAG_CODE_MEANING | TAG_PATIENT_ID | TAG_CODING_SCHEME_ORGANIZATION => {
-            Some(VR::LO)
-        }
+        | TAG_CODING_SCHEME_VERSION => Some(VR::SH),
+        TAG_CODING_SCHEME_NAME | TAG_CODING_SCHEME_ORGANIZATION => Some(VR::ST),
+        TAG_MANUFACTURER | TAG_CODE_MEANING | TAG_PATIENT_ID => Some(VR::LO),
         TAG_REFERRING_PHYSICIAN | TAG_PATIENT_NAME | TAG_PERSON_NAME => Some(VR::PN),
         TAG_SERIES_NUMBER
         | TAG_INSTANCE_NUMBER
@@ -730,6 +733,13 @@ fn parse(bytes: &[u8]) -> Option<Parsed> {
         DispatchPath::DeflatedExplicitVrLittleEndian => (true, true, true),
         DispatchPath::Encapsulated => return None,
     };
+    // A deflated stream cannot be confirmed as this package's own output by
+    // the meta alone, and the writer never deflates, so the legacy reading
+    // stays with a file the writer itself could have produced. The meta group
+    // PS3.10 Table 7.1-1 makes Type 1 (0002,0012) always readable, so the
+    // adapted envelope already carries the value this check needs.
+    let ocelli_writer =
+        !deflated && adapted.meta.implementation_class_uid() == IMPLEMENTATION_CLASS;
     let mut reader = Reader::new(&adapted.bytes, little, explicit);
     let mut budget = Budget::default();
     let dataset = reader.dataset(None, &mut budget)?;
@@ -737,6 +747,7 @@ fn parse(bytes: &[u8]) -> Option<Parsed> {
         dataset,
         deflated,
         little,
+        ocelli_writer,
     })
 }
 
@@ -854,7 +865,17 @@ fn single(term: &str) -> TextCodec {
 
 fn text_codec(parsed: &Parsed) -> TextCodec {
     match charset_state(&parsed.dataset) {
-        CharsetState::Absent => TextCodec::Ascii,
+        CharsetState::Absent => {
+            if parsed.ocelli_writer {
+                // A file this package wrote before the writer named its set
+                // holds UTF-8, so the default repertoire is not the reading
+                // even though PS3.3 C.12.1.1.2 says it is. Bytes that are not
+                // valid UTF-8 stay unread rather than guessed.
+                TextCodec::Utf8
+            } else {
+                TextCodec::Ascii
+            }
+        }
         CharsetState::Malformed => TextCodec::Unread,
         CharsetState::Present(values) => {
             if parsed.deflated {
@@ -956,13 +977,47 @@ fn code_of(item: &Dataset, codec: &TextCodec) -> Option<Concept> {
     })
 }
 
-/// The dcmjs decode of a code sequence item, byte for byte, for the F-097
-/// reader. dcmjs never applies the file's character set inside a sequence.
-fn latin1_concept_of(dataset: &Dataset) -> Option<Concept> {
+/// The decode the F-097 reader applies to a concept and a unit.
+///
+/// dcmjs decodes an item in a sequence as latin1 whatever the file declares,
+/// so an undeclared set keeps that byte-for-byte image. A declared ISO_IR 192
+/// is UTF-8 for every string of the data set, sequence items included,
+/// PS3.3 C.12.1.1.2, and a file this package wrote before it declared a set
+/// holds UTF-8 with the latin1 image kept for bytes that are not valid UTF-8.
+#[derive(Clone, Copy)]
+enum SimpleCodec {
+    Utf8,
+    Latin1,
+    Utf8ThenLatin1,
+}
+
+fn is_utf8_set(values: &[String]) -> bool {
+    matches!(values, [set] if set.as_str() == "ISO_IR 192")
+}
+
+fn simple_codec(parsed: &Parsed) -> SimpleCodec {
+    match charset_state(&parsed.dataset) {
+        CharsetState::Present(values) if is_utf8_set(&values) => SimpleCodec::Utf8,
+        CharsetState::Absent if parsed.ocelli_writer => SimpleCodec::Utf8ThenLatin1,
+        _ => SimpleCodec::Latin1,
+    }
+}
+
+fn simple_text(raw: &[u8], codec: SimpleCodec) -> Option<String> {
+    match codec {
+        SimpleCodec::Utf8 => TextCodec::Utf8.decode(raw),
+        SimpleCodec::Latin1 => Some(latin1_text(raw)),
+        SimpleCodec::Utf8ThenLatin1 => TextCodec::Utf8
+            .decode(raw)
+            .or_else(|| Some(latin1_text(raw))),
+    }
+}
+
+fn simple_concept_of(dataset: &Dataset, codec: SimpleCodec) -> Option<Concept> {
     let item = items_of(dataset, TAG_CONCEPT_NAME).first()?;
-    let scheme = latin1_text(bytes_of(find(item, TAG_CODING_SCHEME)?)?);
-    let value = latin1_text(bytes_of(find(item, TAG_CODE_VALUE)?)?);
-    let meaning = latin1_text(bytes_of(find(item, TAG_CODE_MEANING)?)?);
+    let scheme = simple_text(bytes_of(find(item, TAG_CODING_SCHEME)?)?, codec)?;
+    let value = simple_text(bytes_of(find(item, TAG_CODE_VALUE)?)?, codec)?;
+    let meaning = simple_text(bytes_of(find(item, TAG_CODE_MEANING)?)?, codec)?;
     if scheme.is_empty() || value.is_empty() || meaning.is_empty() {
         return None;
     }
@@ -1210,16 +1265,16 @@ fn decode_item(
     Some(item)
 }
 
-fn num_item(dataset: &Dataset) -> Option<ContentItem> {
+fn num_item(dataset: &Dataset, codec: SimpleCodec) -> Option<ContentItem> {
     let value_type = string_value(dataset, TAG_VALUE_TYPE)?;
     if value_type != "NUM" {
         return None;
     }
-    let concept = latin1_concept_of(dataset)?;
+    let concept = simple_concept_of(dataset, codec)?;
     let measured = items_of(dataset, TAG_MEASURED_VALUE).first()?;
     let number = ds_number(find(measured, TAG_NUMERIC_VALUE))?;
     let units = items_of(measured, TAG_UNITS).first()?;
-    let unit = latin1_text(bytes_of(find(units, TAG_CODE_VALUE)?)?);
+    let unit = simple_text(bytes_of(find(units, TAG_CODE_VALUE)?)?, codec)?;
     if unit.is_empty() {
         return None;
     }
@@ -1244,12 +1299,12 @@ fn num_item(dataset: &Dataset) -> Option<ContentItem> {
     })
 }
 
-fn collect_nums(dataset: &Dataset, found: &mut Vec<ContentItem>) -> Option<()> {
+fn collect_nums(dataset: &Dataset, found: &mut Vec<ContentItem>, codec: SimpleCodec) -> Option<()> {
     if string_value(dataset, TAG_VALUE_TYPE).as_deref() == Some("NUM") {
-        found.push(num_item(dataset)?);
+        found.push(num_item(dataset, codec)?);
     }
     for child in items_of(dataset, TAG_CONTENT_SEQUENCE) {
-        collect_nums(child, found)?;
+        collect_nums(child, found, codec)?;
     }
     Some(())
 }
@@ -1260,6 +1315,7 @@ fn collect_nums(dataset: &Dataset, found: &mut Vec<ContentItem>) -> Option<()> {
 
 pub fn read_tid1500(bytes: &[u8]) -> Option<Vec<ContentItem>> {
     let parsed = parse(bytes)?;
+    let codec = simple_codec(&parsed);
     let template = items_of(&parsed.dataset, TAG_CONTENT_TEMPLATE).first()?;
     if string_value(template, TAG_TEMPLATE_IDENTIFIER)?.as_str() != TEMPLATE_TID1500 {
         return None;
@@ -1277,7 +1333,7 @@ pub fn read_tid1500(bytes: &[u8]) -> Option<Vec<ContentItem>> {
     let mut loaded = Vec::new();
     for group in groups {
         let mut found = Vec::new();
-        collect_nums(group, &mut found)?;
+        collect_nums(group, &mut found, codec)?;
         if found.len() != 1 {
             return None;
         }
@@ -2474,11 +2530,11 @@ fn coding_scheme_identification() -> InMemElement {
         TAG_CODING_SCHEME_IDENTIFICATION,
         vec![object(vec![
             text(TAG_CODING_SCHEME, VR::SH, "99dcmjs"),
-            text(TAG_CODING_SCHEME_NAME, VR::SH, "Codes used for dcmjs"),
+            text(TAG_CODING_SCHEME_NAME, VR::ST, "Codes used for dcmjs"),
             text(TAG_CODING_SCHEME_VERSION, VR::SH, "0"),
             text(
                 TAG_CODING_SCHEME_ORGANIZATION,
-                VR::LO,
+                VR::ST,
                 "https://github.com/dcmjs-org/dcmjs",
             ),
         ])],
@@ -2507,6 +2563,22 @@ fn instance_evidence(source: &TidSource) -> Vec<InMemDicomObject> {
 // ---------------------------------------------------------------------------
 // Writers
 // ---------------------------------------------------------------------------
+
+/// Whether any string the basic writer puts in the file is outside the
+/// default repertoire, PS3.3 C.12.1.1.2.
+///
+/// The basic writer names ISO_IR 192 only when it has to. ASCII output keeps
+/// the shape every file written before F-330 has, which is the compatibility
+/// the legacy acceptance lane checks.
+fn basic_needs_utf8(nums: &[ContentItem], operator: Option<&str>) -> bool {
+    operator.is_some_and(|name| !name.is_ascii())
+        || nums.iter().any(|num| {
+            !num.concept.scheme.is_ascii()
+                || !num.concept.value.is_ascii()
+                || !num.concept.meaning.is_ascii()
+                || num.unit.as_deref().is_some_and(|unit| !unit.is_ascii())
+        })
+}
 
 pub fn write_tid1500(
     items: &[ContentItem],
@@ -2558,7 +2630,7 @@ pub fn write_tid1500(
             nums.iter().map(measurement_group).collect(),
         ),
     ]));
-    let dataset = object(vec![
+    let mut dataset = vec![
         text(TAG_SOP_CLASS, VR::UI, SOP_TID1500),
         text(TAG_SOP_INSTANCE, VR::UI, sop_instance),
         text(TAG_STUDY_INSTANCE, VR::UI, &source.study),
@@ -2579,7 +2651,11 @@ pub fn write_tid1500(
         ),
         text(TAG_CONTINUITY, VR::CS, "SEPARATE"),
         seq(TAG_CONTENT_SEQUENCE, content),
-    ]);
+    ];
+    if basic_needs_utf8(&nums, operator.as_deref()) {
+        dataset.insert(0, text(TAG_SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192"));
+    }
+    let dataset = object(dataset);
     part10(dataset, SOP_TID1500, sop_instance)
 }
 
@@ -3167,6 +3243,16 @@ mod tests {
         };
         let bytes = write_tid1500(&[num(12.5)], &source, "2.25.10", "2.25.11").unwrap_or_default();
         assert!(!bytes.is_empty());
+        // PS3.6 Table 6-1: (0008,0115) Coding Scheme Name and (0008,0116)
+        // Coding Scheme Responsible Organization are both ST. The emitted file
+        // is Explicit VR Little Endian, so each tag is followed by its VR.
+        for tag in [[0x08_u8, 0x00, 0x15, 0x01], [0x08, 0x00, 0x16, 0x01]] {
+            let vr = bytes
+                .windows(tag.len())
+                .position(|window| window == tag.as_slice())
+                .and_then(|offset| bytes.get(offset + tag.len()..offset + tag.len() + 2));
+            assert_eq!(vr, Some(&b"ST"[..]));
+        }
         let loaded = read_tid1500(&bytes).unwrap_or_default();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.first().and_then(|item| item.number), Some(12.5));
@@ -3174,6 +3260,189 @@ mod tests {
             loaded.first().and_then(|item| item.unit.as_deref()),
             Some("mm")
         );
+    }
+
+    fn tid_source() -> TidSource {
+        TidSource {
+            study: "1.2.3.4.5".to_owned(),
+            series: "1.2.3.4.6".to_owned(),
+            sop_class: "1.2.840.10008.5.1.4.1.1.2".to_owned(),
+            sop_instance: "1.2.3.4.7".to_owned(),
+        }
+    }
+
+    /// One NUM whose concept meaning holds a two-byte and a three-byte
+    /// character, and whose unit holds a two-byte one.
+    fn non_ascii_num(value: f64) -> ContentItem {
+        let mut item = num(value);
+        item.concept.meaning = "Lésion 肺".to_owned();
+        item.unit = Some("µg".to_owned());
+        item
+    }
+
+    /// The error a test reports when an expectation it cannot state as an
+    /// assertion does not hold. Every test here returns it rather than
+    /// panicking on an absent value, so a missing result is named.
+    type TestResult = Result<(), &'static str>;
+
+    fn charset_header() -> [u8; 6] {
+        [0x08, 0x00, 0x05, 0x00, b'C', b'S']
+    }
+
+    /// The file with its Specific Character Set element taken out, which is
+    /// the shape this package wrote before the writer named a set.
+    fn without_charset(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let header = charset_header();
+        let search = bytes
+            .get(132..)
+            .ok_or("the file is shorter than its preamble")?;
+        let offset = search
+            .windows(header.len())
+            .position(|window| window == header)
+            .ok_or("the writer declared no character set")?;
+        let at = 132 + offset;
+        let length_bytes = bytes
+            .get(at + 6..at + 8)
+            .ok_or("the character set element's length field is truncated")?;
+        let length = usize::from(u16::from_le_bytes(
+            <[u8; 2]>::try_from(length_bytes).map_err(|_| "the length field is not two bytes")?,
+        ));
+        let mut out = bytes
+            .get(..at)
+            .ok_or("the character set element starts past the file")?
+            .to_vec();
+        let tail = bytes
+            .get(at + 8 + length..)
+            .ok_or("the character set element's value runs past the file")?;
+        out.extend_from_slice(tail);
+        Ok(out)
+    }
+
+    /// The file with another writer's Implementation Class UID, PS3.10
+    /// Table 7.1-1, so it is not identifiable as this package's own output.
+    fn with_other_implementation(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let replacement = format!("2.25.{}", "1".repeat(39));
+        if replacement.len() != IMPLEMENTATION_CLASS.len() {
+            return Err("the replacement UID is not the implementation class UID's length");
+        }
+        let mut out = bytes.to_vec();
+        let at = out
+            .windows(IMPLEMENTATION_CLASS.len())
+            .position(|window| window == IMPLEMENTATION_CLASS.as_bytes())
+            .ok_or("the meta does not name Ocelli")?;
+        let slot = out
+            .get_mut(at..at + IMPLEMENTATION_CLASS.len())
+            .ok_or("the implementation class UID runs past the file")?;
+        slot.copy_from_slice(replacement.as_bytes());
+        Ok(out)
+    }
+
+    /// The one NUM both readers must report from a file this package wrote,
+    /// with every string decoded as UTF-8, PS3.3 C.12.1.1.2.
+    fn assert_reads_one_utf8_num(bytes: &[u8]) -> TestResult {
+        let loaded = read_tid1500(bytes).ok_or("the reader refused its own output")?;
+        if loaded.len() != 1 {
+            return Err("the reader did not report exactly one NUM");
+        }
+        let item = loaded.first().ok_or("the reader reported no NUM")?;
+        assert_eq!(item.concept.meaning, "Lésion 肺");
+        assert_eq!(item.unit.as_deref(), Some("µg"));
+
+        let groups =
+            read_tid1500_groups(bytes).ok_or("the grouped reader refused its own output")?;
+        assert_eq!(groups.unread, 0);
+        assert_eq!(groups.groups.len(), 1);
+        let child = groups
+            .groups
+            .first()
+            .ok_or("the grouped reader reported no measurement group")?
+            .children
+            .first()
+            .ok_or("the measurement group held no NUM")?;
+        assert_eq!(child.value_type, "NUM");
+        assert_eq!(child.concept.meaning, "Lésion 肺");
+        assert_eq!(child.unit.as_deref(), Some("µg"));
+        Ok(())
+    }
+
+    #[test]
+    fn declares_utf8_for_a_non_ascii_basic_report() -> TestResult {
+        // PS3.3 C.12.1.1.2: a value outside the default repertoire needs a
+        // Specific Character Set, and ISO_IR 192 is UTF-8 for every string
+        // of the data set, sequence items included.
+        let bytes = write_tid1500(&[non_ascii_num(3.5)], &tid_source(), "2.25.10", "2.25.11")
+            .ok_or("the writer refused a non-ASCII basic report")?;
+        let header = charset_header();
+        if !bytes.windows(header.len()).any(|window| window == header) {
+            return Err("the writer declared no character set");
+        }
+        if !bytes
+            .windows(b"ISO_IR 192".len())
+            .any(|window| window == &b"ISO_IR 192"[..])
+        {
+            return Err("the writer declared a set other than ISO_IR 192");
+        }
+
+        assert_reads_one_utf8_num(&bytes)
+    }
+
+    #[test]
+    fn keeps_ascii_basic_output_undeclared() -> TestResult {
+        // The legacy acceptance lane compares the shape of an ASCII report,
+        // so the writer adds the element only when a value needs it.
+        let bytes = write_tid1500(&[num(12.5)], &tid_source(), "2.25.10", "2.25.11")
+            .ok_or("the writer refused an ASCII basic report")?;
+        let header = charset_header();
+        if bytes.windows(header.len()).any(|window| window == header) {
+            return Err("the writer declared a character set for an ASCII report");
+        }
+        if read_tid1500(&bytes)
+            .ok_or("the reader refused its own ASCII output")?
+            .len()
+            != 1
+        {
+            return Err("the reader did not report exactly one NUM");
+        }
+        let groups =
+            read_tid1500_groups(&bytes).ok_or("the grouped reader refused its own ASCII output")?;
+        assert_eq!(groups.unread, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_a_legacy_ocelli_basic_report_without_a_declared_set() -> TestResult {
+        // Every file this package wrote before the writer named a set holds
+        // UTF-8, and the meta still names Ocelli, so both readers take it.
+        let bytes = write_tid1500(&[non_ascii_num(3.5)], &tid_source(), "2.25.10", "2.25.11")
+            .ok_or("the writer refused a non-ASCII basic report")?;
+        let legacy = without_charset(&bytes)?;
+
+        assert_reads_one_utf8_num(&legacy)
+    }
+
+    #[test]
+    fn refuses_to_guess_an_undeclared_set_from_another_writer() -> TestResult {
+        // An undeclared set in a file that does not name Ocelli keeps the
+        // default repertoire, PS3.3 C.12.1.1.2, so the grouped reader counts
+        // the group unread rather than showing it wrong.
+        let bytes = write_tid1500(&[non_ascii_num(3.5)], &tid_source(), "2.25.10", "2.25.11")
+            .ok_or("the writer refused a non-ASCII basic report")?;
+        let foreign = with_other_implementation(&without_charset(&bytes)?)?;
+        let loaded = read_tid1500(&foreign).ok_or("the reader refused the foreign envelope")?;
+        assert_eq!(loaded.len(), 1);
+        assert_ne!(
+            loaded
+                .first()
+                .ok_or("the reader reported no NUM")?
+                .concept
+                .meaning,
+            "Lésion 肺"
+        );
+        let groups = read_tid1500_groups(&foreign)
+            .ok_or("the grouped reader refused the foreign envelope")?;
+        assert_eq!(groups.unread, 1);
+        assert!(groups.groups.is_empty());
+        Ok(())
     }
 
     fn pixel_length(bytes: &[u8]) -> Option<usize> {

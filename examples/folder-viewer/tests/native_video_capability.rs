@@ -1,10 +1,10 @@
-//! F-310 AC1. The viewer's `--native-video-capability` mode prints one closed
-//! JSON line and exits without serving.
+//! F-310 AC1 and F-311 AC6. The viewer's `--native-video-capability` mode
+//! prints one closed JSON line and exits without serving.
 //!
-//! The expected Linux line is the plan's, typed from
-//! `.claude/plans/F-310-design.md` AC1 rather than from the module: no
-//! native backend is compiled off macOS (build.rs links VideoToolbox only
-//! for `macos`), so nothing registered and nothing was primed.
+//! On Linux, build.rs links the VA-API backend only when the libva development
+//! files are present. A qualified build reports `vaapi` and an ordinary build
+//! reports `none`, so the expectation is taken from the build script's own
+//! marker rather than from the target name.
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -80,7 +80,27 @@ fn viewer_capability_mode_prints_one_line_and_opens_no_listener() -> Result<(), 
         "the mode announced a listener"
     );
     assert_eq!(finished.stdout.lines().count(), 1, "{}", finished.stdout);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let expected = option_env!("OCELLI_NATIVE_VIDEO_BUILD").unwrap_or("none");
+        if expected == "vaapi" {
+            assert!(
+                finished.stdout.starts_with(
+                    "{\"schema\":\"ocelli-native-video-capability-v1\",\"backend\":\"vaapi\",\
+                     \"registered\":true,\"primed\":"
+                ),
+                "{}",
+                finished.stdout
+            );
+        } else {
+            assert_eq!(
+                finished.stdout,
+                "{\"schema\":\"ocelli-native-video-capability-v1\",\"backend\":\"none\",\
+                 \"registered\":false,\"primed\":null}\n"
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert_eq!(
         finished.stdout,
         "{\"schema\":\"ocelli-native-video-capability-v1\",\"backend\":\"none\",\

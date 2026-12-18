@@ -90,9 +90,10 @@ fn a_volume_mip_is_not_the_composite_ray() {
         RenderGraph::request_outcome(&composite, PipelineFamily::Fragment, viewport),
         FrameOutcome::Unavailable { .. }
     ));
-    let module = volume_ray_module(2);
-    assert!(module.contains("var brick_0 : texture_3d<u32>"));
-    assert!(module.contains("var brick_1 : texture_3d<u32>"));
+    let module = volume_ray_module();
+    assert!(module.contains("var atlas_tex : texture_3d<u32>"));
+    assert!(module.contains("var indirection_tex : texture_3d<u32>"));
+    assert!(module.contains("var resident_tex : texture_2d<u32>"));
     assert!(module.starts_with(VOI_WGSL));
     assert!(module.contains("table_index(display, 255u)"));
     assert!(module.contains("var<uniform> opacity"));
@@ -122,13 +123,12 @@ fn volume_raycast_has_no_cpu_image() {
     let cpu_ray: Result<(), GraphError> = volume_ray_admission(Tier::Cpu, 1, 16);
     assert!(matches!(cpu_ray, Err(GraphError::TierCUnavailable)));
     assert!(volume_ray_admission(Tier::A, 1, 16).is_ok());
-    // Two bricks fit in a limit of 16 and still leave two bindings, for the
-    // residency texture and the folded modality table.
+    // Two bricks are admitted when the four atlas-path bindings fit.
     assert!(volume_ray_admission(Tier::A, 2, 16).is_ok());
-    // A cap of 0 refuses before a shader runs. A limit of 1 or 2 has no room
-    // for a brick beside the residency texture and the modality table. A full
-    // limit of 16 cannot take 16 bricks, because those two are the extra
-    // sampled bindings.
+    // F-122. The atlas path samples four bindings: the atlas, the indirection
+    // table, the residency row and the folded modality table. The ready
+    // count no longer has to leave room per brick, so a large visible set is
+    // admitted when those four fit.
     assert!(matches!(
         volume_ray_admission(Tier::A, 1, 0),
         Err(ocelli_render::GraphError::SampledTextureLimit)
@@ -142,9 +142,11 @@ fn volume_raycast_has_no_cpu_image() {
         Err(ocelli_render::GraphError::SampledTextureLimit)
     ));
     assert!(matches!(
-        volume_ray_admission(Tier::A, 16, 16),
+        volume_ray_admission(Tier::A, 1, 3),
         Err(ocelli_render::GraphError::SampledTextureLimit)
     ));
+    assert!(volume_ray_admission(Tier::A, 16, 4).is_ok());
+    assert!(volume_ray_admission(Tier::A, 100, 16).is_ok());
 }
 
 /// PS3.3 C.11.2.1.3.2 LINEAR_EXACT, centre 127.5, width 255, output 0 to 255.
@@ -650,6 +652,7 @@ fn camera_row_into(
             origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
             direction: direction_of(volume),
             residency_capacity: 0,
+            depth_mm: None,
             opacity_reference_step_mm: reference_step(spacing_of(volume)),
         },
     )?;
@@ -680,6 +683,7 @@ fn bind_test_source(
             origin_mm: ORIGIN_MM,
             direction: IDENTITY_DIRECTION,
             residency_capacity,
+            depth_mm: None,
             opacity_reference_step_mm: 1.0,
         },
     )
@@ -1186,6 +1190,7 @@ fn draw_ray_table(
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
@@ -1215,7 +1220,7 @@ fn draw_ray_table(
 
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
-fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
+fn a_replaced_brick_is_sampled_without_a_rebind() {
     // PS3.3 C.11.2.1.3.2 LINEAR_EXACT, centre 127.5, width 255.
     // Stored 0 maps to display 0. Stored 255 maps to display 255.
     // Flat opacity is 0.5. Front to back accumulates
@@ -1269,6 +1274,7 @@ fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
         origin_mm: ORIGIN_MM,
         direction: IDENTITY_DIRECTION,
         residency_capacity: 0,
+        depth_mm: None,
         opacity_reference_step_mm: reference_step(spacing_of(&volume)),
     };
     assert!(
@@ -1297,16 +1303,23 @@ fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
     };
     assert_eq!(report.uploaded, 1);
     assert_eq!(fixture.graph.brick_uploads(), before + 1);
-    // The old view must not be drawn. The tick stays unavailable until bind.
-    assert_eq!(
-        fixture.graph.tick(&fixture.context),
-        FrameOutcome::Unavailable { viewport }
-    );
+    // F-122. A resident key keeps its atlas cell, so the binding stays and the
+    // next tick redraws the new bytes without another bind.
     let dirt = fixture
         .graph
         .dirty(viewport)
         .unwrap_or(ocelli_render::Dirty::default());
     assert!(dirt.data);
+    assert_eq!(
+        fixture.graph.tick(&fixture.context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_ray(read_pixel(&fixture.context, &texture), 0.75, 0.75);
+    assert_eq!(fixture.graph.tick(&fixture.context), FrameOutcome::Noop);
+    // A rebind is not required, but it still reads the same cell and frame.
     let source = VolumeRaySource {
         bricks: &bricks,
         edge: volume.brick_grid().edge,
@@ -1317,6 +1330,7 @@ fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
         origin_mm: ORIGIN_MM,
         direction: IDENTITY_DIRECTION,
         residency_capacity: 0,
+        depth_mm: None,
         opacity_reference_step_mm: reference_step(spacing_of(&volume)),
     };
     assert!(
@@ -1457,6 +1471,7 @@ fn two_ready_bricks_both_contribute() {
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
@@ -1545,6 +1560,7 @@ fn set_opacity_does_not_upload_bricks() {
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
@@ -1752,6 +1768,7 @@ fn draw_centre(samples: [u16; 3], weights: Option<&ShadeWeights>) -> Option<[f32
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
@@ -1874,6 +1891,7 @@ fn light_against_the_gradient_lights_two_sided() {
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
@@ -1978,6 +1996,7 @@ fn draw_level(
             origin_mm,
             direction: direction_of(volume),
             residency_capacity: 0,
+            depth_mm: None,
             opacity_reference_step_mm: 1.0,
         },
     )?;
@@ -2214,6 +2233,7 @@ fn draw_clip(samples: &[u8], spacing_z: f64, planes: Option<&[ClipPlane]>) -> Op
                     origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
                     direction: direction_of(&volume),
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
@@ -2369,6 +2389,7 @@ fn a_refused_plane_list_keeps_the_clipped_colour() {
                     origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
                     direction: direction_of(&volume),
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )

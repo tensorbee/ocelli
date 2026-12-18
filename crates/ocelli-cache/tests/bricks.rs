@@ -364,6 +364,25 @@ fn a_cut_copies_the_row_at_the_section_19_offset() {
 }
 
 #[test]
+fn cut_into_reuses_the_caller_buffer_without_allocating() {
+    // F-122. A miss cuts into a released replay stamp. The buffer keeps its
+    // capacity and the cut writes the same bytes the allocating cut would.
+    let grid = BrickGrid::new([4, 2, 1], BrickWidth::EightBit);
+    let volume = vec![3u8; 8];
+    let buffer = Vec::with_capacity(64);
+    let brick = match Brick::cut_into(&grid, [0, 0, 0], &volume, BrickSample::U8, buffer) {
+        Ok(brick) => brick,
+        Err(_) => brick_bytes(0),
+    };
+    assert_eq!(brick.extent, [4, 2, 1]);
+    assert_eq!(brick.samples, vec![3u8; 8]);
+    assert!(
+        brick.samples.capacity() >= 64,
+        "the caller buffer kept its capacity"
+    );
+}
+
+#[test]
 fn cut_keeps_the_sample_kind_and_float_is_four_bytes() {
     // PS3.3 C.7.6.3 Pixel Representation. The same two bytes are signed or
     // unsigned, and the kind cut stored is the one the caller passed.

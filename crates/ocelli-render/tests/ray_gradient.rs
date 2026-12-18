@@ -273,6 +273,7 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
             origin_mm: [0.0, 0.0, 0.0],
             direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             residency_capacity: 0,
+            depth_mm: None,
             opacity_reference_step_mm: 1.0,
         },
     )?;
@@ -454,6 +455,7 @@ fn x_seam_pixel(
             origin_mm: [0.0, 0.0, 0.0],
             direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             residency_capacity: 0,
+            depth_mm: None,
             opacity_reference_step_mm: 1.0,
         },
     )?;
@@ -543,6 +545,7 @@ impl RampRig {
                 origin_mm: [0.0, 0.0, 0.0],
                 direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 residency_capacity: 0,
+                depth_mm: None,
                 opacity_reference_step_mm: 1.0,
             },
         )?;

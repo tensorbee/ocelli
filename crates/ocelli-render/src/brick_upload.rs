@@ -7,12 +7,9 @@
 //! module. Phase 1 uploads every ready brick and does not evict one to a
 //! byte budget.
 
-use std::collections::BTreeMap;
-
-use ocelli_cache::{Brick, BrickKey, BrickSample};
+use ocelli_cache::{AtlasFormat, Brick, BrickKey, BrickSample};
 
 use crate::caps::Tier;
-use crate::gpu::GpuContext;
 
 /// Why a brick was not copied into a 3D texture.
 ///
@@ -36,6 +33,10 @@ pub enum BrickUploadError {
     /// `samples.len()` is not the extent times the sample width. Nothing is written.
     #[error("brick byte length is not the extent times the sample width, so nothing was uploaded")]
     WrongLength,
+    /// F-122. The GPU residency budget cannot admit this brick's atlas cell.
+    /// Nothing is written and the host brick is returned.
+    #[error("the GPU residency budget cannot admit this brick")]
+    Residency,
 }
 
 /// The 3D texture a brick would become. The extent is the brick's own extent.
@@ -157,17 +158,6 @@ fn required_usages() -> wgpu::TextureUsages {
     wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
 }
 
-fn texture_usage(features: wgpu::TextureFormatFeatures) -> wgpu::TextureUsages {
-    let mut usage = required_usages();
-    if features
-        .allowed_usages
-        .contains(wgpu::TextureUsages::COPY_SRC)
-    {
-        usage |= wgpu::TextureUsages::COPY_SRC;
-    }
-    usage
-}
-
 fn row_bytes(width: u32, sample: BrickSample) -> Option<u32> {
     let voxel = u32::try_from(sample.bytes_per_voxel()).ok()?;
     width.checked_mul(voxel)
@@ -182,107 +172,206 @@ fn expected_len(extent: [u32; 3], sample: BrickSample) -> Option<usize> {
     plane.checked_mul(usize::try_from(depth).ok()?)
 }
 
-/// One 3D texture per [`BrickKey`]. Phase 1 does not evict.
-pub(crate) struct BrickResidency {
-    textures: BTreeMap<BrickKey, wgpu::Texture>,
-    uploads: u64,
+/// The texture format an atlas cell stores.
+///
+/// Signed and unsigned sixteen-bit samples are different atlas formats with
+/// the same cell bytes, which is why the bank is keyed by `AtlasFormat` and
+/// not by the byte width alone.
+pub const fn atlas_format(format: AtlasFormat) -> wgpu::TextureFormat {
+    match format {
+        AtlasFormat::U8 => wgpu::TextureFormat::R8Uint,
+        AtlasFormat::I16 => wgpu::TextureFormat::R16Sint,
+        AtlasFormat::U16 => wgpu::TextureFormat::R16Uint,
+        AtlasFormat::F32 => wgpu::TextureFormat::R32Float,
+    }
 }
 
-impl BrickResidency {
-    pub(crate) fn new() -> Self {
-        Self {
-            textures: BTreeMap::new(),
-            uploads: 0,
-        }
-    }
+/// One format bank's 3D atlas. Cells are packed along x, then y, then z.
+pub(crate) struct AtlasBank {
+    pub(crate) edge: u32,
+    pub(crate) cells: [u32; 3],
+    pub(crate) texture: wgpu::Texture,
+}
 
-    pub(crate) fn uploads(&self) -> u64 {
-        self.uploads
-    }
-
-    /// Drop every texture. The upload counter stays where it is.
-    pub(crate) fn clear(&mut self) {
-        self.textures.clear();
-    }
-
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&BrickKey) -> bool) {
-        self.textures.retain(|key, _| keep(key));
-    }
-
-    pub(crate) fn texture(&self, key: &BrickKey) -> Option<&wgpu::Texture> {
-        self.textures.get(key)
-    }
-
-    /// How many textures `volume` holds, bound or not.
-    pub(crate) fn count_of(&self, volume: ocelli_cache::VolumeId) -> usize {
-        self.textures
-            .keys()
-            .filter(|key| key.volume == volume)
-            .count()
-    }
-
-    pub(crate) fn extent_of(&self, key: &BrickKey) -> Option<[u32; 3]> {
-        let size = self.textures.get(key)?.size();
-        Some([size.width, size.height, size.depth_or_array_layers])
-    }
-
-    /// Copy `brick` into a new 3D texture, or give the brick back.
-    ///
-    /// On acceptance the texture replaces any previous one for `key`, the
-    /// host brick is dropped, and `uploads` grows by one. On refusal nothing
-    /// is created and the counter stays put.
-    pub(crate) fn upload(
-        &mut self,
-        ctx: &GpuContext,
-        format: wgpu::TextureFormat,
-        features: wgpu::TextureFormatFeatures,
-        key: BrickKey,
-        brick: Brick,
-    ) -> Result<(), (Brick, BrickUploadError)> {
-        let caps = ctx.caps();
-        let plan = match brick_plan(caps.tier, caps.max_tex_3d, format, features, &brick) {
-            Ok(plan) => plan,
-            Err(error) => return Err((brick, error)),
+impl AtlasBank {
+    /// Create an empty atlas for `cells` cells of `format`.
+    pub(crate) fn create(device: &wgpu::Device, format: AtlasFormat, cells: [u32; 3]) -> Self {
+        let edge = format.cell_edge();
+        let [cx, cy, cz] = cells;
+        let size = wgpu::Extent3d {
+            width: cx.saturating_mul(edge).max(1),
+            height: cy.saturating_mul(edge).max(1),
+            depth_or_array_layers: cz.saturating_mul(edge).max(1),
         };
-        if let Err(error) = brick_bytes_match(&brick) {
-            return Err((brick, error));
-        }
-        let [width, height, depth] = plan.extent();
-        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("ocelli brick"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: depth,
-            },
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocelli brick atlas"),
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
-            format: plan.format(),
-            usage: texture_usage(features),
+            format: atlas_format(format),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        ctx.queue().write_texture(
+        Self {
+            edge,
+            cells,
+            texture,
+        }
+    }
+
+    /// The atlas texel origin of cell `index`.
+    pub(crate) fn cell_origin(&self, index: u32) -> [u32; 3] {
+        let [cx, cy, _] = self.cells;
+        if cx == 0 || cy == 0 {
+            return [0, 0, 0];
+        }
+        let x = index % cx;
+        let y = (index / cx) % cy;
+        let z = index / cx.saturating_mul(cy).max(1);
+        [
+            x.saturating_mul(self.edge),
+            y.saturating_mul(self.edge),
+            z.saturating_mul(self.edge),
+        ]
+    }
+
+    /// Copy one brick's true extent into its atlas cell at `index`.
+    pub(crate) fn write(
+        &self,
+        queue: &wgpu::Queue,
+        index: u32,
+        extent: [u32; 3],
+        bytes_per_row: u32,
+        samples: &[u8],
+    ) {
+        let [x, y, z] = self.cell_origin(index);
+        queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &texture,
+                texture: &self.texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x, y, z },
                 aspect: wgpu::TextureAspect::All,
             },
-            &brick.samples,
+            samples,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(plan.bytes_per_row()),
-                rows_per_image: Some(plan.rows_per_image()),
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(extent[1]),
             },
             wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: depth,
+                width: extent[0],
+                height: extent[1],
+                depth_or_array_layers: extent[2],
             },
         );
-        self.textures.insert(key, texture);
-        self.uploads += 1;
-        Ok(())
     }
+}
+
+/// An indirection texture's extent: one texel per brick of the level grid.
+pub(crate) fn indirection_extent(dims: [u32; 3], edge: u32) -> Option<[u32; 3]> {
+    if edge == 0 {
+        return None;
+    }
+    Some([
+        dims[0].div_ceil(edge),
+        dims[1].div_ceil(edge),
+        dims[2].div_ceil(edge),
+    ])
+}
+
+/// Create the `R32Uint` indirection texture for a level grid.
+pub(crate) fn create_indirection(
+    device: &wgpu::Device,
+    extent: [u32; 3],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ocelli ray indirection"),
+        size: wgpu::Extent3d {
+            width: extent[0].max(1),
+            height: extent[1].max(1),
+            depth_or_array_layers: extent[2].max(1),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("ocelli ray indirection"),
+        format: Some(wgpu::TextureFormat::R32Uint),
+        dimension: Some(wgpu::TextureViewDimension::D3),
+        ..Default::default()
+    });
+    (texture, view)
+}
+
+/// Write the indirection table: `cell index + 1` for every bound brick, and
+/// zero for every absent brick.
+pub(crate) fn write_indirection(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    extent: [u32; 3],
+    entries: &[(BrickKey, [u32; 3], u32)],
+) {
+    let [ex, ey, ez] = extent;
+    let count = usize::try_from(ex)
+        .ok()
+        .and_then(|x| usize::try_from(ey).ok().and_then(|y| x.checked_mul(y)))
+        .and_then(|xy| usize::try_from(ez).ok().and_then(|z| xy.checked_mul(z)))
+        .unwrap_or(0);
+    let mut texels = vec![0u32; count];
+    for (_, brick, index) in entries {
+        let [x, y, z] = *brick;
+        if x >= ex || y >= ey || z >= ez {
+            continue;
+        }
+        let Some(offset) = indirection_offset(extent, [x, y, z]) else {
+            continue;
+        };
+        if let Some(cell) = texels.get_mut(offset) {
+            *cell = index.saturating_add(1);
+        }
+    }
+    let bytes = bytemuck::cast_slice(&texels);
+    let row = ex.saturating_mul(4);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row),
+            rows_per_image: Some(ey),
+        },
+        wgpu::Extent3d {
+            width: ex.max(1),
+            height: ey.max(1),
+            depth_or_array_layers: ez.max(1),
+        },
+    );
+}
+
+/// The linear texel offset of a brick coordinate, x fastest.
+fn indirection_offset(extent: [u32; 3], brick: [u32; 3]) -> Option<usize> {
+    let [ex, ey, _] = extent;
+    let [x, y, z] = brick;
+    let row = usize::try_from(ex).ok()?;
+    let height = usize::try_from(ey).ok()?;
+    let cell = usize::try_from(y)
+        .ok()?
+        .checked_mul(row)?
+        .checked_add(usize::try_from(x).ok()?)?;
+    let plane = usize::try_from(z)
+        .ok()?
+        .checked_mul(row.checked_mul(height)?)?;
+    cell.checked_add(plane)
 }

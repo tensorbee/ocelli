@@ -361,6 +361,43 @@ function signedSlice(series, index, width, height, value = null) {
   ]);
 }
 
+// F-122, AC3. An eight-bit series whose six z bricks give the Depth control
+// a cold brick-width ahead of the visible band. The in-plane grid is four by
+// four on tier A and one by one on tier B, so both fit their admitted cells.
+function byteSlice(series, index, width, height) {
+  const uid = `2.25.2551${series}.${index + 1}`;
+  const ui = (group, el, value) => shortEl(group, el, "UI", padded(value, "\0"));
+  const ds = (group, el, value) => shortEl(group, el, "DS", padded(value));
+  const is = (group, el, value) => shortEl(group, el, "IS", padded(String(value)));
+  const cs = (group, el, value) => shortEl(group, el, "CS", padded(value));
+  const us = (el, value) => shortEl(0x0028, el, "US", u16(value));
+  const meta = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    ui(0x0002, 0x0002, CT), ui(0x0002, 0x0003, uid),
+    ui(0x0002, 0x0010, "1.2.840.10008.1.2.1"), ui(0x0002, 0x0012, "2.25.256"),
+  ]);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(meta.length);
+  const pixels = Buffer.alloc(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      pixels[y * width + x] = (x * 7 + y * 3 + index * 5) & 0xff;
+    }
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(0x0002, 0x0000, "UL", length), meta,
+    ui(0x0008, 0x0016, CT), ui(0x0008, 0x0018, uid), cs(0x0008, 0x0060, "CT"),
+    ui(0x0020, 0x000d, "2.25.25600"), ui(0x0020, 0x000e, `2.25.2551${series}`),
+    is(0x0020, 0x0011, series), is(0x0020, 0x0013, index + 1),
+    ui(0x0020, 0x0052, "2.25.256000"),
+    ds(0x0020, 0x0032, `0\\0\\${index}`), ds(0x0020, 0x0037, "1\\0\\0\\0\\1\\0"),
+    us(0x0002, 1), cs(0x0028, 0x0004, "MONOCHROME2"), us(0x0010, height), us(0x0011, width),
+    ds(0x0028, 0x0030, "1\\1"), us(0x0100, 8), us(0x0101, 8), us(0x0102, 7), us(0x0103, 0),
+    ds(0x0028, 0x1050, "128"), ds(0x0028, 0x1051, "256"), cs(0x0028, 0x1056, "LINEAR_EXACT"),
+    ds(0x0028, 0x1052, "0"), ds(0x0028, 0x1053, "1"), longEl(0x7fe0, 0x0010, "OB", pixels),
+  ]);
+}
+
 function writeFixture(folder) {
   for (let index = 0; index < 8; index += 1) {
     writeFileSync(join(folder, `1-${index}.dcm`), signedSlice(1, index, 65, 40));
@@ -377,6 +414,7 @@ function recordWorkerMessages() {
   window.lifecycleReplies = {};
   window.raySent = {};
   window.rayInputs = {};
+  window.rayInputHistory = [];
   window.volumeTrace = [];
   window.Worker = class extends NativeWorker {
     constructor(url, options) {
@@ -405,7 +443,9 @@ function recordWorkerMessages() {
             event.stopImmediatePropagation();
             return;
           }
-          if (window.volumeTrace.length < 500) window.volumeTrace.push(["in", data.kind, data.id, data.ok, data.name]);
+          if (data.kind !== "bytes" && data.kind !== "status" && window.volumeTrace.length < 500) {
+            window.volumeTrace.push(["in", data.kind, data.id, data.ok, data.name]);
+          }
           if (data.id >= 100000) window.lifecycleReplies[data.id] = data;
           if (data.kind === "facts") window.planeReady = true;
           if (Object.hasOwn(window.appearanceRequests, data.id)) {
@@ -424,8 +464,14 @@ function recordWorkerMessages() {
 
     postMessage(message, transfer) {
       if (this.isVolume) {
-        if (window.volumeTrace.length < 500) window.volumeTrace.push(["out", message.kind, message.id]);
+        if (message.kind !== "bytes" && window.volumeTrace.length < 500) {
+          window.volumeTrace.push(["out", message.kind, message.id]);
+        }
         if (message.kind === "ray") {
+          // F-122, AC3. The focused negative control turns the lookahead off
+          // on every ray request from this page.
+          if (window.__ocelliRayPrefetchOff === true) message.prefetch = false;
+          window.rayInputHistory.push({ id: message.id, depth: message.depth, prefetch: message.prefetch });
           if (message.id < 100000) {
             window.lifecycleRay = message;
             window.rayInputs[message.viewport] = message;
@@ -618,7 +664,6 @@ async function orbitPanZoom(page, adapter, expected, named = null) {
     assert.ok(!adapter.some((line) => line.includes("device ok")), JSON.stringify(adapter));
     assert.ok(adapter.some((line) => line.includes("WebGL2") && !/swiftshader|llvmpipe|software/i.test(line)), JSON.stringify(adapter));
   }
-  const warmUploads = applied.brickUploads;
   await drag(page, 57, 25);
   applied = await waitRay(page, applied.id, true, "orbit");
   assert.ok(applied.azimuthDeg !== 0 && applied.elevationDeg !== 0);
@@ -634,10 +679,13 @@ async function orbitPanZoom(page, adapter, expected, named = null) {
   assert.ok(applied.zoom > 1);
   const zoomed = await captured(applied.id, panned.fingerprint);
   assert.notEqual(zoomed.fingerprint, panned.fingerprint, "zoom visibly changes the image");
+  // F-122. The reset may upload a coarse-level cell the gestures did not
+  // make resident. It never drops a resident cell, so the count cannot fall.
+  const zoomedUploads = applied.brickUploads;
   await page.getByRole("button", { name: "Reset view" }).click();
   applied = await waitRay(page, applied.id, true, "fit");
   assert.deepEqual([applied.azimuthDeg, applied.elevationDeg, applied.panXmm, applied.panYmm, applied.zoom], [0, 0, 0, 0, 1]);
-  assert.equal(applied.brickUploads, warmUploads);
+  assert.ok(applied.brickUploads >= zoomedUploads, "reset dropped a resident cell");
   const reset = await captured(applied.id, undefined, fitted.fingerprint);
   assert.equal(reset.fingerprint, fitted.fingerprint);
   if (named) {
@@ -1155,131 +1203,56 @@ async function rayAdmission(page, folder, adapter, tier) {
     : adapter.findLast((entry) => entry.startsWith("[gpucount] GL sampled "));
   assert.ok(line, `missing device limits in ${JSON.stringify(adapter)}`);
   const [sampled, bindings = Number.MAX_SAFE_INTEGER] = line.split(" ").slice(tier === "A" ? 2 : 3).map(Number);
-  // The WebGL2 worker compiles its ray against wgpu's GL backend limits, not
-  // the GL context's reported maximum. The pinned wgpu-hal 30.0.1 sets
-  // `MAX_TEXTURE_SLOTS = 16` in `src/gles/mod.rs:135` and derives
-  // `max_sampled_textures_per_shader_stage` from it in
-  // `src/gles/adapter.rs:784`, while `src/gles/adapter.rs:772` takes
-  // `max_texture_dimension_2d` from the GL maximum texture size. So the
-  // effective sampled limit is `min(GL, 16)` and the compiled slots are that
-  // minus the residency texture and the folded modality table.
   const effective = tier === "A" ? sampled : Math.min(sampled, 16);
-  const slots = Math.min(effective - 2, bindings - 1);
-  assert.ok(Number.isSafeInteger(slots) && slots >= 2, line);
-  // F-121. The residency row is reserved up to level 0's longest axis,
-  // capped at the device's `max_texture_dimension_2d`. A source wider than
-  // that cap makes the first coarse bind reserve the device maximum. The
-  // full view selects a coarse level that draws. A zoom whose selected
-  // level axis still fits the reservation draws a finer level. A zoom that
-  // selects level 0, whose axis is above the cap, refuses before any upload
-  // and keeps the finer frame.
-  const deviceMax = tier === "A"
-    ? Number(line.split(" ")[4])
-    : Number(adapter.findLast((entry) => entry.startsWith("[gpucount] GL maxtexture "))?.split(" ").at(-1));
-  assert.ok(Number.isSafeInteger(deviceMax) && deviceMax >= 8192,
-    `missing the device texture dimension in ${JSON.stringify(adapter)}`);
-  assert.ok(deviceMax <= 65_471, `a ${deviceMax}-texel device cannot be exceeded by Columns`);
-  // F-121. The full view selects level L when the source width is in
-  // `[min_dim 2^L, min_dim 2^(L+1))`, and that level's grid has at most
-  // `width / (64 2^L)` bricks. Pick a width in that window that is above
-  // the device maximum, so level 0 exceeds the reserved row, and at most
-  // twice it, so level 1 still fits the reservation. The observed cell
-  // canvas is 648 by 580, so `min_dim` is 580.
-  const minDim = 580;
-  let width = 0;
-  for (let level = 1; level < 16 && width === 0; level += 1) {
-    const low = Math.max(minDim * 2 ** level, deviceMax + 1);
-    const high = Math.min(minDim * 2 ** (level + 1) - 1,
-      slots * 64 * 2 ** level, 2 * deviceMax, 65_535);
-    if (low <= high) width = Math.floor((low + high) / 2);
-  }
-  assert.ok(width > 0,
-    `no source width selects a coarse level within ${slots} slots above ${deviceMax}`);
-  const levelZeroBricks = Math.ceil(width / 64);
-  const height = 40;
-  assert.ok(width <= 65_535, `a ${deviceMax}-texel device cannot be exceeded by Columns`);
-  const oversized = mkdtempSync(join(folder, "capacity-"));
+  const oldSlots = Math.min(effective - 2, bindings - 1);
+  // F-122, AC6. The atlas path admits a complete visible set larger than the
+  // former direct slots when the 256 MiB cell budget and the device limits
+  // admit it. The target is 100 bricks on tier A and 32 on tier B, both above
+  // the measured old slots of 46 and 14.
+  const target = tier === "A" ? 100 : 32;
+  // F-122. The sixteen-bit atlas admits 494 padded cells on tier A and 64
+  // on tier B's 256-cube 3D limit. The culling fixture is 16-bit, so the
+  // culling assertions bound the visible set by the atlas, not the target.
+  const atlasCells = tier === "A" ? 494 : 64;
+  const columns = tier === "A" ? 10 : 8;
+  const rows = tier === "A" ? 10 : 4;
+  const width = columns * 64;
+  const height = rows * 64;
+  const grid = columns * rows;
+  assert.equal(grid, target);
+  assert.ok(target > oldSlots,
+    `the ${target}-brick target must exceed the ${oldSlots} former direct slots on ${line}`);
+  const admitted = mkdtempSync(join(folder, "admitted-"));
   for (let index = 0; index < 3; index += 1) {
-    writeFileSync(join(oversized, `2-${index}.dcm`), signedSlice(2, index, width, height));
+    writeFileSync(join(admitted, `4-${index}.dcm`), signedSlice(4, index, width, height));
   }
-  await page.locator("#folder").setInputFiles(oversized);
-  await page.locator("#series-list button", { hasText: "#2" }).first().click();
+  await page.locator("#folder").setInputFiles(admitted);
+  await page.locator("#series-list button", { hasText: "#4" }).first().click();
   await page.waitForFunction((columns) => viewports[0]?.imageWidth === columns, width);
   const acquired = await snapshot(page, undefined, undefined, STACK);
   const uploads = adapter.filter((entry) => entry.includes("brick upload")).length;
   const before = await lastOwnId(page);
-  console.log(`Opening a ${levelZeroBricks}-brick level-0 grid wider than the ${deviceMax}-texel residency row from ${line}`);
   await mode(page, "ray");
-  let opened;
-  try {
-    opened = await ownRay(page, before, { zoom: 1 });
-  } catch (error) {
-    const state = await page.evaluate(() => ({
-      status: document.getElementById("status")?.textContent,
-      mode: viewports[0]?.mprMode, residency: viewports[0]?.mprResidency,
-      replies: window.rayReplies.slice(-4), trace: window.volumeTrace.slice(-24),
-    }));
-    throw new Error(`capacity fixture did not draw its coarse level: ${JSON.stringify(state)}`, { cause: error });
-  }
+  const opened = await ownRay(page, before, { zoom: 1 });
   assert.equal(opened.lod?.state, "available", JSON.stringify(opened));
-  assert.equal(Math.min(opened.width, opened.height), minDim,
-    `the fixture width assumed a ${minDim}-pixel canvas minimum ${JSON.stringify(opened)}`);
-  assert.ok(opened.lod.level > 0, `the full view selects a coarse level ${JSON.stringify(opened.lod)}`);
   assert.equal(opened.residentBricks, opened.totalBricks, JSON.stringify(opened));
-  assert.ok(opened.totalBricks <= slots, JSON.stringify([opened.totalBricks, slots]));
+  assert.equal(opened.totalBricks, target, JSON.stringify(opened));
+  assertBudget(opened, `${target}-brick admission`);
+  console.log(`Series #4 peak ${opened.peakBytes} of ${opened.budgetBytes} bytes with ${opened.usedBytes} charged`);
+  assert.ok(opened.totalBricks > oldSlots,
+    `the drawn visible set ${opened.totalBricks} must exceed the ${oldSlots} old slots`);
   const lod = page.locator(`${CELL} .mpr-ray-lod`);
   assert.equal(await lod.textContent(),
     `Level ${opened.lod.level}, ${opened.lod.visibleBricks}/${opened.lod.totalBricks} bricks`);
   assert.match(await lod.getAttribute("title"),
     new RegExp(`Drawing level ${opened.lod.level}, ${opened.residentBricks} of ${opened.totalBricks} bricks bound`));
-  const afterOpenUploads = adapter.filter((entry) => entry.includes("brick upload")).length;
-  assert.ok(afterOpenUploads > uploads,
-    `the coarse level uploaded its bricks ${JSON.stringify([uploads, afterOpenUploads])}`);
-  assert.equal((await snapshot(page, undefined, acquired.fingerprint, STACK)).fingerprint, acquired.fingerprint);
-  // A pixel size of 2.5 mm selects level 1, whose 2.4 mm projected voxel is
-  // the coarsest at or below 2.5. Level 1's axis is half the source width,
-  // inside the reserved row, and the view meets only a few of its bricks.
-  const inBudgetZoom = opened.millimetresPerPixel / 2.5;
-  await page.evaluate((zoom) => window.volumeSetRayControls(viewports[0], { zoom }), inBudgetZoom);
-  const zoomed = await ownRay(page, opened.id, { zoom: inBudgetZoom });
-  assert.equal(zoomed.lod?.state, "available", JSON.stringify(zoomed));
-  assert.ok(zoomed.lod.level < opened.lod.level,
-    `zooming in selects a finer level ${JSON.stringify([opened.lod, zoomed.lod])}`);
-  assert.equal(zoomed.residentBricks, zoomed.totalBricks, JSON.stringify(zoomed));
-  assert.ok(zoomed.totalBricks <= slots, JSON.stringify([zoomed.totalBricks, slots]));
-  assert.equal(await lod.textContent(),
-    `Level ${zoomed.lod.level}, ${zoomed.lod.visibleBricks}/${zoomed.lod.totalBricks} bricks`);
-  assert.match(await lod.getAttribute("title"),
-    new RegExp(`Drawing level ${zoomed.lod.level}, ${zoomed.residentBricks} of ${zoomed.totalBricks} bricks bound`));
-  const afterZoomUploads = adapter.filter((entry) => entry.includes("brick upload")).length;
-  assert.ok(afterZoomUploads > afterOpenUploads,
-    `the finer level uploaded its bricks ${JSON.stringify([afterOpenUploads, afterZoomUploads])}`);
-  const zoomedFrame = await snapshot(page, undefined, undefined, CANVAS);
-  // A pixel size of 0.6 mm selects level 0, whose full axis is above the
-  // device maximum the coarse bind reserved. The bind refuses before any
-  // upload and the finer frame stays.
-  const overBudgetZoom = opened.millimetresPerPixel / 0.6;
-  await page.evaluate((zoom) => window.volumeSetRayControls(viewports[0], { zoom }), overBudgetZoom);
-  const refused = await ownRefusal(page, zoomed.id);
-  assert.equal(refused.name, "graph-refused", JSON.stringify(refused));
-  assert.equal(refused.code, 42, JSON.stringify(refused));
-  assert.equal(refused.lod?.state, "available", JSON.stringify(refused));
-  assert.equal(refused.lod.level, 0, JSON.stringify(refused));
-  assert.ok(refused.lod.visibleBricks <= slots, JSON.stringify([refused.lod, slots]));
-  assert.match(await page.locator("#status").textContent(), /graph-refused/);
-  assert.equal(adapter.filter((entry) => entry.includes("brick upload")).length, afterZoomUploads);
-  const heldFrame = await snapshot(page, undefined, zoomedFrame.fingerprint, CANVAS);
-  assert.equal(heldFrame.fingerprint, zoomedFrame.fingerprint);
-  const held = await page.evaluate(() => ({
-    mode: viewports[0]?.mprMode,
-    shown: viewports[0]?.mprShownSnap?.ray?.id,
-    facts: viewports[0]?.mprRayFacts?.id,
-  }));
-  assert.equal(held.mode, "ray", JSON.stringify(held));
-  assert.equal(held.shown, zoomed.id, JSON.stringify(held));
-  assert.equal(held.facts, zoomed.id, JSON.stringify(held));
-  console.log(`The ${levelZeroBricks}-brick source drew level ${opened.lod.level} with ${opened.totalBricks} bricks under ${slots} slots, drew level ${zoomed.lod.level} at the reserved row's finer level, refused level 0 at the device maximum and kept the finer frame without uploading a brick`);
-  await rayCulling(page, folder, adapter, tier, slots);
+  const afterUploads = adapter.filter((entry) => entry.includes("brick upload")).length;
+  assert.ok(afterUploads > uploads,
+    `the atlas uploaded the visible set ${JSON.stringify([uploads, afterUploads])}`);
+  assert.notEqual((await snapshot(page, acquired.fingerprint, undefined, CANVAS)).fingerprint,
+    acquired.fingerprint, "the admitted ray drew a real volume, not the acquired frame");
+  console.log(`The ${target}-brick visible set drew complete from the atlas, above the ${oldSlots} former direct slots on ${line}`);
+  await rayCulling(page, folder, adapter, tier, target, atlasCells);
   await raySeams(page, folder);
 }
 
@@ -1291,6 +1264,236 @@ async function rayAdmission(page, folder, adapter, tier) {
 // centre row of the 3D view is a smooth ramp. A neighbour read as 0 at a
 // seam turns the normal along x and darkens a column, which spikes the
 // row's second difference there.
+// F-122, AC3. A synthetic six-z-brick series starts cold ahead of the band.
+// A forward Depth step uploads one brick-width of lookahead before the next
+// request. The next adjacent band reuses that brick with no mandatory
+// upload. A reversal retires the forward lookahead. With the lookahead
+// disabled the same forward band pays the upload the enabled run saved.
+async function rayPrefetch(page, gpu, url, folder, forceWebGl, tier) {
+  // The eight-bit brick edge is 128, so 256 wide is two bricks and 128 wide
+  // is one. Six z bricks give the band a cold brick-width ahead of it.
+  const inplane = tier === "A" ? 2 : 1;
+  const width = tier === "A" ? 256 : 128;
+  const height = tier === "A" ? 256 : 128;
+  const slices = 768;
+  const brickKeys = inplane * inplane;
+  const prefetchFolder = mkdtempSync(join(folder, "prefetch-"));
+  for (let index = 0; index < slices; index += 1) {
+    writeFileSync(join(prefetchFolder, `5-${index}.dcm`), byteSlice(5, index, width, height));
+  }
+  await page.locator("#folder").setInputFiles(prefetchFolder);
+  await page.locator("#series-list button", { hasText: "#5" }).first().click();
+  await page.waitForFunction((width) => {
+    const vp = viewports[0];
+    return vp?.imageWidth === width && vp.seriesKey
+      && typeof seriesOf === "function" && seriesOf(vp)?.images?.length === 768;
+  }, width);
+  const before = await lastOwnId(page);
+  await mode(page, "ray");
+  await waitRay(page, before, false);
+  // Enter the near band while the full-volume progressive reveal is still
+  // short, so the far bricks the forward step will need are cold.
+  let requestId = await setDepth(page, 0.25);
+  const warm = await bandRay(page, requestId);
+  assert.ok(warm.residentBricks === warm.totalBricks && warm.totalBricks >= brickKeys,
+    JSON.stringify(warm));
+  // One forward Depth step uploads its own new brick and then one adjacent
+  // brick-width of lookahead, before the next request exists.
+  requestId = await setDepth(page, 0.5);
+  const band = await bandRay(page, requestId);
+  assert.ok(band.prefetchCandidates > 0,
+    `the forward step selected lookahead ${JSON.stringify(band)}`);
+  const speculative = band.speculativeAdmissions - warm.speculativeAdmissions;
+  assert.ok(band.speculativeAdmissions > warm.speculativeAdmissions,
+    `the forward step uploaded lookahead before the next request ${JSON.stringify([warm.speculativeAdmissions, band.speculativeAdmissions])}`);
+  assert.ok(band.brickUploads > warm.brickUploads,
+    `the lookahead reached the device ${JSON.stringify([warm.brickUploads, band.brickUploads])}`);
+  assert.ok(speculative >= brickKeys,
+    `the whole next brick was prefetched ${JSON.stringify([speculative, brickKeys])}`);
+  // F-122. A tiny pan at the unchanged Depth keeps the same band and level,
+  // so it must not release the forward lookahead, and the reversal after it
+  // must still measure against the direction the forward step carried.
+  const panMm = 0.25;
+  await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), panMm);
+  const panned = await ownRay(page, band.id, { panXmm: panMm });
+  assert.equal(await page.evaluate(() => window.rayInputs[0]?.depth), 0.5,
+    "the tiny pan request kept the unchanged Depth");
+  assert.equal(panned.speculativeReleases, band.speculativeReleases,
+    `a pan at unchanged Depth left the forward lookahead in place ${JSON.stringify([band.speculativeReleases, panned.speculativeReleases])}`);
+  assert.equal(panned.prefetchCandidates, 0,
+    `a pan at unchanged Depth started no new speculation ${JSON.stringify(panned)}`);
+  // Reversing to the near band retires the forward lookahead before any
+  // backward lookahead is prepared.
+  requestId = await setDepth(page, 0.25);
+  const back = await bandRay(page, requestId);
+  const released = back.speculativeReleases - band.speculativeReleases;
+  assert.ok(released >= brickKeys,
+    `the reversal retired the whole wrong-direction brick ${JSON.stringify([band.speculativeReleases, back.speculativeReleases])}`);
+  const afterPan = back.speculativeReleases - panned.speculativeReleases;
+  assert.ok(afterPan >= brickKeys,
+    `the reversal after a same-level pan retired the carried lookahead ${JSON.stringify([panned.speculativeReleases, back.speculativeReleases])}`);
+  // Forward again re-admits the same layer, and the next adjacent band
+  // reuses it with no mandatory upload while the bind promotes it.
+  requestId = await setDepth(page, 0.5);
+  const again = await bandRay(page, requestId);
+  assert.ok(again.speculativeAdmissions > back.speculativeAdmissions,
+    `the repeated forward step re-admitted the lookahead ${JSON.stringify([back.speculativeAdmissions, again.speculativeAdmissions])}`);
+  requestId = await setDepth(page, 0.75);
+  const next = await bandRay(page, requestId);
+  const nextMandatory = (next.brickUploads - again.brickUploads)
+    - (next.speculativeAdmissions - again.speculativeAdmissions);
+  assert.equal(nextMandatory, 0,
+    `the next band reused the prefetched brick with no mandatory upload ${JSON.stringify([again, next])}`);
+  assert.ok(next.hits > again.hits,
+    `the prefetched cells were reused ${JSON.stringify([again.hits, next.hits])}`);
+  assert.ok(next.speculativePromotions > again.speculativePromotions,
+    `the accepted bind promoted the prefetched cells ${JSON.stringify([again.speculativePromotions, next.speculativePromotions])}`);
+  // The disabled control runs on a fresh cold page after the enabled page
+  // releases its device: the same forward band pays the mandatory upload the
+  // enabled run prefetched.
+  await page.close();
+  // The cold page needs a base folder of its own: the prefetch folder is
+  // nested inside the main one, and pointing the base load at the main
+  // folder would ingest all 768 prefetch slices before the switch.
+  const coldFolder = mkdtempSync(join(tmpdir(), "ocelli-f255-prefetch-cold-"));
+  writeFixture(coldFolder);
+  const cold = await setup(gpu, url, coldFolder, forceWebGl, true);
+  const coldPage = cold.page;
+  let offMandatory = 0;
+  try {
+    await coldPage.evaluate(() => { window.__ocelliRayPrefetchOff = true; });
+    // The fresh page reaches a drawn plane on the base series first, the way
+    // the enabled page did before it switched to the prefetch series.
+    await mode(coldPage, "axial");
+    await coldPage.waitForFunction(() => window.planeReady === true);
+    await coldPage.locator("#folder").setInputFiles(prefetchFolder);
+    await coldPage.locator("#series-list button", { hasText: "#5" }).first().click();
+    await coldPage.waitForFunction((width) => {
+      const vp = viewports[0];
+      return vp?.imageWidth === width && vp.seriesKey
+      && typeof seriesOf === "function" && seriesOf(vp)?.images?.length === 768;
+    }, width);
+    const coldBefore = await lastOwnId(coldPage);
+    await mode(coldPage, "ray");
+    try {
+      await coldPage.waitForFunction(() => window.rayInputs[0], null, { timeout: 30_000 });
+      await waitRay(coldPage, coldBefore, false);
+    } catch (error) {
+      const state = await coldPage.evaluate(() => ({
+        mode: viewports[0]?.mprMode, picker: document.querySelector('.cell[data-cell="0"] .mpr-select')?.value,
+        width: viewports[0]?.imageWidth, extents: viewports[0]?.mprExtents,
+        residency: viewports[0]?.mprResidency, images: seriesOf(viewports[0])?.images?.length,
+        status: document.querySelector("#status")?.textContent,
+        inputs: window.rayInputs, replies: window.rayReplies.slice(-20),
+        trace: window.volumeTrace.slice(-20),
+      }));
+      throw new Error(`cold prefetch startup: ${JSON.stringify({ errors: cold.errors, state })}`, { cause: error });
+    }
+    requestId = await setDepth(coldPage, 0.25);
+    const offNear = await bandRay(coldPage, requestId);
+    assert.equal(offNear.prefetchCandidates, 0,
+      `the disabled run selected no lookahead ${JSON.stringify(offNear)}`);
+    requestId = await setDepth(coldPage, 0.5);
+    const offBand = await bandRay(coldPage, requestId);
+    assert.equal(offBand.speculativeAdmissions, offNear.speculativeAdmissions,
+      `the disabled run made no speculative admission ${JSON.stringify([offNear, offBand])}`);
+    requestId = await setDepth(coldPage, 0.75);
+    const offLast = await bandRay(coldPage, requestId);
+    offMandatory = (offLast.brickUploads - offBand.brickUploads)
+      - (offLast.speculativeAdmissions - offBand.speculativeAdmissions);
+    assert.equal(offLast.speculativePromotions, offBand.speculativePromotions,
+      `the disabled run promoted nothing ${JSON.stringify([offBand, offLast])}`);
+    assert.ok(offMandatory >= brickKeys,
+      `without lookahead the next band paid its own upload ${JSON.stringify([offBand, offLast, offMandatory])}`);
+    console.log(`Disabled lookahead on a cold page paid ${offMandatory} mandatory cells at the next band`);
+  } finally {
+    await coldPage.close();
+    rmSync(coldFolder, { recursive: true, force: true });
+  }
+  console.log(`Depth lookahead prefetched ${speculative} cells, next-band mandatory ${nextMandatory}, reversal released ${released}, disabled next-band mandatory ${offMandatory}`);
+}
+
+// F-122, AC3. The Depth slider is keyboard reachable, moves a finite band
+// along the camera forward axis, and Reset view returns the full volume.
+async function rayDepth(page) {
+  const before = await lastOwnId(page);
+  await page.locator(`${CELL} .mpr-ray-reset`).click();
+  const full = await ownRay(page, before, {
+    zoom: 1, azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0,
+  });
+  assertBudget(full, "full volume");
+  const fullFrame = await snapshot(page, undefined, undefined, CANVAS, { minimumId: full.id });
+  const slider = page.locator(`${CELL} input.mpr-ray-depth`);
+  const readout = page.locator(`${CELL} .mpr-ray-depth-readout`);
+  assert.equal(await slider.isVisible(), true, "the Depth slider is visible in the 3D view");
+  assert.equal(await readout.textContent(), "Full volume");
+  // Adjacent Depth. One ArrowRight moves the band one slider step. The
+  // request advances the cell generation, reuses resident bricks and
+  // spends no upload on the cells the full view already made resident.
+  await slider.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => {
+    const depth = window.rayInputs[0]?.depth;
+    return Number.isFinite(depth) && depth > 0.5 && depth < 0.6;
+  });
+  const adjacent = await ownRay(page, full.id, { zoom: 1 });
+  // A Depth step is a request on the same cell generation; the per-request
+  // send sequence, not the generation, is what discards an older reply.
+  assert.equal(adjacent.generation, full.generation,
+    `the adjacent Depth request kept the cell generation ${JSON.stringify([full.generation, adjacent.generation])}`);
+  assert.ok(adjacent.brickUploads >= full.brickUploads,
+    `the adjacent Depth request never lost an upload ${JSON.stringify([full.brickUploads, adjacent.brickUploads])}`);
+  assert.ok(adjacent.hits >= full.hits,
+    `the adjacent Depth request reused resident cells ${JSON.stringify([full.hits, adjacent.hits])}`);
+  assertBudget(adjacent, "adjacent Depth");
+  await page.keyboard.press("End");
+  await page.waitForFunction(() => window.rayInputs[0]?.depth === 1);
+  assert.equal(await readout.textContent(), "100%");
+  const last = await ownRay(page, adjacent.id, { zoom: 1 });
+  assertBudget(last, "far Depth");
+  const lastFrame = await snapshot(page, fullFrame.fingerprint, undefined, CANVAS, { minimumId: last.id });
+  assert.notEqual(lastFrame.fingerprint, fullFrame.fingerprint,
+    "the far Depth band drew a different frame from the full volume");
+  // A reversal releases the old lookahead and moves to the near band.
+  await page.keyboard.press("Home");
+  await page.waitForFunction(() => window.rayInputs[0]?.depth === 0);
+  assert.equal(await readout.textContent(), "0%");
+  const near = await ownRay(page, last.id, { zoom: 1 });
+  assertBudget(near, "near Depth");
+  const nearFrame = await snapshot(page, lastFrame.fingerprint, undefined, CANVAS, { minimumId: near.id });
+  assert.notEqual(nearFrame.fingerprint, lastFrame.fingerprint,
+    "the reversed Depth band drew a different frame");
+  // Cancellation. Hold the far reply, send a newer near request, then
+  // deliver the held reply. The page keeps the newer generation.
+  await page.evaluate(() => { window.holdRayReply = true; });
+  await slider.focus();
+  await page.keyboard.press("End");
+  await page.waitForFunction(() => window.heldRayReply?.data);
+  const heldId = await page.evaluate(() => window.heldRayReply?.data?.id);
+  assert.ok(Number.isSafeInteger(heldId), "the held older Depth reply has an id");
+  await page.keyboard.press("Home");
+  await page.waitForFunction(() => window.rayInputs[0]?.depth === 0);
+  const newest = await ownRay(page, heldId, { zoom: 1 });
+  await page.evaluate(() => {
+    const { worker, receive, data } = window.heldRayReply;
+    receive.call(worker, new window.MessageEvent("message", { data }));
+    window.heldRayReply = null;
+  });
+  const published = await page.evaluate(() => viewports[0]?.mprShownSnap?.ray?.id);
+  assert.equal(published, newest.id, "a held older Depth reply did not publish");
+  await page.locator(`${CELL} .mpr-ray-reset`).click();
+  const reset = await ownRay(page, newest.id, {
+    zoom: 1, azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0,
+  });
+  assertBudget(reset, "reset full volume");
+  assert.equal(await readout.textContent(), "Full volume");
+  assert.equal(await page.evaluate(() => window.rayInputs[0]?.depth), Number.NaN);
+  const resetFrame = await snapshot(page, undefined, fullFrame.fingerprint, CANVAS, { minimumId: reset.id });
+  assert.equal(resetFrame.fingerprint, fullFrame.fingerprint,
+    "Reset view restored the full-volume frame");
+  console.log("Moved the Depth band by one step, to both ends and through a cancelled older reply; Reset view restored the full volume");
+}
+
 async function raySeams(page, folder) {
   const ramp = mkdtempSync(join(folder, "seams-"));
   const value = (x, _y, index) => 2 * x - 2 * index - 60;
@@ -1434,6 +1637,42 @@ async function raySeams(page, folder) {
 
 // The page's own replies, not the lifecycle harness's ids above 100000,
 // after `after`, complete, and matching `fields`.
+// F-122, AC4. Every settled ray reply carries the graph's own-resource
+// trace. The charge and its peak never exceed the configured budget.
+function assertBudget(reply, label) {
+  assert.ok(Number.isSafeInteger(reply.budgetBytes) && reply.budgetBytes > 0,
+    `${label}: missing byte budget ${JSON.stringify(reply)}`);
+  assert.ok(reply.usedBytes <= reply.budgetBytes,
+    `${label}: used ${reply.usedBytes} over budget ${reply.budgetBytes}`);
+  assert.ok(reply.peakBytes <= reply.budgetBytes,
+    `${label}: peak ${reply.peakBytes} over budget ${reply.budgetBytes}`);
+  assert.ok(reply.peakBytes >= reply.usedBytes,
+    `${label}: peak ${reply.peakBytes} below used ${reply.usedBytes}`);
+}
+
+// F-122, AC3. Set the Depth range directly and return the id of the first
+// ray request that carries the value, so a later reply can be matched to it.
+async function setDepth(page, value) {
+  await page.locator(`${CELL} input.mpr-ray-depth`).evaluate((input, value) => {
+    input.value = String(value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, value);
+  const handle = await page.waitForFunction((value) => {
+    const request = window.rayInputs[0];
+    return request && Math.abs((request.depth ?? Number.NaN) - value) < 1e-6 ? request.id : false;
+  }, value);
+  return handle.jsonValue();
+}
+
+// The first complete reply for a request id or any later progressive
+// advance of the same band.
+async function bandRay(page, requestId) {
+  const handle = await page.waitForFunction((id) => window.rayReplies.find((reply) =>
+    reply.kind === "rayFacts" && reply.id >= id && reply.id < 100_000 &&
+    reply.residentBricks === reply.totalBricks), requestId);
+  return handle.jsonValue();
+}
+
 async function ownRay(page, after, fields) {
   const handle = await page.waitForFunction(([id, fields]) => window.rayReplies.find((reply) =>
     reply.kind === "rayFacts" && reply.id > id && reply.id < 100_000 &&
@@ -1452,16 +1691,16 @@ function lastOwnId(page) {
   return page.evaluate(() => Math.max(0, ...window.rayReplies.map((reply) => reply.id).filter((id) => id < 100_000)));
 }
 
-// F-120, AC11 to AC13, with F-121's adaptive level. A source whose
-// level-zero grid exceeds the slots opens at its full view, where F-121
-// selects a coarse level whose bricks fit. Zoom 2 selects level 0 for the
-// sweep. Reset view returns to the coarse full view, and back to zoom 2
-// restores the same level-0 frame. A sweep across the source uploads each
-// brick that enters, and once the residency holds more textures than slots
-// the frame's sweep releases the unbound ones, so returning to the start
-// uploads again. A late refusal of a camera that changed the bound set
-// keeps the held frame, and the next camera draws.
-async function rayCulling(page, folder, adapter, tier, slots) {
+// F-120, AC11 to AC13, with F-121's adaptive level and F-122's atlas. A
+// source whose level-zero grid exceeds the admitted cells opens at its full
+// view, where F-121 selects a coarse level whose bricks fit. Zoom 2 selects
+// level 0 for the sweep. Reset view returns to the coarse full view, and back
+// to zoom 2 restores the same level-0 frame. A sweep across the source uploads
+// each brick that enters. A full bank evicts the least-recently-used unpinned
+// cells, so returning to the start reuses what the bank kept and re-uploads
+// what it evicted. A late refusal of a camera that changed the bound set keeps
+// the held frame, and the next camera draws.
+async function rayCulling(page, folder, adapter, tier, slots, capacity) {
   const brickColumns = Math.min(32, slots + 1);
   const brickRows = Math.ceil((slots + 1) / brickColumns);
   // F-121. The full view must select a coarse level so the first entry
@@ -1496,6 +1735,7 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   assert.ok(first.lod.level > 0, `the full view selects a coarse level ${JSON.stringify(first.lod)}`);
   assert.equal(first.residentBricks, first.totalBricks, JSON.stringify(first));
   assert.ok(first.totalBricks <= slots, JSON.stringify([first.totalBricks, slots]));
+  assertBudget(first, "coarse full view");
   const lod = page.locator(`${CELL} .mpr-ray-lod`);
   assert.equal(await lod.textContent(),
     `Level ${first.lod.level}, ${first.lod.visibleBricks}/${first.lod.totalBricks} bricks`);
@@ -1505,10 +1745,22 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   // Zoom 2 selects level 0, the grid the sweep and the F-296 margin case
   // below are written for.
   await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 2 }));
-  const opened = await ownRay(page, first.id, { panXmm: 0, zoom: 2 });
+  let opened;
+  try {
+    opened = await ownRay(page, first.id, { panXmm: 0, zoom: 2 });
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      status: document.getElementById("status")?.textContent,
+      mode: viewports[0]?.mprMode, controls: viewports[0]?.mprRayControls,
+      facts: viewports[0]?.mprRayFacts, replies: window.rayReplies.slice(-4),
+      trace: window.volumeTrace.slice(-24),
+    }));
+    throw new Error(`zoom 2 did not draw level 0: ${JSON.stringify(state)}`, { cause: error });
+  }
   assert.equal(opened.lod?.state, "available", JSON.stringify(opened.lod));
   assert.equal(opened.lod.level, 0, JSON.stringify(opened.lod));
-  assert.ok(opened.totalBricks <= slots && opened.totalBricks < grid, JSON.stringify(opened));
+  assert.ok(opened.totalBricks <= capacity && opened.totalBricks < grid, JSON.stringify(opened));
+  assertBudget(opened, "level-0 zoom");
   const openedFrame = await snapshot(page, coarseFrame.fingerprint, undefined, CANVAS, { minimumId: opened.id });
   // Reset view returns to the full view and its coarse level.
   await page.getByRole("button", { name: "Reset view" }).click();
@@ -1516,6 +1768,7 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   assert.ok(reset.lod?.level > opened.lod.level,
     `the full view selects a coarser level ${JSON.stringify([opened.lod, reset.lod])}`);
   assert.equal(reset.residentBricks, reset.totalBricks, JSON.stringify(reset));
+  assertBudget(reset, "reset full view");
   assert.equal(await lod.textContent(),
     `Level ${reset.lod.level}, ${reset.lod.visibleBricks}/${reset.lod.totalBricks} bricks`);
   assert.match(await lod.getAttribute("title"),
@@ -1533,14 +1786,22 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   for (const fraction of [-0.45, -0.3, -0.15, 0.15, 0.3, 0.45]) {
     await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan, zoom: viewports[0].mprRayFacts.zoom }), fraction * millimetres);
     applied = await ownRay(page, Math.max(applied.id, reset.id), { panXmm: fraction * millimetres });
+    assertBudget(applied, `pan ${fraction}`);
   }
-  assert.ok(applied.brickUploads - opened.brickUploads > slots - opened.totalBricks,
-    `the sweep touched more bricks than the slots retain ${JSON.stringify(applied)}`);
+  assert.ok(applied.brickUploads >= opened.brickUploads,
+    `the sweep uploads only newly visible cells ${JSON.stringify(applied)}`);
   await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0 }));
   const back = await ownRay(page, applied.id, { panXmm: 0 });
+  assertBudget(back, "return pan");
+  console.log(`Series #3 peak ${back.peakBytes} of ${back.budgetBytes} bytes with ${back.usedBytes} charged`);
   assert.equal(back.totalBricks, opened.totalBricks);
-  assert.ok(back.brickUploads > applied.brickUploads,
-    `returning re-uploaded bricks released above the slot count ${JSON.stringify(back)}`);
+  assert.ok(back.brickUploads >= applied.brickUploads,
+    `returning never loses an upload ${JSON.stringify(back)}`);
+  if (tier === "A") {
+    // The tier A bank holds every brick of this grid, so the return reuses.
+    assert.equal(back.brickUploads, applied.brickUploads,
+      `returning reuses the retained cells without an upload ${JSON.stringify(back)}`);
+  }
   // D3, review pass 1: refuse the presentation of a camera whose bound set
   // differs from the held one.
   const held = await snapshot(page);
@@ -1572,7 +1833,7 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   await snapshot(page, undefined, held.fingerprint);
   await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan }), 0.15 * millimetres);
   const next = await ownRay(page, refused.id, { panXmm: 0.15 * millimetres });
-  assert.ok(next.totalBricks <= slots, JSON.stringify(next));
+  assert.ok(next.totalBricks <= capacity, JSON.stringify(next));
   await snapshot(page, held.fingerprint);
   // F-296. An unlit view binds only the bricks whose cells are in view.
   // A pan puts the hull's right edge one voxel short of a brick face, at
@@ -1601,7 +1862,7 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   assert.equal(lit.totalBricks, unlit.totalBricks + brickRows,
     `the gradient margin binds brick column ${k} ${JSON.stringify([unlit.totalBricks, lit.totalBricks])}`);
   await shade(1, 0);
-  console.log(`A ${grid}-brick level-0 grid drew level ${first.lod.level} with ${first.totalBricks} bricks at the full view, zoom ${opened.zoom} drew level 0 with ${opened.totalBricks} in view under ${slots} slots, the reset redrew the coarse level, and a refused rebind kept the frame while unbound bricks above the slot count were released`);
+  console.log(`A ${grid}-brick level-0 grid drew level ${first.lod.level} with ${first.totalBricks} bricks at the full view, zoom ${opened.zoom} drew level 0 with ${opened.totalBricks} in view under the ${capacity}-cell atlas, the reset redrew the coarse level, a pan reused retained cells, and a refused rebind kept the frame`);
 }
 
 async function remoteRayState(page) {
@@ -1793,6 +2054,10 @@ async function main() {
         await named?.finishUnmeasured();
         return;
       }
+      if (process.argv.includes("--prefetch-only")) {
+        await rayPrefetch(page, gpu, server.url, folder, forceWebGl, expected ?? tier);
+        return;
+      }
       await mode(page, "stack");
       const applied = await orbitPanZoom(page, adapter, expected ?? tier, named);
       await appearanceTransfer(page, applied, named, adapter);
@@ -1819,10 +2084,12 @@ async function main() {
           }
         }
       }
-      console.log(`Applied orbit, pan, zoom and reset with physical pixels (${expected ?? tier})`);
+      await rayDepth(page);
+      console.log(`Applied orbit, pan, zoom, Depth and reset with physical pixels (${expected ?? tier})`);
       await sourceChangeDuringDraw(page);
       await mode(page, "stack");
       await rayAdmission(page, folder, adapter, expected ?? tier);
+      await rayPrefetch(page, gpu, server.url, folder, forceWebGl, expected ?? tier);
       await remoteRay(binary, gpu, folder, forceWebGl, named);
       await named?.finish();
       if (process.argv.includes("--latency")) {

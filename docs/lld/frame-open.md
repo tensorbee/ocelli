@@ -164,7 +164,9 @@ into it.
 ## Video streams and `YBR_PARTIAL_420`, F-241
 
 The folder viewer prepares the encoded source before opening a decoder.
-On macOS an eligible source owns its VideoToolbox session until retirement.
+On macOS an eligible source owns its VideoToolbox session until retirement,
+and on Linux an eligible source owns its VA-API VLD session and surface
+pool until retirement.
 The browser library and portable folder route open their WebCodecs worker
 from the same stream and sample table. A decoded surface reaches the
 current cell only after its source lease and frame request qualify.

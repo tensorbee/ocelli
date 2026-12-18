@@ -342,7 +342,10 @@ F-241 uses the same CPU colour conversion on every tier. The browser
 library relies on WebCodecs for H.264 and HEVC, with playback depending
 on the codec and readable output formats the browser exposes. The macOS
 folder viewer uses VideoToolbox hardware for eligible local sources,
-including the observed Main 10 inputs. Unsupported native formats use
+including the observed Main 10 inputs, and the Linux folder viewer uses
+direct VA-API VLD for eligible local sources, with an ordinary Linux build
+reporting `none` when the libva development files are absent. Unsupported
+native formats use
 the portable worker route when it can supply the required planes. F-242
 provides MPEG-2 through a Rust decoder. S50 still needs to verify
 Main 10 frame identity in the browser library. The measured browser colour divergence
@@ -465,7 +468,9 @@ manifest. Both equipped profiles require the complete set of physical GPU
 cases, the approved Chrome stable identity for their platform and the
 approved corpus for the MPEG-2 Scrubber input. The release viewer's
 `--native-video-capability` line, checked against
-`native-video-hosts.json`, picks the profile (F-310, D-38). The
+`native-video-hosts.json`, picks the profile (F-310, D-38). The host table
+names `videotoolbox` for Darwin, `vaapi` for Linux and `none` for Windows,
+and an equipped Linux host refuses a viewer reporting `none`. The
 `equipped-native` profile, today the macOS one, also requires a separate
 native AVC and Main 8 HEVC Scrubber receipt and runs 60 commands. The
 `equipped` profile runs the 59 portable commands and seals

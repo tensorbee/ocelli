@@ -77,6 +77,27 @@ export const MAX_CAPTURE_PIXELS = 8_388_608;
 /** The rendered capture reference bound, `MAX_SOURCE_REFERENCES` in Rust. */
 const MAX_SOURCE_REFERENCES = 65_535;
 
+/** The declared keys of one rendered capture source, as the legacy writer had them. */
+const SOURCE_KEYS = [
+  "series",
+  "sopClass",
+  "instance",
+  "referencedFrame",
+] as const satisfies readonly (keyof CaptureSource)[];
+
+/** The declared keys of one capture identity, as the legacy writer had them. */
+const IDENTITY_KEYS = [
+  "patientName",
+  "patientId",
+  "patientBirthDate",
+  "patientSex",
+  "studyDate",
+  "studyTime",
+  "referringPhysicianName",
+  "studyId",
+  "accession",
+] as const satisfies readonly (keyof SecondaryCaptureStudyIdentity)[];
+
 /**
  * The pixel count for a `u16` columns and rows pair, or `null` when the
  * shape is already refused. PS3.3 C.7.6.3 makes both attributes US.
@@ -144,6 +165,13 @@ export function writeRenderedSecondaryCapture(capture: RenderedSecondaryCapture)
     }
     if (capture.pixels.byteLength !== count * samples) {
       return null;
+    }
+    // The legacy writer refused an unexpected key on the identity and on
+    // every source inside its catch, so both returned null. Keep that rule
+    // here, where the Rust data types would otherwise ignore the key.
+    refuseUnknownOptions("SecondaryCaptureStudyIdentity", capture.identity, IDENTITY_KEYS);
+    for (const source of capture.sources) {
+      refuseUnknownOptions("RenderedSecondaryCapture source", source, SOURCE_KEYS);
     }
     const metadata = {
       sourceStudy: capture.sourceStudy,

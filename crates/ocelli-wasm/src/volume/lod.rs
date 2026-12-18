@@ -42,8 +42,14 @@ pub(super) fn plan_binding(
     advance: bool,
     slots: u32,
 ) -> Result<BindingPlan, VolumeRefusal> {
-    if visible == 0 || visible > slots {
+    if visible == 0 {
         return Err(VolumeRefusal::RayCapacity);
+    }
+    if visible > slots {
+        // F-122. The admitted atlas cell capacity is the byte budget's bound,
+        // so a complete set above it is resource pressure, not the old slot
+        // cap. The previous complete image stays.
+        return Err(VolumeRefusal::RayPressure);
     }
     let resident = match held {
         None => 1,
@@ -266,11 +272,11 @@ mod tests {
 
     #[test]
     fn capacity_is_the_visible_count_not_the_grid() {
-        // A 320-brick grid with 14 visible binds, 15 visible refuses.
+        // A 320-brick grid with 14 visible binds, 15 visible is pressure.
         assert!(plan_binding(14, None, false, SLOTS).is_ok());
         assert_eq!(
             plan_binding(15, None, false, SLOTS),
-            Err(VolumeRefusal::RayCapacity)
+            Err(VolumeRefusal::RayPressure)
         );
         assert_eq!(
             plan_binding(0, None, false, SLOTS),

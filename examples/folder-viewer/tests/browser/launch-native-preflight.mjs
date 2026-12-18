@@ -75,7 +75,7 @@ async function inspect(request, chromeVersion) {
   const { repo, tree, viewer, corpus } = request;
   const capability = resolveNativeVideo(viewer);
   assert.equal(capability.state, "available",
-    `the equipped native preflight requires an available native video backend, the viewer reports none on ${capability.host}`);
+    `the equipped native preflight requires an available native video backend, the viewer reports ${capability.backend} on ${capability.host}`);
   const importer = relative => import(pathToFileURL(join(repo, relative)).href);
   const manifest = join(repo, fixedManifest);
   const [{ bindWorkflowProduct }, { verifyVideoScrubberInputs }] = await Promise.all([

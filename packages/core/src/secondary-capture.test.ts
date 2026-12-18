@@ -403,4 +403,25 @@ describe("rendered Secondary Capture", () => {
     expect(() => writeRenderedSecondaryCapture({ ...rendered, unknown: 1 } as RenderedSecondaryCapture))
       .toThrow("has no option");
   });
+
+  it("refuses an unexpected identity key or source key, and still writes ordinary input", () => {
+    // F-330 restores the legacy nested refusals exactly. The legacy writer
+    // called refuseUnknownOptions on the identity and on every source inside
+    // its catch, so an unexpected key returned null rather than writing a
+    // document that silently dropped it.
+    const identity = {
+      ...rendered.identity,
+      unexpected: "x",
+    } as unknown as RenderedSecondaryCapture["identity"];
+    expect(writeRenderedSecondaryCapture({ ...rendered, identity })).toBeNull();
+
+    const source = {
+      ...rendered.sources[0],
+      unexpected: "x",
+    } as unknown as RenderedSecondaryCapture["sources"][number];
+    expect(writeRenderedSecondaryCapture({ ...rendered, sources: [source] })).toBeNull();
+
+    expect(writeRenderedSecondaryCapture(rendered)).not.toBeNull();
+    expect(writeRenderedSecondaryCapture({ ...rendered, identity: {} })).not.toBeNull();
+  });
 });

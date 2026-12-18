@@ -1323,6 +1323,7 @@ dependencies = [
  "ocelli-seg",
  "ocelli-viewport",
  "ocelli-wasm",
+ "pkg-config",
  "safer-ffi",
  "serde_json",
  "sha2",

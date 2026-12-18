@@ -157,7 +157,7 @@ pub struct CodecConfig {
 }
 
 /// Display crop and code depth directly from a supported 4:2:0 SPS.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformVideoLayout {
     /// Picture dimensions before the bitstream crop.
@@ -178,7 +178,7 @@ pub struct PlatformVideoLayout {
 /// # Errors
 ///
 /// Returns a named SPS parse error for a truncated or malformed NAL unit.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn platform_video_layout(
     codec: VideoCodec,
     parameter_sets: &[&[u8]],
@@ -202,7 +202,7 @@ pub fn platform_video_layout(
     Ok(result)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl CodecConfig {
     /// Separate parameter-set NAL units for a platform decode session.
     ///
@@ -236,7 +236,7 @@ impl CodecConfig {
 /// represented in the platform session's format description.
 ///
 /// H.264 Table 7-1 and H.265 Table 7.1 distinguish these from slices.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[must_use]
 pub fn platform_parameter_sets_match(
     codec: VideoCodec,
@@ -257,7 +257,7 @@ pub fn platform_parameter_sets_match(
     })
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn native_parameter_sets_accept_repetition_and_refuse_a_changed_configuration() {
     let sequence = [0x67, 0x64];
@@ -282,7 +282,7 @@ fn native_parameter_sets_accept_repetition_and_refuse_a_changed_configuration() 
 }
 
 /// Annex B NAL contents before any following prefix or trailing zero bytes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn annex_b_nal_units(sample: &[u8]) -> impl Iterator<Item = &[u8]> {
     bits::units(sample).filter_map(|unit| sample.get(unit.payload..unit.end))
 }

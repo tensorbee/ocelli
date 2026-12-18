@@ -1,4 +1,4 @@
-//! Synchronous C ABI used by the macOS folder viewer platform decoder.
+//! Synchronous C ABI used by the folder viewer's platform video decoders.
 use safer_ffi::prelude::*;
 use std::sync::OnceLock;
 

@@ -602,6 +602,7 @@ fn bind_ray(
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
                     residency_capacity: 0,
+                    depth_mm: None,
                     opacity_reference_step_mm: 1.0,
                 },
             )

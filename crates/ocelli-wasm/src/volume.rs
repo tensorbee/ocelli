@@ -352,6 +352,10 @@ pub enum VolumeRefusal {
     RayCamera,
     /// The complete set exceeds the adapter's brick slots or graph rows.
     RayCapacity,
+    /// F-122. The GPU residency budget cannot admit the complete visible set,
+    /// or the level's indirection grid exceeds the device 3D limit. The
+    /// previous complete image stays.
+    RayPressure,
     /// The source has no admitted integer volume representation.
     RayVoxel,
     /// The candidate ray was not acquired and presented.
@@ -540,6 +544,8 @@ impl VolumeRefusal {
             // F-314, the next code after 99, checked free across every
             // worktree's `volume.rs` and `volume-worker.js` on 2026-12-09.
             Self::VoiLutSequence => 100,
+            // F-122, the next code after 100.
+            Self::RayPressure => 101,
         }
     }
 
@@ -637,6 +643,7 @@ impl VolumeRefusal {
             Self::RemoteStageBudget => "remote-stage-budget",
             Self::RayCamera => "ray-camera",
             Self::RayCapacity => "ray-capacity",
+            Self::RayPressure => "ray-pressure",
             Self::RayVoxel => "ray-voxel",
             Self::RayNotPresented => "ray-not-presented",
             Self::RayAppearance => "ray-appearance",
@@ -1742,6 +1749,9 @@ struct VolumeWorker {
 pub(crate) struct RayScratch {
     pub(crate) flags: Vec<u32>,
     pub(crate) bricks: Vec<ocelli_render::VolumeBrick>,
+    /// F-122. Candidate keys pinned for the whole admission, so a pressure
+    /// eviction cannot take a mandatory member before the bind.
+    pub(crate) pinned: Vec<ocelli_cache::BrickKey>,
 }
 
 /// One MPR cell's state: the residency it draws from, its orientation
@@ -12447,25 +12457,20 @@ mod tests {
         let () = BUDGET_HOLDS_THE_CORPUS_SERIES;
     }
 
-    /// F-316. The ray's compiled slot cap is the most whole bricks this
-    /// budget holds, `max(budget / (edge^3 * bytes_per_voxel))` over the
-    /// three brick widths, with the edges `BrickGrid::new` owns.
+    /// F-122. The ray atlas budget is the same 256 MiB as the volume
+    /// residency, and cells are charged at their padded extent rather than a
+    /// compiled slot count.
     #[test]
-    fn the_ray_slot_cap_is_the_whole_bricks_the_budget_holds() {
-        use ocelli_cache::{BrickGrid, BrickWidth};
-        let whole = |width: BrickWidth| {
-            let edge = u64::from(BrickGrid::new([1, 1, 1], width).edge);
-            let bytes = edge * edge * edge * u64::try_from(width.bytes_per_voxel()).unwrap_or(0);
-            VOLUME_RESIDENCY_BYTES / bytes
-        };
-        let counts = [
-            whole(BrickWidth::EightBit),
-            whole(BrickWidth::SixteenBit),
-            whole(BrickWidth::Float32),
-        ];
-        assert_eq!(counts, [128, 512, 256]);
-        let most = counts.into_iter().max().unwrap_or(0);
-        assert_eq!(most, u64::from(ocelli_render::RAY_BRICK_SLOT_CAP));
+    fn the_ray_atlas_budget_is_the_volume_residency_budget() {
+        use ocelli_cache::AtlasFormat;
+        assert_eq!(
+            u64::try_from(ocelli_render::DEFAULT_RAY_RESIDENCY_BYTES).unwrap_or(0),
+            VOLUME_RESIDENCY_BYTES
+        );
+        assert_eq!(AtlasFormat::U16.cell_bytes(), 524_288);
+        assert_eq!(AtlasFormat::U8.cell_bytes(), 2_097_152);
+        assert_eq!(AtlasFormat::F32.cell_bytes(), 1_048_576);
+        assert_eq!(AtlasFormat::I16.cell_bytes(), AtlasFormat::U16.cell_bytes());
     }
 
     #[test]
@@ -20060,6 +20065,7 @@ mod tests {
             VolumeRefusal::RemoteStageBudget => codes.push(VolumeRefusal::RemoteStageBudget.code()),
             VolumeRefusal::RayCamera => codes.push(VolumeRefusal::RayCamera.code()),
             VolumeRefusal::RayCapacity => codes.push(VolumeRefusal::RayCapacity.code()),
+            VolumeRefusal::RayPressure => codes.push(VolumeRefusal::RayPressure.code()),
             VolumeRefusal::RayVoxel => codes.push(VolumeRefusal::RayVoxel.code()),
             VolumeRefusal::RayNotPresented => codes.push(VolumeRefusal::RayNotPresented.code()),
             VolumeRefusal::RayAppearance => codes.push(VolumeRefusal::RayAppearance.code()),
@@ -20289,6 +20295,7 @@ mod tests {
             VolumeRefusal::RemoteStageBudget,
             VolumeRefusal::RayCamera,
             VolumeRefusal::RayCapacity,
+            VolumeRefusal::RayPressure,
             VolumeRefusal::RayVoxel,
             VolumeRefusal::RayNotPresented,
             VolumeRefusal::RayAppearance,

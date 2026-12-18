@@ -123,7 +123,8 @@ function nativeFailure(response: Response): FolderVideoPageError {
   discard(response);
   const supplied = response.headers.get("X-Ocelli-Error");
   const names = ["video-not-video", "video-instance", "video-mpeg2", "video-colour", "video-depth", "video-demux",
-    "video-metadata", "video-size", "video-busy", "video-gone", "video-stale", "video-format", "video-producer"];
+    "video-metadata", "video-size", "video-busy", "video-gone", "video-stale", "video-format", "video-producer",
+    "video-platform-output"];
   const reason = supplied !== null && names.includes(supplied) ? supplied : "video-request-failed";
   const code = response.status === 410 ? 17 : response.status === 409 ? 16 : response.status === 503 ? 14
     : response.status === 413 ? 4 : reason === "video-mpeg2" ? 3 : reason === "video-colour" ? 5 : 0;

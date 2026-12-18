@@ -38,7 +38,24 @@ fn observe() -> (&'static str, bool, Option<bool>) {
     ("videotoolbox", registered, primed)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn observe() -> (&'static str, bool, Option<bool>) {
+    // build.rs links the VA-API backend only when the libva development files
+    // are present. The registration constructor is the truth, so an ordinary
+    // build without libva reports none rather than claiming a backend from the
+    // target name.
+    let registered = crate::native_video_abi::NATIVE_VIDEO_ADAPTER
+        .get()
+        .is_some();
+    let primed = registered.then(|| crate::native_video::prime().is_ok());
+    (
+        if registered { "vaapi" } else { "none" },
+        registered,
+        primed,
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn observe() -> (&'static str, bool, Option<bool>) {
     // No native video backend is compiled for this target, see build.rs.
     ("none", false, None)

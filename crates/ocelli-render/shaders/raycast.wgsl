@@ -1,18 +1,22 @@
 // Volume composite ray. Appended to voi.wgsl and table_index.
-// Each ready brick is its own texture_3d. A fixed-axis step consults the
+// Every ready brick is packed into one 3D atlas per sample format. A brick
+// coordinate maps through a 3D indirection texture to an atlas cell, and the
+// cell's texel origin plus the local voxel is the atlas sample. A zero
+// indirection entry is an absent brick. A fixed-axis step consults the
 // residency texture before any brick is read. A camera ray walks positive
-// length chords and uses the brick coordinate list as its ready set.
-// The residency texture is the last binding in group 1. The voi.wgsl reservations put the
-// route uniform at group 0 binding 1 and the folded modality table at
-// binding 2, so this file's uniforms start at binding 3. Opacity is a
-// 256-entry uniform at group 0 binding 4. The address is table_index of the
-// display value with last 255. Entries are packed as vec4 so the uniform
-// stride is 16. Shade weights are a 16-byte uniform at group 0 binding 5.
-// The default the host writes is ambient 1 and diffuse 0. The normal is the
-// central difference of modality values, as the reference renderer's is,
-// F-297. A neighbour a clip plane removes reads 0, a neighbour in another
-// bound brick is read there, an index past a face clamps to the face, and a
-// neighbour in an unbound brick reads the centre's value, F-296.
+// length chords.
+// The residency texture and the indirection texture are the last two bindings
+// in group 1. The voi.wgsl reservations put the route uniform at group 0
+// binding 1 and the folded modality table at binding 2, so this file's
+// uniforms start at binding 3. Opacity is a 256-entry uniform at group 0
+// binding 4. The address is table_index of the display value with last 255.
+// Entries are packed as vec4 so the uniform stride is 16. Shade weights are a
+// 16-byte uniform at group 0 binding 5. The default the host writes is ambient
+// 1 and diffuse 0. The normal is the central difference of modality values,
+// as the reference renderer's is, F-297. A neighbour a clip plane removes
+// reads 0, a neighbour in another bound brick is read there, an index past a
+// face clamps to the face, and a neighbour in an unbound brick reads the
+// centre's value, F-296.
 // The light for a camera ray points toward the camera in the physical
 // volume basis. Shade is ambient when the gradient length is 0, otherwise
 // ambient + diffuse * abs(dot(n, light)), two-sided, F-297. The shaded value is
@@ -23,11 +27,10 @@
 // A disabled slot has normal.w of 0. A discarded sample adds nothing.
 // Colour at group 0 binding 8 is continuous grayscale or RGB Stops. The
 // preset uses the same post-VOI table index as the independent opacity.
+// F-122 adds the camera-forward depth band: two patient-millimetre bounds on
+// the ray parameter that clip the same interval the host uses for brick
+// selection. A full-volume view writes the whole traversal.
 // No storage buffer and no compute.
-//
-// volume_ray_module fills the slot count, the brick bindings and the load
-// cases. The slot count is the device's sampled-texture room after the
-// residency binding and the modality table.
 
 struct RayParams {
     axis : u32,
@@ -38,7 +41,14 @@ struct RayParams {
     steps : u32,
     kind : u32,
     edge : u32,
-    brick_count : u32,
+    atlas_cells_x : u32,
+    atlas_cells_y : u32,
+    ind_x : u32,
+    ind_y : u32,
+    ind_z : u32,
+    pad0 : u32,
+    pad1 : u32,
+    pad2 : u32,
     spacing_x : f32,
     spacing_y : f32,
     spacing_z : f32,
@@ -46,7 +56,12 @@ struct RayParams {
     // level's longer segment is corrected against this, never against its
     // own spacing.
     opacity_reference_step_mm : f32,
-    coords : array<vec4<u32>, __RAY_SLOTS__>,
+    // F-122. The camera-forward band on the ray parameter, in patient
+    // millimetres. A full-volume view is the whole traversal.
+    depth_near_mm : f32,
+    depth_far_mm : f32,
+    pad3 : f32,
+    pad4 : f32,
 }
 
 @group(0) @binding(3) var<uniform> ray : RayParams;
@@ -100,6 +115,10 @@ struct RayColour {
 
 @group(0) @binding(8) var<uniform> ray_colour : RayColour;
 
+@group(1) @binding(0) var atlas_tex : texture_3d<__ATLAS_ELEMENT__>;
+@group(1) @binding(1) var indirection_tex : texture_3d<u32>;
+@group(1) @binding(2) var resident_tex : texture_2d<u32>;
+
 fn sample_colour(display : f32, index : i32) -> vec3<f32> {
     if (ray_colour.mode.x == 0u) {
         return vec3<f32>(unorm8_window(display, voi.ymin, voi.ymax));
@@ -140,8 +159,6 @@ fn opacity_of(index : i32) -> f32 {
     return packed.w;
 }
 
-__BRICK_BINDINGS__
-
 @vertex
 fn vs_main(@builtin(vertex_index) index : u32) -> @builtin(position) vec4<f32> {
     let u = f32((index << 1u) & 2u);
@@ -170,21 +187,25 @@ fn voxel_of(px : u32, py : u32, step : u32) -> vec3<i32> {
     return vec3<i32>(i32(px), i32(py), i32(step));
 }
 
-fn slot_for(coord : vec3<u32>) -> i32 {
-    for (var i = 0u; i < ray.brick_count; i = i + 1u) {
-        let found = ray.coords[i];
-        if (found.x == coord.x && found.y == coord.y && found.z == coord.z) {
-            return i32(i);
-        }
+// F-122. The atlas cell of a brick coordinate, zero when absent.
+fn brick_cell(coord : vec3<u32>) -> u32 {
+    if (any(coord >= vec3<u32>(ray.ind_x, ray.ind_y, ray.ind_z))) {
+        return 0u;
     }
-    return -1;
+    return textureLoad(indirection_tex, vec3<i32>(coord), 0).r;
 }
 
-fn load_brick(slot : u32, coord : vec3<i32>) -> f32 {
-    switch slot {
-        __BRICK_CASES__
-        default: { return 0.0; }
+// F-122. A stored sample at `local` inside atlas cell `cell`.
+fn atlas_sample(cell : u32, local : vec3<u32>) -> f32 {
+    if (cell == 0u || ray.atlas_cells_x == 0u || ray.atlas_cells_y == 0u) {
+        return 0.0;
     }
+    let index = cell - 1u;
+    let x = index % ray.atlas_cells_x;
+    let y = (index / ray.atlas_cells_x) % ray.atlas_cells_y;
+    let z = index / (ray.atlas_cells_x * ray.atlas_cells_y);
+    let origin = vec3<u32>(x, y, z) * vec3<u32>(ray.edge);
+    return f32(textureLoad(atlas_tex, vec3<i32>(origin + local), 0).r);
 }
 
 // F-296 and F-297. A neighbour's modality value for the shading gradient,
@@ -197,9 +218,14 @@ fn load_brick(slot : u32, coord : vec3<i32>) -> f32 {
 // not bound reads the centre's modality value. With diffuse above 0 that
 // happens only while the progressive prefix is incomplete. At diffuse 0 the
 // binding leaves margin bricks out and the neighbour cannot change the
-// shade. The brick texture is read even when that step's residency flag is
-// 0, because the flag skips the integral and does not erase stored samples.
-fn neighbour_modality(voxel : vec3<i32>, slot : u32, home : vec3<u32>, centre : f32) -> f32 {
+// shade. The atlas cell is read even when that step's residency flag is 0,
+// because the flag skips the integral and does not erase stored samples.
+fn neighbour_modality(
+    voxel : vec3<i32>,
+    home_cell : u32,
+    home : vec3<u32>,
+    centre : f32,
+) -> f32 {
     if (!sample_kept(patient_point(voxel))) {
         return 0.0;
     }
@@ -209,23 +235,30 @@ fn neighbour_modality(voxel : vec3<i32>, slot : u32, home : vec3<u32>, centre : 
     let upper = vec3<i32>(i32(ray.dim_x), i32(ray.dim_y), i32(ray.dim_z)) - vec3<i32>(1);
     let index = vec3<u32>(clamp(voxel, vec3<i32>(0), upper));
     let brick = index / vec3<u32>(ray.edge);
-    let local = vec3<i32>(index % vec3<u32>(ray.edge));
+    let local = index % vec3<u32>(ray.edge);
     if (brick.x == home.x && brick.y == home.y && brick.z == home.z) {
-        return modality_stage_one(load_brick(slot, local));
+        return modality_stage_one(atlas_sample(home_cell, local));
     }
-    let other = slot_for(brick);
-    if (other < 0) {
+    let other = brick_cell(brick);
+    if (other == 0u) {
         return centre;
     }
-    return modality_stage_one(load_brick(u32(other), local));
+    return modality_stage_one(atlas_sample(other, local));
 }
 
-fn modality_difference(voxel : vec3<i32>, axis : vec3<i32>, slot : u32, home : vec3<u32>, centre : f32, spacing : f32) -> f32 {
+fn modality_difference(
+    voxel : vec3<i32>,
+    axis : vec3<i32>,
+    home_cell : u32,
+    home : vec3<u32>,
+    centre : f32,
+    spacing : f32,
+) -> f32 {
     if (!(spacing > 0.0)) {
         return 0.0;
     }
-    let plus = neighbour_modality(voxel + axis, slot, home, centre);
-    let minus = neighbour_modality(voxel - axis, slot, home, centre);
+    let plus = neighbour_modality(voxel + axis, home_cell, home, centre);
+    let minus = neighbour_modality(voxel - axis, home_cell, home, centre);
     return (plus - minus) / (2.0 * spacing);
 }
 
@@ -296,20 +329,20 @@ fn voxel_sample(
     }
     let index = vec3<u32>(voxel);
     let home = index / vec3<u32>(ray.edge);
-    let slot = slot_for(home);
-    if (slot < 0) {
+    let cell = brick_cell(home);
+    if (cell == 0u) {
         return vec4<f32>(0.0);
     }
-    let local = vec3<i32>(index % vec3<u32>(ray.edge));
+    let local = index % vec3<u32>(ray.edge);
     // lut_chain is voi_stages(modality_stage_one(stored)). The modality
     // value is kept for the gradient, F-297.
-    let modality = modality_stage_one(load_brick(u32(slot), local));
+    let modality = modality_stage_one(atlas_sample(cell, local));
     let display = voi_stages(modality);
     let display_index = table_index(display, 255u);
     let colour = sample_colour(display, display_index);
-    let gx = modality_difference(voxel, vec3<i32>(1, 0, 0), u32(slot), home, modality, ray.spacing_x);
-    let gy = modality_difference(voxel, vec3<i32>(0, 1, 0), u32(slot), home, modality, ray.spacing_y);
-    let gz = modality_difference(voxel, vec3<i32>(0, 0, 1), u32(slot), home, modality, ray.spacing_z);
+    let gx = modality_difference(voxel, vec3<i32>(1, 0, 0), cell, home, modality, ray.spacing_x);
+    let gy = modality_difference(voxel, vec3<i32>(0, 1, 0), cell, home, modality, ray.spacing_y);
+    let gz = modality_difference(voxel, vec3<i32>(0, 0, 1), cell, home, modality, ray.spacing_z);
     let lit = colour * shade_of(vec3<f32>(gx, gy, gz), light);
     var alpha = opacity_of(display_index);
     if (length_in_min_spacing != 1.0 && alpha > 0.0 && alpha < 1.0) {
@@ -409,7 +442,11 @@ fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let clipped = clipped_ray(start, velocity, entry, exit);
-    if (!(clipped.x < clipped.y)) {
+    // F-122. The camera-forward depth band clips the same interval the host
+    // used to select bricks. A full-volume view writes the whole traversal.
+    let band_low = max(clipped.x, ray.depth_near_mm);
+    let band_high = min(clipped.y, ray.depth_far_mm);
+    if (!(band_low < band_high)) {
         return vec4<f32>(0.0);
     }
     let delta = vec3<i32>(sign(velocity));
@@ -433,8 +470,8 @@ fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
         }
         let next = min(exit, min(crossing.x, min(crossing.y, crossing.z)));
         if (next > entry) {
-            let low = max(entry, clipped.x);
-            let high = min(next, clipped.y);
+            let low = max(entry, band_low);
+            let high = min(next, band_high);
             // A zero-width span adds nothing, including at full opacity.
             if (high > low) {
                 let sample = voxel_sample(

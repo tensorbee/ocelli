@@ -185,9 +185,10 @@ and a mean that narrows to negative zero is written as positive zero.
 arithmetic. Opacity correction is F-121's ray, described in
 [render-graph.md](render-graph.md#volume-ray).
 `Volume::ray_scratch_capacities` returns level 0's step count and the
-graph's brick slot cap, so the F-121 worker reserves both per-request
+admitted atlas cell capacity, so the F-121 worker reserves both per-request
 scratch vectors once at row registration and a coarse-to-finer zoom
-refills them without growing either.
+refills them without growing either. F-122 replaces the former compiled
+slot count with the budget and device bound `Residency::max_cells`.
 
 Spacing on the new entry is level 0 spacing times level 0's dimension
 divided by the child dimension, on each axis. The ratio is baked at append
@@ -227,7 +228,11 @@ level 0's minimum spacing, never against the drawn level's own minimum, so
 adjacent levels keep the same apparent opacity. The first ray bind reserves
 the residency row up to level 0's longest axis, capped at the device
 `max_texture_dimension_2d`, so a coarse first draw leaves room for a finer
-level. A later bind above that capacity refuses before uploading. A
+level. A later bind above that capacity refuses before uploading. F-122
+replaces the direct slot count with a byte-admitted atlas: each ready brick
+holds a padded cell in its format bank, the level's indirection grid maps a
+brick coordinate to a cell, and the budget admits the complete visible set or
+returns resource pressure while keeping the previous image. A
 progressive volume without generated levels reports its readout as
 unavailable and keeps level 0. An incomplete volume cannot generate a
 pyramid, so no coarse key is bound against level-zero dimensions.
@@ -253,6 +258,14 @@ crosses 0. The region maps through `level_centre` and is widened again by
 `F32_GUARD_VOXELS`, a sixteenth of a level 0 voxel, because the shader walks
 the same rays in `f32`. Keys come back in brick index order into a
 caller buffer, which a pre-sized caller never reallocates.
+
+F-122. `VolumeRayCamera::depth_view_box` narrows the same view box to the
+Depth band: the forward half extent becomes half the band width and the
+centre moves along the camera forward axis. The band width is one third of
+the volume's projected depth, and the position maps the first and last band
+that fit inside that projected interval. Brick selection intersects the view
+hull with that slab, and the shader clips the ray interval to the same two
+patient millimetre bounds.
 
 ## Orthographic planes
 
@@ -629,13 +642,18 @@ at the pixel centre. Its parameter stays in patient millimetres after
 the conversion to continuous voxel indices.
 
 The volume worker starts this route from the immutable F-203 residency.
-It binds only the level 0 bricks the camera's ray hull meets and checks
-that count against the adapter's compiled ray slots before uploading. A
-camera that sees none of the volume binds the first ready brick, which no
-ray reaches. The page retries a first entry that exceeds the slots at zoom
-2, 4 and 8. Subsequent requests advance GPU residency,
-and the camera only samples complete bricks that the graph has bound.
-The worker's applied facts report resident and total bricks separately.
+It binds only the level 0 bricks the camera's ray hull meets, or the hull's
+intersection with the F-122 Depth band, and checks that count against the
+admitted atlas cell capacity before uploading. A camera that sees none of
+the volume binds the first ready brick, which no ray reaches. A first entry
+whose complete visible set the budget cannot admit reports resource pressure
+and keeps the previous image, or leaves the cell. Subsequent requests advance
+GPU residency, and the camera only samples complete bricks that the graph
+has bound. A signed Depth step prepares one adjacent brick-width of lookahead
+after the mandatory union, and a reversal, orbit, reset or level change
+releases the stale speculative cells before the next mandatory admission.
+The worker's applied facts report resident and total bricks separately, and
+the hit and miss counters move at the accepted bind rather than at upload.
 
 ## Tiers A, B and C
 

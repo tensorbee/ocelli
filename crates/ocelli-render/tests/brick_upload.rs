@@ -23,8 +23,9 @@ use ocelli_pixel::{
     VoiTransform,
 };
 use ocelli_render::{
-    BlendMode, BrickPlan, BrickUploadError, Pass, RenderGraph, StackPass, StoredRoute, Tier,
-    VoiParams, brick_bytes_match, brick_format, brick_plan,
+    BlendMode, BrickPlan, BrickUploadError, GraphError, Pass, RayAxis, RenderGraph, StackPass,
+    StoredRoute, Tier, VoiParams, VolumeBrick, VolumePass, VolumeRaySource, brick_bytes_match,
+    brick_format, brick_plan,
 };
 
 fn binding(usages: wgpu::TextureUsages) -> wgpu::TextureFormatFeatures {
@@ -322,6 +323,24 @@ fn target(device: &wgpu::Device) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+fn source(device: &wgpu::Device) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("brick upload source"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 fn voxel_offset(x: usize, y: usize, z: usize, height: usize) -> Option<usize> {
     let stride = 256usize;
     let row = y.checked_mul(stride)?;
@@ -360,6 +379,7 @@ fn unpack_u8(copied: &[u8], extent: [u32; 3]) -> Vec<u8> {
 fn read_u8(
     context: &ocelli_render::GpuContext,
     texture: &wgpu::Texture,
+    origin: [u32; 3],
     extent: [u32; 3],
 ) -> Vec<u8> {
     let [width, height, depth] = extent;
@@ -383,7 +403,11 @@ fn read_u8(
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
+            origin: wgpu::Origin3d {
+                x: origin[0],
+                y: origin[1],
+                z: origin[2],
+            },
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
@@ -430,22 +454,17 @@ fn read_resident(
 ) -> Vec<u8> {
     assert_eq!(graph.brick_extent(key), Some(extent));
     assert!(graph.brick_texture(key).is_some());
+    let Some((origin, cell_extent)) = graph.brick_atlas_cell(key) else {
+        return Vec::new();
+    };
+    assert_eq!(cell_extent, extent);
     let Some(texture) = graph.brick_texture(key) else {
         return Vec::new();
     };
     assert_eq!(texture.dimension(), wgpu::TextureDimension::D3);
     assert_eq!(texture.format(), format);
-    let [width, height, depth] = extent;
-    assert_eq!(
-        texture.size(),
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: depth,
-        }
-    );
     assert!(texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
-    read_u8(context, texture, extent)
+    read_u8(context, texture, origin, extent)
 }
 
 #[test]
@@ -602,4 +621,311 @@ fn a_brick_upload_matches_the_ramp_and_a_window_does_not_reupload() {
         ),
         ramp
     );
+}
+
+/// F-122, AC4. The graph's own-resource byte trace stays inside the
+/// configured budget across a move, an overlap, a refusal, a close and a
+/// reentry. The budget admits four 16-bit 64-cube cells, the seventeen-cell
+/// reserve, the three cells the doubling growth leaves retiring, and two
+/// one-brick indirection rows.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_ray_residency_budget_bounds_motion_and_reentry() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let cell = 524_288usize;
+    let reserve = 17 * cell;
+    // One texel per brick of the level grid: four bricks along x.
+    let indirection = 16usize;
+    let budget = reserve + 7 * cell + 2 * indirection;
+    let built =
+        RenderGraph::new_with_budget(&mut context, 1, wgpu::TextureFormat::Rgba32Float, budget);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    assert_eq!(graph.ray_residency_budget(), budget);
+
+    let chain = chain_at(VoiFunction::Linear);
+    let registered = graph.register(
+        &context,
+        target(context.device()),
+        source(context.device()),
+        Pass::VolumeRaycast(VolumePass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+            axis: RayAxis::Slice,
+            from_far: false,
+        }),
+        StoredRoute::Tabled {
+            first: 0,
+            count: 65_536,
+        },
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+
+    let brick = |index: u32| {
+        brick_of(
+            [64, 64, 64],
+            vec![u8::try_from(index).unwrap_or(0); 64 * 64 * 64 * 2],
+            BrickSample::U16,
+        )
+    };
+    for index in 0..4 {
+        let key = key_at(1, [index, 0, 0]);
+        assert!(
+            graph
+                .upload_brick(&context, &adapter, key, brick(index))
+                .is_ok()
+        );
+    }
+    let pressure = graph.ray_residency_pressure();
+    assert!(pressure.used <= budget, "{} > {budget}", pressure.used);
+
+    let bind = |graph: &mut RenderGraph, keys: &[[u32; 3]]| {
+        let bricks: Vec<VolumeBrick> = keys
+            .iter()
+            .map(|brick| VolumeBrick {
+                key: key_at(1, *brick),
+                coord: *brick,
+            })
+            .collect();
+        let flags = [1u32; 64];
+        graph.bind_volume_ray(
+            &context,
+            &adapter,
+            viewport,
+            VolumeRaySource {
+                bricks: &bricks,
+                edge: 64,
+                dims: [256, 64, 64],
+                flags: &flags,
+                sampled_limit: ocelli_render::sampled_texture_limit(&adapter),
+                spacing_mm: [1.0, 1.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                residency_capacity: 0,
+                depth_mm: None,
+                opacity_reference_step_mm: 1.0,
+            },
+        )
+    };
+    // Bind all four cells. A fifth mandatory cell has no unpinned victim
+    // and the growth cannot fit the budget, so it refuses and leaves the
+    // four admitted cells alone.
+    assert!(bind(&mut graph, &[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]]).is_ok());
+    assert!(graph.ray_residency_pressure().used <= budget);
+    let refused = graph.upload_brick(&context, &adapter, key_at(1, [4, 0, 0]), brick(4));
+    assert!(matches!(refused, Err((_, BrickUploadError::Residency))));
+    assert_eq!(graph.ray_residency_stats().refusals, 1);
+    assert_eq!(graph.volume_brick_textures(VolumeId(1)), 4);
+    // Move to the other two cells. The bank is full, so settle reclaims
+    // exactly one unpinned cell for the next mandatory admission, not every
+    // unpinned cell. The other two stay resident.
+    assert!(bind(&mut graph, &[[2, 0, 0], [3, 0, 0]]).is_ok());
+    assert_eq!(graph.settle_volume_ray_bricks(VolumeId(1)), 1);
+    assert_eq!(graph.volume_brick_textures(VolumeId(1)), 3);
+    assert!(graph.ray_residency_pressure().used <= budget);
+    // Close the row: every remaining cell goes after queue safety.
+    assert!(graph.remove(viewport).is_ok());
+    assert_eq!(graph.settle_volume_ray_bricks(VolumeId(1)), 3);
+    assert_eq!(graph.volume_brick_textures(VolumeId(1)), 0);
+    assert!(graph.ray_residency_pressure().used <= budget);
+    // Reentry re-uploads two cells into the settled free slots without growth.
+    for index in 2..4 {
+        let key = key_at(1, [index, 0, 0]);
+        assert!(
+            graph
+                .upload_brick(&context, &adapter, key, brick(index))
+                .is_ok()
+        );
+    }
+    assert_eq!(graph.volume_brick_textures(VolumeId(1)), 2);
+    let stats = graph.ray_residency_stats();
+    assert!(stats.peak_used <= budget, "{} > {budget}", stats.peak_used);
+    assert!(graph.ray_residency_pressure().used <= budget);
+    assert!(stats.admissions >= 6 && stats.evictions >= 1 && stats.releases >= 3);
+}
+
+/// F-122, AC6. A ready brick whose atlas cell was released has no
+/// indirection entry, so the bind refuses by name instead of sampling an
+/// absent cell as a real zero voxel. The same rule runs on tiers A and B
+/// because both take the atlas bind path.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_ready_brick_without_a_resident_cell_refuses_the_bind() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain_at(VoiFunction::Linear);
+    let register = |graph: &mut RenderGraph| {
+        graph.register(
+            &context,
+            target(context.device()),
+            source(context.device()),
+            Pass::VolumeRaycast(VolumePass {
+                blend: BlendMode::Composite,
+                voi: params(&chain),
+                axis: RayAxis::Slice,
+                from_far: false,
+            }),
+            StoredRoute::Tabled {
+                first: 0,
+                count: 65_536,
+            },
+        )
+    };
+    let registered = register(&mut graph);
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    let key = key_at(1, [0, 0, 0]);
+    let brick = brick_of([64, 64, 64], vec![7_u8; 64 * 64 * 64 * 2], BrickSample::U16);
+    assert!(graph.upload_brick(&context, &adapter, key, brick).is_ok());
+    let bricks = [VolumeBrick {
+        key,
+        coord: [0, 0, 0],
+    }];
+    let flags = [1u32; 64];
+    let bind = |graph: &mut RenderGraph| {
+        graph.bind_volume_ray(
+            &context,
+            &adapter,
+            viewport,
+            VolumeRaySource {
+                bricks: &bricks,
+                edge: 64,
+                dims: [64, 64, 64],
+                flags: &flags,
+                sampled_limit: ocelli_render::sampled_texture_limit(&adapter),
+                spacing_mm: [1.0, 1.0, 1.0],
+                origin_mm: [0.0, 0.0, 0.0],
+                direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                residency_capacity: 0,
+                depth_mm: None,
+                opacity_reference_step_mm: 1.0,
+            },
+        )
+    };
+    assert!(bind(&mut graph).is_ok());
+    assert!(graph.remove(viewport).is_ok());
+    assert_eq!(graph.settle_volume_ray_bricks(VolumeId(1)), 1);
+    let registered = register(&mut graph);
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    let refused = graph.bind_volume_ray(
+        &context,
+        &adapter,
+        viewport,
+        VolumeRaySource {
+            bricks: &bricks,
+            edge: 64,
+            dims: [64, 64, 64],
+            flags: &flags,
+            sampled_limit: ocelli_render::sampled_texture_limit(&adapter),
+            spacing_mm: [1.0, 1.0, 1.0],
+            origin_mm: [0.0, 0.0, 0.0],
+            direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            residency_capacity: 0,
+            depth_mm: None,
+            opacity_reference_step_mm: 1.0,
+        },
+    );
+    assert_eq!(refused.err(), Some(GraphError::ResourcePressure));
+}
+
+/// F-122 review pass 4. A released atlas cell is handed out once. Two
+/// reclaim cycles must not put two live keys in the same cell, which would
+/// make one brick's bytes overwrite the other's.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn successive_reclaimed_slots_keep_distinct_live_bricks() -> Result<(), String> {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return Ok(());
+    };
+    // The seventeen-cell retiring reserve leaves three cells of a twenty-cell
+    // budget, and the doubling growth admits a two-cell U8 bank.
+    let cell = 2_097_152usize;
+    let mut graph =
+        RenderGraph::new_with_budget(&mut context, 1, wgpu::TextureFormat::Rgba32Float, 20 * cell)
+            .map_err(|error| format!("the graph did not build: {error:?}"))?;
+    let a = key_at(1, [0, 0, 0]);
+    let b = key_at(2, [0, 0, 0]);
+    let c = key_at(3, [0, 0, 0]);
+    let d = key_at(4, [0, 0, 0]);
+    let a_samples = ramp_3x3x3();
+    let b_samples = vec![7u8; 27];
+    let c_samples: Vec<u8> = (0..27u8).map(|value| value.wrapping_add(40)).collect();
+    let d_samples: Vec<u8> = (0..27u8).map(|value| value.wrapping_add(100)).collect();
+    let uploaded =
+        |graph: &mut RenderGraph, key: BrickKey, samples: Vec<u8>| -> Result<(), String> {
+            graph
+                .upload_brick(
+                    &context,
+                    &adapter,
+                    key,
+                    brick_of([3, 3, 3], samples, BrickSample::U8),
+                )
+                .map_err(|(_, error)| format!("the upload of {key:?} refused: {error}"))
+        };
+    uploaded(&mut graph, a, a_samples.clone())?;
+    uploaded(&mut graph, b, b_samples.clone())?;
+    let (a_cell, _) = graph
+        .brick_atlas_cell(&a)
+        .ok_or("the first uploaded brick has no atlas cell")?;
+    let (b_cell, _) = graph
+        .brick_atlas_cell(&b)
+        .ok_or("the second uploaded brick has no atlas cell")?;
+    assert_ne!(a_cell, b_cell, "the first two bricks took distinct cells");
+
+    // Release the first brick and let queue safety make its slot reusable.
+    graph.settle_volume_ray_bricks(VolumeId(1));
+    assert!(
+        graph.brick_atlas_cell(&a).is_none(),
+        "the released first brick kept its cell"
+    );
+    uploaded(&mut graph, c, c_samples.clone())?;
+    let (c_cell, _) = graph
+        .brick_atlas_cell(&c)
+        .ok_or("the third uploaded brick has no atlas cell")?;
+    assert_eq!(c_cell, a_cell, "the reclaim cycle reused the freed cell");
+    assert_eq!(
+        read_resident(&graph, &context, &c, [3, 3, 3], wgpu::TextureFormat::R8Uint),
+        c_samples,
+        "the third brick read back its own bytes"
+    );
+
+    // A second reclaim cycle must not hand the stale cell-zero free entry to
+    // `d` while `c` is live in that cell. The commit consumes the assigned
+    // free slot, so `d` takes the cell `b` left behind.
+    graph.settle_volume_ray_bricks(VolumeId(2));
+    assert!(
+        graph.brick_atlas_cell(&b).is_none(),
+        "the released second brick kept its cell"
+    );
+    uploaded(&mut graph, d, d_samples.clone())?;
+    let (d_cell, _) = graph
+        .brick_atlas_cell(&d)
+        .ok_or("the fourth uploaded brick has no atlas cell")?;
+    assert_ne!(d_cell, c_cell, "two live bricks never share a cell");
+    assert_eq!(
+        d_cell, b_cell,
+        "the second cycle reused the second freed cell"
+    );
+    assert_eq!(
+        read_resident(&graph, &context, &c, [3, 3, 3], wgpu::TextureFormat::R8Uint),
+        c_samples,
+        "the first live brick kept its bytes"
+    );
+    assert_eq!(
+        read_resident(&graph, &context, &d, [3, 3, 3], wgpu::TextureFormat::R8Uint),
+        d_samples,
+        "the second live brick kept its own bytes"
+    );
+    Ok(())
 }

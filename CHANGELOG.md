@@ -6,6 +6,28 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ## Unreleased
 
+### Changed
+
+- The folder viewer adjusts 3D sampling as the level of detail changes.
+  Use **Depth** to move through a section of the volume and **Reset view**
+  to return to the whole volume. The viewer keeps recently used bricks
+  and loads nearby ones ahead of movement within a 256 MiB GPU budget
+  for brick residency.
+- The existing document APIs now use Rust and WebAssembly for TID 1500
+  measurement reports, TID 2010 Key Objects and Secondary Capture.
+  Older files remain readable. New basic reports explicitly identify
+  the root container. Installing these packages from local
+  tarballs no longer brings in `dcmjs` or `adm-zip`.
+- Magnified monochrome stack views reuse the compact sample lookup
+  when several display pixels show the same source pixel.
+
+### Linux preview
+
+- A folder viewer built with the VA-API development libraries can use
+  hardware decoding for supported AVC and HEVC video in MP4 and MPEG-TS.
+  Support depends on the driver and coded dimensions. The Quadro P400
+  test system refused the 64 by 64 HEVC clips.
+
 ## v0.1.1
 
 ### Highlights

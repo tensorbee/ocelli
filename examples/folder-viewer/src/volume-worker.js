@@ -169,7 +169,10 @@
  *   rayFacts   { kind, id, ok, viewport, generation, residencyId,
  *               azimuthDeg, elevationDeg, panXmm, panYmm, zoom, width,
  *               height, residentBricks, totalBricks, millimetresPerPixel,
- *               brickUploads, submissions, lod }
+ *               brickUploads, submissions, budgetBytes, usedBytes,
+ *               peakBytes, hits, misses, speculativeAdmissions,
+ *               speculativeReleases, prefetchCandidates,
+ *               speculativePromotions, lod }
  *                                       residentBricks of totalBricks are
  *                                       the bound prefix of the level 0
  *                                       bricks in view. lod is { state,
@@ -268,7 +271,7 @@ const REQUEST_KEYS = {
   ],
   ray: [
     "kind", "id", "generation", "series", "viewport", "azimuthDeg",
-    "elevationDeg", "panXmm", "panYmm", "zoom",
+    "elevationDeg", "panXmm", "panYmm", "zoom", "depth", "prefetch",
   ],
   "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front", "initialFrontWindow"],
   "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
@@ -321,11 +324,14 @@ const RAY_APPEARANCE_TAGS = { opacity: 0, colour: 1, shade: 2, clip: 3, reset: 4
 /** The worker's own capacity guard, AC23, the same eight the module's
  * per-cell table holds. The ninth cell refuses before any bind. */
 const CAPACITY = 8;
-const RAY_REQUEST_BYTES = 48;
-const RAY_RECORD_BYTES = 108;
+const RAY_REQUEST_BYTES = 64;
+const RAY_RECORD_BYTES = 180;
 // F-120. Bytes 92 to 108 of every ray record are the level readout: state,
 // level, visible bricks and total bricks of that level. State 0 is
 // available. The others name why no level was selected.
+// F-122. Bytes 108 to 180 carry the own-resource trace: budget, used and
+// peak bytes, then the residency hit, miss, speculative-admission,
+// speculative-release, prefetch-candidate and promotion counters.
 const RAY_LOD_AT = 92;
 const RAY_LOD_STATES = ["available", "pyramid-descriptors", "pyramid-refused", "pyramid-budget", "no-view"];
 const queuedRays = Array(CAPACITY).fill(null);
@@ -511,6 +517,8 @@ const REFUSAL_NAMES = new Map([
   [99, "fractional-resize-unpresented"],
   // F-314. VOI LUT not supported on the volume route, PS3.3 C.11.2.
   [100, "voi-lut-sequence"],
+  // F-122. The GPU residency budget cannot admit the complete visible set.
+  [101, "ray-pressure"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -1293,6 +1301,13 @@ function validateRequest(data) {
     request.panXmm = finiteField(data.panXmm, "panXmm");
     request.panYmm = finiteField(data.panYmm, "panYmm");
     request.zoom = finiteField(data.zoom, "zoom");
+    // F-122. The Depth position is optional. A finite value is the band
+    // position and an absent or NaN value is the full volume.
+    if (Number.isFinite(data.depth)) request.depth = data.depth;
+    // F-122. The focused lookahead control. An ordinary request omits it and
+    // keeps prefetch enabled. A false value turns the lookahead off so the
+    // acceptance case can show the mandatory upload it would otherwise save.
+    request.prefetch = data.prefetch === false ? 0 : 1;
     if (data.kind === "solid-camera") {
       request.residencyId = u32Field(data.residencyId, "residencyId");
       request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
@@ -1980,6 +1995,11 @@ function flushRays() {
       rayRequests.setFloat64(at + 24, request.panXmm, true);
       rayRequests.setFloat64(at + 32, request.panYmm, true);
       rayRequests.setFloat64(at + 40, request.zoom, true);
+      // F-122. The Depth position rides bytes 48 to 56. The full-volume reset
+      // writes NaN, which the worker reads as the whole volume. Byte 56 is
+      // the lookahead control, 1 by default, and the record is 64 bytes.
+      rayRequests.setFloat64(at + 48, request.depth ?? Number.NaN, true);
+      rayRequests.setUint32(at + 56, request.prefetch ?? 1, true);
       queuedRays[count] = request;
       rayResidencies[count] = residency;
       count += 1;
@@ -2182,6 +2202,15 @@ function replyRay(request, residency, record, at) {
     millimetresPerPixel: record.getFloat64(at + 68, true),
     brickUploads: readRayCounter(record, at + 76),
     submissions: readRayCounter(record, at + 84),
+    budgetBytes: readRayCounter(record, at + 108),
+    usedBytes: readRayCounter(record, at + 116),
+    peakBytes: readRayCounter(record, at + 124),
+    hits: readRayCounter(record, at + 132),
+    misses: readRayCounter(record, at + 140),
+    speculativeAdmissions: readRayCounter(record, at + 148),
+    speculativeReleases: readRayCounter(record, at + 156),
+    prefetchCandidates: readRayCounter(record, at + 164),
+    speculativePromotions: readRayCounter(record, at + 172),
     lod: readRayLod(record, at),
   });
 }
