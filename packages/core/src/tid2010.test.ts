@@ -257,6 +257,19 @@ describe("Key Object Selection of many images", () => {
     expect(writeKeyObjects(references, { ...report, study: "1..2" })).toBeNull();
   });
 
+  it("returns nothing for a detached buffer or view", () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(readKeyObject(buffer)).toBeNull();
+    expect(readKeyObjects(buffer)).toBeNull();
+    const view = new Uint8Array(new ArrayBuffer(8));
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(readKeyObject(view)).toBeNull();
+    expect(readKeyObjects(view)).toBeNull();
+    expect(readKeyObject(-1 as unknown as ArrayBuffer)).toBeNull();
+    expect(readKeyObjects(-1 as unknown as ArrayBuffer)).toBeNull();
+  });
+
   it("does not read a TID 1500 document", () => {
     const bytes = writeTid1500([lengthItem()], source);
     if (bytes === null) {

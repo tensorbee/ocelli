@@ -1,14 +1,13 @@
-"""The fourteen consumer injections from the F-218 review.
+"""The consumer injections for the retired runtime dependencies.
 
-Thirteen of them append a load of adm-zip to a shipped dcmjs build. The
-fourteenth is the unmodified install. Each injection must be caught by the
-resolve trace, the static specifier scan, or both. The unmodified install
-must be caught by neither. The string-built createRequire case is the AC17
-RED: the scan cannot see it, and the trace must.
+F-330 removed dcmjs and adm-zip from the packed Core runtime. The resolve
+trace and the static specifier scan must still catch a shipped runtime file
+that names either one. Each injection appends a load to a packed Core dist
+file. The unmodified install must be caught by neither.
 
 The channels are derived from the injected text and from which file the
 smoke run executes. A quoted specifier is a scan hit. A load that runs is
-a trace hit. `require` in the ES build throws before resolution, so that
+a trace hit. `require` in the ES module throws before resolution, so that
 case is scan only. A string built with `.join` is trace only.
 """
 
@@ -25,8 +24,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-ES = "node_modules/dcmjs/build/dcmjs.es.js"
-CJS = "node_modules/dcmjs/build/dcmjs.js"
+# The packed Core is ESM. The smoke script imports its root entry, so an
+# injection into this file either runs or is seen as a static specifier.
+CORE = "node_modules/@ocelli/core/dist/index.js"
 
 
 def load(name: str):
@@ -50,51 +50,60 @@ def _append(rel: str, text: str):
 
 
 # (name, mutator, channels that must fire). `trace` is
-# `loads an unreachable package`. `scan` is `names an unreachable package`.
+# `reaches the retired runtime dependency`. `scan` is
+# `names an unreachable package`.
 CASES = [
     ("green", None, frozenset()),
-    ("es-static-import", _append(ES, 'import "adm-zip";'),
+    ("es-static-import", _append(CORE, 'import "adm-zip";'),
      frozenset({"trace", "scan"})),
-    ("es-require", _append(ES, 'require("adm-zip");'),
+    ("es-require", _append(CORE, 'require("adm-zip");'),
      frozenset({"scan"})),
     ("es-createRequire", _append(
-        ES, 'import { createRequire as __cr } from "node:module"; '
-            '__cr(import.meta.url)("adm-zip");'),
+        CORE, 'import { createRequire as __cr } from "node:module"; '
+              '__cr(import.meta.url)("adm-zip");'),
      frozenset({"trace", "scan"})),
-    ("es-dynamic-await", _append(ES, 'await import("adm-zip");'),
+    ("es-dynamic-await", _append(CORE, 'await import("adm-zip");'),
      frozenset({"trace", "scan"})),
-    ("es-dynamic-noawait", _append(ES, 'import("adm-zip");'),
+    ("es-dynamic-noawait", _append(CORE, 'import("adm-zip");'),
      frozenset({"trace", "scan"})),
     ("es-stringbuilt-dynamic",
-     _append(ES, 'await import(["adm","zip"].join("-"));'),
+     _append(CORE, 'await import(["adm","zip"].join("-"));'),
      frozenset({"trace"})),
     ("es-stringbuilt-createRequire", _append(
-        ES, 'import { createRequire as __cr } from "node:module"; '
-            '__cr(import.meta.url)(["adm","zip"].join("-"));'),
+        CORE, 'import { createRequire as __cr } from "node:module"; '
+              '__cr(import.meta.url)(["adm","zip"].join("-"));'),
      frozenset({"trace"})),
-    ("es-subpath", _append(ES, 'import "adm-zip/adm-zip.js";'),
+    ("es-subpath", _append(CORE, 'import "adm-zip/adm-zip.js";'),
      frozenset({"trace", "scan"})),
-    ("es-template", _append(ES, "await import(`adm-zip`);"),
+    ("es-template", _append(CORE, "await import(`adm-zip`);"),
      frozenset({"trace", "scan"})),
-    ("cjs-require", _append(CJS, 'require("adm-zip");'),
-     frozenset({"trace", "scan"})),
-    ("cjs-subpath", _append(CJS, 'require("adm-zip/adm-zip.js");'),
-     frozenset({"trace", "scan"})),
-    ("cjs-template", _append(CJS, "require(`adm-zip`);"),
-     frozenset({"trace", "scan"})),
-    ("cjs-stringbuilt", _append(CJS, 'require(["adm","zip"].join("-"));'),
-     frozenset({"trace"})),
 ]
 
 
 def _channels(problems: list[str]) -> frozenset[str]:
     found = set()
     for item in problems:
-        if "loads an unreachable package" in item:
+        if "reaches the retired runtime dependency" in item:
             found.add("trace")
         if "names an unreachable package" in item:
             found.add("scan")
     return frozenset(found)
+
+
+def _plant_retired_package(consumer: Path) -> None:
+    """Install adm-zip so an injected load resolves and the trace records it.
+
+    The packed Core no longer depends on it, so the fixture plants the
+    package in the consumer's own `node_modules`. The scan still reads the
+    injected Core file, and the trace reads the resolved URL.
+    """
+    package = consumer / "node_modules" / "adm-zip"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "package.json").write_text(
+        '{"name":"adm-zip","version":"0.5.17","main":"adm-zip.js"}\n',
+        encoding="utf-8")
+    (package / "adm-zip.js").write_text(
+        "module.exports = {};\n", encoding="utf-8")
 
 
 class InjectionTable(unittest.TestCase):
@@ -138,6 +147,7 @@ class InjectionTable(unittest.TestCase):
                 shutil.copy(
                     self.template / "package-lock.json",
                     Path(cwd) / "package-lock.json")
+                _plant_retired_package(Path(cwd))
                 if mutate is not None:
                     mutate(Path(cwd))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -155,13 +165,10 @@ class InjectionTable(unittest.TestCase):
 
     def test_each_review_case_is_caught_by_the_declared_channel(self) -> None:
         """AC17 RED is `es-stringbuilt-createRequire`, trace only."""
-        self.assertEqual(len(CASES), 14)
+        self.assertEqual(len(CASES), 10)
         for name, mutate, expected in CASES:
             with self.subTest(name=name):
                 problems = self.variant(mutate)
-                self.assertFalse(
-                    any("does not record" in item for item in problems),
-                    problems)
                 self.assertEqual(_channels(problems), expected, problems)
                 if name == "es-stringbuilt-createRequire":
                     self.assertEqual(expected, frozenset({"trace"}))

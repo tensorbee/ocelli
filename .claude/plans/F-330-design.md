@@ -169,6 +169,27 @@ the actual built module, notices, packed exports, first-call timings
 and viewer workflows again at acceptance. The existing page policy
 refused the compile and adding only the Wasm keyword allowed it.
 
+## Legacy compatibility notes, 2026-12-18
+
+The legacy writer omitted the root content item's Value Type. PS3.3 C.17.2
+requires `CONTAINER` on the root of an SR content tree, so the Rust writer
+emits it. The legacy reader accepts the new bytes. The legacy probe's only
+writer-semantic differences are that attribute on the three single-value
+TID 1500 fixtures, with no reader or old-reader failure.
+
+The legacy document reader accepts a deflated Part 10 stream whose compressed
+stream is not padded to an even length. The document reader keeps that
+behaviour, while the imaging `parse_part10` path remains strict about PS3.5
+A.5's required pad. A deflated document with a named Specific Character Set
+is read as unread groups, matching the legacy reader, rather than refused.
+
+The basic Secondary Capture writer keeps the legacy pixel acceptance, so a
+4096 by 2049 raster round-trips. Only the rendered capture keeps the
+8,388,608-pixel bound. The basic raster is capped at 64 MiB, and the data set
+carries one MiB of headroom so the reader can read back every raster the
+writer accepts. The Part 10 file is capped at 66 MiB before it crosses to
+Wasm, and a writer refuses any output its reader would refuse.
+
 ## Deviations
 
 D-42 scopes the operator's replacement of D10 to Ocelli's three

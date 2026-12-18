@@ -322,6 +322,22 @@ describe("TID 1500 measurement groups", () => {
     expect(writeTid1500Groups([], { ...source, predecessors: [] })).toBeNull();
   });
 
+  it("returns nothing for a null or undefined list instead of throwing", () => {
+    expect(writeTid1500Groups(null as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500Groups(undefined as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500Groups({} as unknown as ContentItem[], source)).toBeNull();
+  });
+
+  it("returns nothing for a detached buffer or view", () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(readTid1500Groups(buffer)).toBeNull();
+    const view = new Uint8Array(new ArrayBuffer(8));
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(readTid1500Groups(view)).toBeNull();
+    expect(readTid1500Groups(-1 as unknown as ArrayBuffer)).toBeNull();
+  });
+
   it("refuses a source it cannot write", () => {
     const group = everyType();
     expect(writeTid1500Groups([group], { ...source, study: "" })).toBeNull();

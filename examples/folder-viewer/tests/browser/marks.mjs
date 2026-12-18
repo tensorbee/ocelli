@@ -281,7 +281,7 @@ export async function observeMarks(url, chromium, downloads, receipt) {
     page.setDefaultTimeout(30000);
     await page.goto(url);
     await openSynthetic(page);
-    const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok && (await window.fetch("/lib/dcmjs.js")).ok);
+    const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok && (await window.fetch("/lib/ocelli-core/generated/document-wasm.js")).ok);
     await page.locator("#tool-rect").click();
     await drag(page, [20, 20], [40, 40]);
     // The left edge, dragged 200 columns to the right.

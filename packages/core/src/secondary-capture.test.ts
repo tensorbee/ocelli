@@ -71,6 +71,134 @@ describe("Secondary Capture", () => {
     ).toBeNull();
   });
 
+  it("refuses a raster above the pixel bound before it crosses to Wasm", () => {
+    // 4096 x 2048 = 8,388,608, exactly MAX_CAPTURE_PIXELS; one more row is
+    // over the bound. The pixel view stays one byte, so the test proves the
+    // shape is refused before any large copy.
+    expect(
+      writeSecondaryCapture({ ...request, columns: 4096, rows: 2048, pixels: new Uint8Array(1) }),
+    ).toBeNull();
+    expect(
+      writeRenderedSecondaryCapture({
+        ...rendered,
+        columns: 4096,
+        rows: 2049,
+        pixels: new Uint8Array(1),
+      }),
+    ).toBeNull();
+  });
+
+  it("writes and reads a 4096 by 2049 basic capture", () => {
+    // The basic capture has no MAX_CAPTURE_PIXELS; the legacy writer accepted
+    // this raster, which is 4096 bytes over the rendered bound.
+    const pixels = new Uint8Array(4096 * 2049);
+    pixels[0] = 1;
+    pixels[pixels.length - 1] = 2;
+    const bytes = writeSecondaryCapture({
+      ...request,
+      columns: 4096,
+      rows: 2049,
+      pixels,
+    });
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const loaded = readSecondaryCapture(bytes);
+    expect(loaded).not.toBeNull();
+    if (loaded === null) {
+      throw new Error("expected pixels");
+    }
+    expect(loaded.columns).toBe(4096);
+    expect(loaded.rows).toBe(2049);
+    expect(loaded.pixels.length).toBe(pixels.length);
+    expect(loaded.pixels[0]).toBe(1);
+    expect(loaded.pixels[pixels.length - 1]).toBe(2);
+  });
+
+  it("writes and reads the 64 MiB basic raster boundary", () => {
+    // 8192 x 8192 is exactly DOCUMENT_BASIC_PIXELS_MAX. The data set adds a
+    // few hundred image-module bytes, so the reader's bound has to carry
+    // that headroom. Before F-330's boundary fix the writer returned bytes
+    // its own reader refused.
+    const pixels = new Uint8Array(8192 * 8192);
+    pixels[0] = 1;
+    pixels[pixels.length - 1] = 2;
+    const bytes = writeSecondaryCapture({
+      ...request,
+      columns: 8192,
+      rows: 8192,
+      pixels,
+    });
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const loaded = readSecondaryCapture(bytes);
+    expect(loaded).not.toBeNull();
+    if (loaded === null) {
+      throw new Error("expected pixels");
+    }
+    expect(loaded.columns).toBe(8192);
+    expect(loaded.rows).toBe(8192);
+    expect(loaded.pixels.length).toBe(pixels.length);
+    expect(loaded.pixels[0]).toBe(1);
+    expect(loaded.pixels[loaded.pixels.length - 1]).toBe(2);
+  });
+
+  it("refuses a raster one row over the ceiling and accepts a valid retry", () => {
+    // 8193 x 8192 = 64 MiB + 8,192 bytes. The shape is valid and the buffer
+    // matches it, so only the raster ceiling can refuse it. The retry proves
+    // the refusal left no state behind.
+    const oversized = new Uint8Array(8193 * 8192);
+    expect(
+      writeSecondaryCapture({
+        ...request,
+        columns: 8193,
+        rows: 8192,
+        pixels: oversized,
+      }),
+    ).toBeNull();
+    const bytes = writeSecondaryCapture(request);
+    expect(bytes).not.toBeNull();
+    const loaded = bytes === null ? null : readSecondaryCapture(bytes);
+    expect(loaded?.pixels).toEqual(request.pixels);
+  });
+
+  it("returns nothing for a detached buffer or view", () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(readSecondaryCapture(buffer)).toBeNull();
+    const view = new Uint8Array(new ArrayBuffer(8));
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(readSecondaryCapture(view)).toBeNull();
+    expect(readSecondaryCapture(-1 as unknown as ArrayBuffer)).toBeNull();
+  });
+
+  it("returns nothing for missing or non-Uint8 pixels instead of throwing", () => {
+    const missing = { ...request } as Record<string, unknown>;
+    delete missing.pixels;
+    expect(writeSecondaryCapture(missing as unknown as SecondaryCaptureRequest)).toBeNull();
+    expect(
+      writeSecondaryCapture({
+        ...request,
+        pixels: new Uint16Array(2) as unknown as Uint8Array,
+      }),
+    ).toBeNull();
+
+    const renderedMissing = { ...rendered, format: "RGB" } as Record<string, unknown>;
+    delete renderedMissing.pixels;
+    expect(
+      writeRenderedSecondaryCapture(renderedMissing as unknown as RenderedSecondaryCapture),
+    ).toBeNull();
+    expect(
+      writeRenderedSecondaryCapture({
+        ...rendered,
+        pixels: new Uint16Array(3) as unknown as Uint8Array,
+      }),
+    ).toBeNull();
+  });
+
   it("reads an odd 3 by 3 ramp back without the even-length pad", () => {
     const ramp = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8]);
     const bytes = writeSecondaryCapture({

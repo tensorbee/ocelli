@@ -24,11 +24,10 @@ function assetsFor(profile) {
     ["/", `${viewer}/src/page.html`],
     ["/more", `${viewer}/src/more.html`],
     ["/use", `${viewer}/src/use.html`],
-    ["/lib/dcmjs.js", "node_modules/dcmjs/build/dcmjs.es.js"],
     ...["decode", "render", "volume"].map(name => [`/${name}-worker.js`, `${viewer}/src/${name}-worker.js`]),
     ...["viewer-select", "rendered-capture"].map(name => [`/lib/${name}.js`, `${viewer}/dist/${name}.js`]),
     ...["index", "dicomweb-viewer", "conformance", "conformance.generated", "bulk", "commands",
-      "ocelli-error", "options", "generated",
+      "ocelli-error", "options", "generated", "document-codec", "generated/document-wasm",
     ].map(name => [`/lib/ocelli-core/${name}.js`, `packages/core/dist/${name}.js`]),
   ];
   const packages = [["ocelli-wasm", "pkg"], ["ocelli-wasm-decode", "pkg-decode"],

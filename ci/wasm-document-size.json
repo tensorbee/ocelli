@@ -1,0 +1,9 @@
+{
+  "bytes": 1014485,
+  "gzip_bytes": 486587,
+  "gzip_level": 9,
+  "tolerance": 0.05,
+  "artifact_sha256": "a739d0204c296e33928e69297a85c48fbcff77cd2925b4405bc77811fcf15499",
+  "note": "Recorded measurement, not a guess. Re-baselined with --accept-document-size and --cause. The document module is embedded in @ocelli/core, so this record is separate from the render, decode, video, mpeg2 and volume budgets. Measured on Linux x86_64 at the tree this record was written from, wasm-pack 0.15.0, rustc 1.97.1, wasm-opt 125, with --no-default-features --features document-worker.",
+  "cause": "F-330 review D1: basic raster ceiling and reader headroom constants changed the document module"
+}

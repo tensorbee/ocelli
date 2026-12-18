@@ -11,31 +11,52 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use sha2::{Digest, Sha256};
 
-/// The per-page policy cache. Keyed by the page constant itself.
-static POLICY_CACHE: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
+/// The per-page policy cache. Keyed by the page constant and whether the
+/// page may compile Wasm.
+static POLICY_CACHE: OnceLock<Mutex<HashMap<(&'static str, bool), &'static str>>> = OnceLock::new();
 
-/// The policy for one embedded page constant.
+/// The policy for one embedded help page constant. It never allows Wasm
+/// compilation.
 ///
 /// The same page always yields the same policy, and after the first call the
 /// cached value is returned, so repeated calls for one page never recompute.
 pub(crate) fn page_policy(page: &'static str) -> &'static str {
+    policy_for(page, false)
+}
+
+/// The policy for the one page that calls the document codec.
+///
+/// F-330 embeds a document module in Core and instantiates it from the
+/// viewer page, so that page needs `'wasm-unsafe-eval'` in its `script-src`.
+/// The help pages stay strict. The script hashes and the worker policies are
+/// unchanged.
+pub(crate) fn document_page_policy(page: &'static str) -> &'static str {
+    policy_for(page, true)
+}
+
+fn policy_for(page: &'static str, allow_wasm: bool) -> &'static str {
     let cache = POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(&policy) = cache.get(page) {
+    if let Some(&policy) = cache.get(&(page, allow_wasm)) {
         return policy;
     }
-    let policy: &'static str = Box::leak(configured_main_policy(page, &[]).into_boxed_str());
-    cache.insert(page, policy);
+    let policy: &'static str =
+        Box::leak(configured_main_policy(page, &[], allow_wasm).into_boxed_str());
+    cache.insert((page, allow_wasm), policy);
     policy
 }
 
 /// Builds the per-page policy for the page with the given already validated
 /// origins appended to connect-src. The caller must validate the origins.
-/// The empty-origin form is what page_policy caches.
-pub(crate) fn configured_main_policy(page: &str, origins: &[String]) -> String {
+/// The empty-origin form is what `policy_for` caches. `allow_wasm` adds
+/// `'wasm-unsafe-eval'` to `script-src` for the document page only.
+pub(crate) fn configured_main_policy(page: &str, origins: &[String], allow_wasm: bool) -> String {
     let (scripts, styles) = collect_inline_bodies(page);
     let mut policy = String::from("default-src 'none'");
     policy.push_str("; script-src 'self'");
+    if allow_wasm {
+        policy.push_str(" 'wasm-unsafe-eval'");
+    }
     for script in &scripts {
         push_hash(&mut policy, script);
     }
@@ -326,14 +347,34 @@ mod tests {
     fn an_empty_origin_list_preserves_the_existing_policy_bytes() {
         // The cached default for COMBINED is the unchanged self-only shape.
         let cached = page_policy(COMBINED);
-        let configured = configured_main_policy(COMBINED, &[]);
+        let configured = configured_main_policy(COMBINED, &[], false);
         assert_eq!(configured, cached);
+    }
+
+    #[test]
+    fn the_document_page_allows_wasm_and_the_help_page_does_not() {
+        let document = document_page_policy(COMBINED);
+        let help = page_policy(COMBINED);
+        assert!(document.contains("'wasm-unsafe-eval'"));
+        assert!(!help.contains("wasm-unsafe-eval"));
+        // The document page's hashes and every other directive are the same
+        // as the help page's; only the Wasm keyword is added.
+        assert_eq!(
+            directive(document, "script-src").replace(" 'wasm-unsafe-eval'", ""),
+            directive(help, "script-src")
+        );
+        let configured = configured_main_policy(
+            COMBINED,
+            &[String::from("https://studies.example:8443")],
+            true,
+        );
+        assert!(configured.contains("'wasm-unsafe-eval'"));
     }
 
     #[test]
     fn a_configured_origin_changes_only_connect_src_and_keeps_the_page_hashes() {
         let origins = vec![String::from("https://studies.example:8443")];
-        let configured = configured_main_policy(COMBINED, &origins);
+        let configured = configured_main_policy(COMBINED, &origins, false);
         // Every other directive is byte-identical to the cached page policy.
         for name in [
             "default-src",
@@ -373,6 +414,7 @@ mod tests {
                 String::from("https://studies.example:8443"),
                 String::from("http://studies.example:9000"),
             ],
+            false,
         );
         // The helper accepted both origins, in order.
         assert_eq!(

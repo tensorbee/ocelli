@@ -17,6 +17,7 @@
 mod conformance;
 mod dicomweb;
 mod display_aspect;
+pub mod documents;
 mod frame_geometry;
 mod frame_index;
 mod frame_open;
@@ -64,6 +65,13 @@ pub use dicomweb::{
 };
 pub use display_aspect::{
     DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,
+};
+pub use documents::{
+    CaptureSource, Concept, ContentItem, DocumentReference, KeyObjectDocument, KeyObjectRequest,
+    KeyObjects, KeyReference, RenderedSecondaryCapture, ReportSource, SecondaryCaptureRequest,
+    StudyIdentity, TidGroups, TidSource, dicom_uid, read_key_object, read_key_objects,
+    read_secondary_capture, read_tid1500, read_tid1500_groups, write_key_object, write_key_objects,
+    write_rendered_secondary_capture, write_secondary_capture, write_tid1500, write_tid1500_groups,
 };
 pub use frame_geometry::{
     FrameGeometry, FrameGeometryError, FrameGeometrySources, SpacingEvidence, SpacingRelationship,

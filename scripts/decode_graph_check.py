@@ -68,9 +68,15 @@ VOLUME_FEATURES = {
 # feature adds is the direct edge from `ocelli-wasm`, which the depth-1
 # walk beside the graph check asserts.
 VOLUME_ALLOWED = {"ocelli-volume", "ocelli-seg"}
-# F-259. Both lazy module graphs resolve this parser and boundary set.
-# Neither route enables the codec registry or renderer.
-DICOM_READER_FEATURES = ("conformance-worker", "waveform-worker")
+# F-259. The lazy module graphs resolve this parser and boundary set.
+# F-330 adds the document worker, which is the parser plus the JSON and
+# content-tree types and nothing else. Its exact feature set is checked
+# below, and its resolved graph is bounded by the same allowed set.
+DICOM_READER_FEATURES = ("conformance-worker", "waveform-worker",
+                         "document-worker")
+DOCUMENT_WORKER_FEATURES = {
+    "dep:ocelli-dicom", "dep:serde", "dep:serde_json",
+}
 WORKER_FEATURES = (
     "video-worker", "decode-worker", "mpeg2-worker", "volume-worker",
     *DICOM_READER_FEATURES,
@@ -276,7 +282,13 @@ def check_features(manifest: dict) -> list[str]:
         problems.append(
             "mpeg2-worker must enable video-worker and nothing else")
     for name in DICOM_READER_FEATURES:
-        if features.get(name) != ["dep:ocelli-dicom"]:
+        if name == "document-worker":
+            if set(features.get(name) or []) != DOCUMENT_WORKER_FEATURES:
+                problems.append(
+                    "document-worker must enable exactly the document "
+                    "codec edges ocelli-dicom, serde and serde_json, and "
+                    "nothing else")
+        elif features.get(name) != ["dep:ocelli-dicom"]:
             problems.append(f"{name} must enable only ocelli-dicom")
     # Owned worker features have exact sets above. Other features cannot
     # activate them or their codec and parser directly. This includes weak

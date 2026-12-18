@@ -11,7 +11,8 @@
  * - The SVG annotation drawing layer
  * - Tool interaction state machines
  * - Framework bindings, DICOMweb fetch and authentication
- * - ONNX and SAM-backed AI tools, and the dcmjs bridge for TID 1500
+ * - ONNX and SAM-backed AI tools, and the Rust document codec for TID 1500,
+ *   TID 2010 and Secondary Capture
  *
  * What does NOT live here: anything a pixel touches.
  *

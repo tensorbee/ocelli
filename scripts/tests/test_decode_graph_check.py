@@ -75,14 +75,49 @@ class Mpeg2WorkerFeatureSet(unittest.TestCase):
 
 
 class LazyDicomReaders(unittest.TestCase):
-    def test_parser_is_owned_by_the_two_named_features(self):
+    """The parser-only routes and F-330's document worker.
+
+    The two lazy reader routes name only `dep:ocelli-dicom`. The document
+    worker is the same parser ownership plus the JSON and content-tree
+    types, so its exact edge set is pinned and every missing or extra edge
+    is refused. The graph checks below still bound all three routes to the
+    parser-only allowed set, with no codec or renderer.
+    """
+
+    def test_parser_is_owned_by_the_named_features(self):
         manifest = d.load(d.WASM_CRATE)
-        for worker in d.DICOM_READER_FEATURES:
-            self.assertEqual(manifest["features"][worker], ["dep:ocelli-dicom"])
+        for worker in ("conformance-worker", "waveform-worker"):
+            with self.subTest(worker=worker):
+                self.assertEqual(manifest["features"][worker],
+                                 ["dep:ocelli-dicom"])
+        self.assertEqual(set(manifest["features"]["document-worker"] or []),
+                         d.DOCUMENT_WORKER_FEATURES)
         self.assertEqual(d.check_features(manifest), [])
 
+    def test_document_worker_exact_edges_are_enforced(self):
+        message = ("document-worker must enable exactly the document "
+                   "codec edges ocelli-dicom, serde and serde_json, and "
+                   "nothing else")
+        for missing in ("dep:ocelli-dicom", "dep:serde", "dep:serde_json"):
+            with self.subTest(missing=missing):
+                manifest = d.load(d.WASM_CRATE)
+                manifest["features"]["document-worker"] = [
+                    edge for edge in d.DOCUMENT_WORKER_FEATURES
+                    if edge != missing]
+                self.assertIn(message, d.check_features(manifest))
+        for extra in ("dep:ocelli-codec", "dep:ocelli-pixel", "dep:wgpu",
+                      "render-worker", "video-worker"):
+            with self.subTest(extra=extra):
+                manifest = d.load(d.WASM_CRATE)
+                manifest["features"]["document-worker"] = sorted(
+                    d.DOCUMENT_WORKER_FEATURES | {extra})
+                self.assertIn(message, d.check_features(manifest))
+        manifest = d.load(d.WASM_CRATE)
+        del manifest["features"]["document-worker"]
+        self.assertIn(message, d.check_features(manifest))
+
     def test_renderer_or_alternate_entry_is_refused(self):
-        for worker in d.DICOM_READER_FEATURES:
+        for worker in ("conformance-worker", "waveform-worker"):
             with self.subTest(worker=worker):
                 manifest = d.load(d.WASM_CRATE)
                 manifest["features"][worker].append("render-worker")
@@ -91,6 +126,17 @@ class LazyDicomReaders(unittest.TestCase):
                               d.check_features(manifest))
                 self.assertIn(f"feature extras enables {worker} from outside its route",
                               d.check_features(manifest))
+        manifest = d.load(d.WASM_CRATE)
+        manifest["features"]["document-worker"].append("render-worker")
+        manifest["features"]["extras"] = ["document-worker"]
+        problems = d.check_features(manifest)
+        self.assertIn(
+            "document-worker must enable exactly the document codec edges "
+            "ocelli-dicom, serde and serde_json, and nothing else",
+            problems)
+        self.assertIn(
+            "feature extras enables document-worker from outside its route",
+            problems)
 
     def test_reader_graph_has_parser_and_no_codec_or_renderer(self):
         graph = "ocelli-wasm v0.1.0\nocelli-dicom v0.1.0\n"

@@ -17,16 +17,22 @@
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "NOTICE",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_LICENSES",
+    "THIRD_PARTY_NOTICES"
   ],
   "scripts": {
+    "generate": "node ../../scripts/document_wasm.mjs",
+    "prebuild": "npm run generate",
+    "prepack": "npm run build",
     "build": "rm -rf dist tsconfig.tsbuildinfo && tsc --build",
-    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+    "clean": "rm -rf dist tsconfig.tsbuildinfo THIRD_PARTY_LICENSES THIRD_PARTY_NOTICES"
   },
   "publishConfig": {
     "access": "public"
   },
-  "dependencies": {
+  "dependencies": {},
+  "devDependencies": {
     "dcmjs": "0.52.2"
   },
   "peerDependencies": {

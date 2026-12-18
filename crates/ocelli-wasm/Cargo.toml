@@ -157,6 +157,11 @@ video-worker = [
 # code 3 and a message that names the MPEG-2 module, so pkg-video keeps its
 # recorded bytes.
 mpeg2-worker = ["video-worker"]
+# F-330. The document module is the seventh module, loaded only when a
+# document operation runs and built by `bin/ocelli.sh wasm-document`. It is
+# the parser and the document codec alone: no renderer, no codec, no pixel
+# pipeline. The named user is `scripts/document_wasm.mjs`.
+document-worker = ["dep:ocelli-dicom", "dep:serde", "dep:serde_json"]
 # F-202. The decode-worker entries are the approved exact set: the three
 # optional edges above plus the codec image forward, nothing else.
 decode-worker = [
