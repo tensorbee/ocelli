@@ -239,6 +239,69 @@ impl VolumeRayCamera {
         }
     }
 
+    /// Re-express this camera in level `k`'s voxel index space, F-121.
+    ///
+    /// The level `k` index is F-119's half-voxel map inverted,
+    /// `c = (u + 0.5) * dims_k / dims_0 - 0.5`, so the camera's physical
+    /// centre, view box, pixel size and ray diameter are unchanged and the
+    /// same rays walk the coarse grid. `origin_mm` is the level's voxel-zero
+    /// patient centre, which `Volume::level_voxel_to_level0` maps from index
+    /// zero. `None` when a dimension is zero or a mapped control is not
+    /// finite.
+    #[must_use]
+    pub fn at_level(&self, dims: [u32; 3], spacing: [f64; 3], origin_mm: [f64; 3]) -> Option<Self> {
+        let source = [self.first_voxel.x, self.first_voxel.y, self.first_voxel.z];
+        let mut first = [0.0_f64; 3];
+        let mut column_step = [0.0_f64; 3];
+        let mut row_step = [0.0_f64; 3];
+        let mut direction_per_mm = [0.0_f64; 3];
+        for axis in 0..3 {
+            let full_dim = f64::from(*self.geometry.dims.get(axis)?);
+            let level_dim = f64::from(*dims.get(axis)?);
+            if full_dim == 0.0 || level_dim == 0.0 {
+                return None;
+            }
+            let ratio = level_dim / full_dim;
+            *first.get_mut(axis)? = (source.get(axis).copied()? + 0.5) * ratio - 0.5;
+            *column_step.get_mut(axis)? = self.column_step.get(axis).copied()? * ratio;
+            *row_step.get_mut(axis)? = self.row_step.get(axis).copied()? * ratio;
+            *direction_per_mm.get_mut(axis)? = self.direction_per_mm.get(axis).copied()? * ratio;
+        }
+        if !first
+            .iter()
+            .chain(&column_step)
+            .chain(&row_step)
+            .chain(&direction_per_mm)
+            .all(|value| value.is_finite())
+            || !spacing
+                .iter()
+                .all(|value| value.is_finite() && *value > 0.0)
+            || !origin_mm.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let [x, y, z] = first;
+        Some(Self {
+            centre_world: self.centre_world,
+            patient_axes: self.patient_axes,
+            millimetres_per_pixel: self.millimetres_per_pixel,
+            extent: self.extent,
+            first_voxel: Pt::new(x, y, z),
+            column_step,
+            row_step,
+            direction_per_mm,
+            geometry: RayGeometry {
+                dims,
+                spacing_mm: spacing.map(f32_from_f64),
+                origin_mm,
+                direction: self.geometry.direction,
+            },
+            diameter_mm: self.diameter_mm,
+            light_in_volume: self.light_in_volume,
+            pan_mm: self.pan_mm,
+        })
+    }
+
     /// Fit an opaque patient-space surface with the same orbit, pan and
     /// zoom as this cell. Its stable bounds determine its own fit and depth.
     ///

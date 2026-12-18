@@ -174,13 +174,20 @@ level's own grid, and level 0 still goes through `cut_ready_brick`.
 `Volume::level_voxel_to_level0` maps a level voxel centre to level 0
 coordinates as `(c + 0.5) * D0 / Dk - 0.5` on each axis, and returns its
 input unchanged on an axis whose dimension equals level 0's. A level 1
-voxel 0 sits at level 0 index 0.5. Nothing outside this crate calls these
-yet. The F-120 selector shares the mapping through `level_centre`. An F32 coarser level leaves NaN and both
+voxel 0 sits at level 0 index 0.5. The F-120 selector shares the mapping
+through `level_centre`. The F-121 ray worker calls `cut_level_brick`,
+`brick_grid_at` and `level_voxel_to_level0` for the selected level's bricks,
+grid, spacing and voxel-zero patient origin. An F32 coarser level leaves NaN and both
 infinities out of each mean and divides by the overlap weight of the retained
 finite samples. A box with no retained finite sample is written as the NaN `0x7fc0_0000`,
 and a mean that narrows to negative zero is written as positive zero.
 `level_voxel_to_level0` takes no mean, so a non-finite centre follows IEEE
-arithmetic. Opacity correction is F-121.
+arithmetic. Opacity correction is F-121's ray, described in
+[render-graph.md](render-graph.md#volume-ray).
+`Volume::ray_scratch_capacities` returns level 0's step count and the
+graph's brick slot cap, so the F-121 worker reserves both per-request
+scratch vectors once at row registration and a coarse-to-finer zoom
+refills them without growing either.
 
 Spacing on the new entry is level 0 spacing times level 0's dimension
 divided by the child dimension, on each axis. The ratio is baked at append
@@ -202,7 +209,28 @@ level 0 slice set. `Volume::pyramid_bytes` reports what `generate_pyramid`
 would add, from the same level dimensions and stop rule. The volume worker
 measures it once when it builds the residency, generates the pyramid on the
 residency's first ray, inside its residency budget, and reports the
-selected level. Renderers still upload level 0 only.
+selected level. `RenderGraph::sync_volume` uploads level 0 only. The ray
+worker uploads a selected level's bricks through `cut_level_brick` when
+that level is drawn.
+
+### Adaptive level drawing, F-121
+
+The ray draws the level `Volume::select_level` chooses, not level 0. The
+worker feeds that level's brick keys, dimensions, spacing and voxel-zero
+patient origin to `bind_volume_ray`, and re-expresses the level-0 camera in
+that level's index space by inverting the half-voxel map,
+`c = (u + 0.5) * Dk / D0 - 0.5`. The camera's patient centre, device pixel
+size, view box and ray diameter do not move, so level selection stays a pure
+function of the same physical view. The shader's gradient differentials use
+the drawn level's spacing. The composite corrects each segment against
+level 0's minimum spacing, never against the drawn level's own minimum, so
+adjacent levels keep the same apparent opacity. The first ray bind reserves
+the residency row up to level 0's longest axis, capped at the device
+`max_texture_dimension_2d`, so a coarse first draw leaves room for a finer
+level. A later bind above that capacity refuses before uploading. A
+progressive volume without generated levels reports its readout as
+unavailable and keeps level 0. An incomplete volume cannot generate a
+pyramid, so no coarse key is bound against level-zero dimensions.
 
 ## View selection
 

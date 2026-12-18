@@ -1722,9 +1722,26 @@ struct VolumeWorker {
     /// so no frame allocates.
     #[cfg(target_arch = "wasm32")]
     ray_keys: [Vec<ocelli_cache::BrickKey>; 3],
+    /// F-121. The residency flags and brick descriptors for the ray being
+    /// prepared. Both keep their capacity across requests, so a bind refills
+    /// the worker's scratch instead of allocating per ray.
+    #[cfg(target_arch = "wasm32")]
+    ray_scratch: RayScratch,
     /// F-120. The level readout of the last prepared ray request.
     #[cfg(target_arch = "wasm32")]
     ray_lod: lod::LodReadout,
+}
+
+/// F-121. The per-request ray scratch the bind fills and the restore
+/// recomputes.
+///
+/// `Volume::ray_scratch_capacities` sizes both vectors once at row
+/// registration, so a coarse-to-finer zoom never grows them.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub(crate) struct RayScratch {
+    pub(crate) flags: Vec<u32>,
+    pub(crate) bricks: Vec<ocelli_render::VolumeBrick>,
 }
 
 /// One MPR cell's state: the residency it draws from, its orientation
@@ -1829,6 +1846,8 @@ impl VolumeWorker {
             gpu_canvases: (0..CAPACITY).map(|_| None).collect(),
             #[cfg(target_arch = "wasm32")]
             ray_keys: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            ray_scratch: RayScratch::default(),
             #[cfg(target_arch = "wasm32")]
             ray_lod: lod::LodReadout::Unavailable(lod::LodUnavailable::View),
         }

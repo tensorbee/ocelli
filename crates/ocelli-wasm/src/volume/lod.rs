@@ -89,6 +89,19 @@ pub(super) enum LodReadout {
     Unavailable(LodUnavailable),
 }
 
+/// F-121. The level the ray draws for this readout.
+///
+/// An available readout draws the level it selected. An unavailable one
+/// draws level 0, which is the pre-F-121 binding and the progressive-volume
+/// fallback: `generate_pyramid` refuses an incomplete volume, so a volume
+/// without coarse levels never reaches an available readout.
+pub(super) fn binding_level(readout: LodReadout) -> u32 {
+    match readout {
+        LodReadout::Available { level, .. } => level,
+        LodReadout::Unavailable(_) => 0,
+    }
+}
+
 impl LodReadout {
     /// The four reply words: state, level, visible and total. State 0 is
     /// available. 1 to 4 are `pyramid-descriptors`, `pyramid-refused`,
@@ -290,6 +303,24 @@ mod tests {
         assert_eq!(
             plan_binding(2, held(3, 9), true, SLOTS).map(|plan| plan.resident),
             Ok(2)
+        );
+    }
+
+    #[test]
+    fn an_available_readout_draws_its_level_and_an_unavailable_one_level_zero() {
+        let available = LodReadout::Available {
+            level: 2,
+            visible: 3,
+            total: 4,
+        };
+        assert_eq!(binding_level(available), 2);
+        assert_eq!(
+            binding_level(LodReadout::Unavailable(LodUnavailable::Refused)),
+            0
+        );
+        assert_eq!(
+            binding_level(LodReadout::Unavailable(LodUnavailable::Budget)),
+            0
         );
     }
 

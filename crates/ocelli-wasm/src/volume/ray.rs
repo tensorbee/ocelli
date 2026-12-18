@@ -17,11 +17,11 @@ use crate::canvas::{
 };
 use crate::surface_state::{MovePlan, SurfaceRow};
 
-use super::lod::{BindingPlan, LodReadout, LodUnavailable, plan_binding};
+use super::lod::{BindingPlan, LodReadout, LodUnavailable, binding_level, plan_binding};
 use super::ray_appearance::RayAppearance;
 use super::{
-    CAPACITY, LutChain, Residency, VolumeRefusal, VolumeWorker, chain_of, glue, graph_refusal,
-    tick_presented, with_worker,
+    CAPACITY, LutChain, RayScratch, Residency, VolumeRefusal, VolumeWorker, chain_of, glue,
+    graph_refusal, tick_presented, with_worker,
 };
 
 const REQUEST_BYTES: usize = 48;
@@ -35,6 +35,9 @@ const APPEARANCE_REPLY_BYTES: usize = 360;
 pub(super) struct AppliedRay {
     request: [f64; 5],
     camera: VolumeRayCamera,
+    /// F-121. The level the held binding draws, so a refused camera change
+    /// restores that level's keys and camera.
+    level: u32,
     resident: u32,
     total: u32,
     brick_uploads: u64,
@@ -82,6 +85,8 @@ struct RayCandidate {
     row: ViewportId,
     request: [f64; 5],
     camera: VolumeRayCamera,
+    /// F-121. The level this candidate draws.
+    level: u32,
     previous: Option<AppliedRay>,
     resident: u32,
     total: u32,
@@ -303,7 +308,7 @@ impl VolumeWorker {
         if rebind {
             let [next, _, _] = &mut self.ray_keys;
             let staged = (|| {
-                visible_keys(residency, &held.camera, footprint, next)?;
+                visible_keys(residency, &held.camera, held.level, footprint, next)?;
                 let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
                 let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
                     Ok(graph.volume_ray_brick_slots())
@@ -312,7 +317,7 @@ impl VolumeWorker {
                 next.truncate(
                     usize::try_from(fitted.resident).map_err(|_| VolumeRefusal::RayCapacity)?,
                 );
-                stage_ready_bricks(viewport, residency, next)?;
+                stage_ready_bricks(viewport, residency, held.level, next, &mut self.ray_scratch)?;
                 Ok(fitted)
             })();
             match staged {
@@ -356,6 +361,7 @@ impl VolumeWorker {
                         true,
                         previous.footprint(),
                         &mut self.ray_keys,
+                        &mut self.ray_scratch,
                     );
                 }
                 if (staged || rebind) && !glue::device_lost() {
@@ -428,11 +434,13 @@ impl VolumeWorker {
         let [_, _, level_keys] = &mut keys;
         self.ray_lod =
             self.level_readout(u64::from(handle), &camera.view_box(), footprint, level_keys);
+        let level = binding_level(self.ray_lod);
         let staged = self.stage_prepared_ray(
             handle,
             viewport,
             controls,
             camera,
+            level,
             advance_bricks,
             &mut keys,
         );
@@ -485,12 +493,17 @@ impl VolumeWorker {
         .map_err(|_| VolumeRefusal::RayCamera)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "F-120 and F-121 add the worker's selection buffers and level beside the request, camera and progressive flag"
+    )]
     fn stage_prepared_ray(
         &mut self,
         handle: u32,
         viewport: u32,
         controls: [f64; 5],
         camera: VolumeRayCamera,
+        level: u32,
         advance_bricks: bool,
         keys: &mut [Vec<BrickKey>; 3],
     ) -> Result<RayCandidate, VolumeRefusal> {
@@ -512,6 +525,23 @@ impl VolumeWorker {
             let window = cell.window.as_ref().ok_or(VolumeRefusal::Window)?;
             let chain = chain_of(&residency.modality, residency.photometric, window)?;
             open_row(viewport, residency, &chain)?;
+            // F-121. Pre-size the per-request scratch at row registration:
+            // level 0's step count and the graph's brick slot cap. A
+            // coarse-to-finer zoom then refills both vectors without
+            // growing them on the request path.
+            let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
+                Ok(graph.volume_ray_brick_slots())
+            })?;
+            let (steps, bricks) = residency
+                .volume
+                .ray_scratch_capacities(slots)
+                .map_err(VolumeRefusal::Volume)?;
+            self.ray_scratch
+                .flags
+                .reserve(steps.saturating_sub(self.ray_scratch.flags.len()));
+            self.ray_scratch
+                .bricks
+                .reserve(bricks.saturating_sub(self.ray_scratch.bricks.len()));
         }
         let footprint = cell.ray_appearance.footprint();
         let prepared = stage_ray(
@@ -520,10 +550,12 @@ impl VolumeWorker {
             residency,
             request,
             camera,
+            level,
             previous,
             advance_bricks,
             footprint,
             keys,
+            &mut self.ray_scratch,
         )
         .and_then(|mut candidate| {
             if previous.is_none() {
@@ -571,6 +603,7 @@ impl VolumeWorker {
                         .find(|residency| residency.id == u64::from(ray.handle))
                     {
                         let mut keys = core::mem::take(&mut self.ray_keys);
+                        let mut scratch = core::mem::take(&mut self.ray_scratch);
                         restore_binding(
                             ray.viewport,
                             residency,
@@ -578,8 +611,10 @@ impl VolumeWorker {
                             ray.rebound,
                             ray.footprint,
                             &mut keys,
+                            &mut scratch,
                         );
                         self.ray_keys = keys;
+                        self.ray_scratch = scratch;
                     }
                 } else {
                     let _ = volume_drop_ray_row_in_frame(ray.viewport);
@@ -619,6 +654,19 @@ impl VolumeWorker {
             zoom,
         )
         .map_err(|_| VolumeRefusal::RayCamera)?;
+        // F-121. The held binding's geometry is the drawn level's, so the
+        // preflight camera has to be expressed in that level's index space.
+        let level = self
+            .cell_index(viewport)
+            .ok()
+            .and_then(|index| self.cells.get(index))
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.ray)
+            .map_or(0, |ray| ray.level);
+        let (geometry, origin_mm, _) = level_geometry(&residency.volume, level)?;
+        let camera = camera
+            .at_level(geometry.dims, geometry.spacing, origin_mm)
+            .ok_or(VolumeRefusal::RayCamera)?;
         with_volume_named_row(viewport, SurfaceRow::Ray, |graph, _ctx, _adapter, row| {
             if graph.volume_ray_camera_fits(row, &camera, target) {
                 Ok(())
@@ -748,8 +796,17 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
     volume_register_ray_row(viewport, VolumeId(residency.id), pass, route)
 }
 
-/// F-120. The level 0 bricks the camera's ray hull meets, in brick index
-/// order, intersected with the ready bricks.
+/// F-120 and F-121. The `level` bricks the camera's ray hull meets, in
+/// brick index order, intersected with the ready bricks.
+///
+/// The view box is in patient millimetres, so it is the same physical view
+/// at every level. `select_bricks` maps the coarse cells through
+/// `level_voxel_to_level0` and adds the level's own gradient margin, so a
+/// coarse key never carries level-zero dimensions.
+///
+/// A progressive volume keeps level 0: `generate_pyramid` refuses an
+/// incomplete volume, so `binding_level` returns 0 for an unavailable
+/// readout and the level-zero ready list stays the one intersected.
 ///
 /// An empty selection is a camera that sees none of the volume. It binds
 /// the first ready brick instead, which no ray reaches, so the row stays
@@ -757,6 +814,7 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
 fn visible_keys(
     residency: &Residency,
     camera: &VolumeRayCamera,
+    level: u32,
     footprint: Footprint,
     keys: &mut Vec<BrickKey>,
 ) -> Result<(), VolumeRefusal> {
@@ -764,13 +822,13 @@ fn visible_keys(
     volume
         .select_bricks(
             &camera.view_box(),
-            0,
+            level,
             footprint,
             VolumeId(residency.id),
             keys,
         )
         .map_err(|_| VolumeRefusal::RayCamera)?;
-    if !volume.is_complete() {
+    if level == 0 && !volume.is_complete() {
         let ready = volume.ready_bricks();
         keys.retain(|key| ready.contains(&key.brick));
     }
@@ -790,54 +848,94 @@ fn visible_keys(
         };
         keys.push(BrickKey {
             volume: VolumeId(residency.id),
-            level: 0,
+            level,
             brick: first,
         });
     }
     Ok(())
 }
 
-/// Upload any missing texture of `keys` and bind exactly those bricks.
+/// F-121. A level's dimensions, spacing, patient origin and level-zero
+/// minimum spacing, from the registered level geometry.
+fn level_geometry(
+    volume: &ocelli_volume::Volume,
+    level: u32,
+) -> Result<(ocelli_volume::Level, [f64; 3], f32), VolumeRefusal> {
+    let stored = *volume.level(level).map_err(VolumeRefusal::Volume)?;
+    let origin_index = volume
+        .level_voxel_to_level0(level, [0.0, 0.0, 0.0])
+        .map_err(VolumeRefusal::Volume)?;
+    let origin = volume.voxel_world(origin_index);
+    let reference = volume
+        .level(0)
+        .map_err(VolumeRefusal::Volume)?
+        .spacing
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    Ok((
+        stored,
+        [origin.x, origin.y, origin.z],
+        f32_from_f64(reference),
+    ))
+}
+
+/// Upload any missing texture of `keys` and bind exactly those bricks at
+/// `level`, with that level's geometry and the level-zero opacity reference.
 fn stage_ready_bricks(
     viewport: u32,
     residency: &Residency,
+    level: u32,
     keys: &[BrickKey],
+    scratch: &mut RayScratch,
 ) -> Result<(), VolumeRefusal> {
     let volume = &residency.volume;
+    let (geometry, origin_mm, reference) = level_geometry(volume, level)?;
+    let full = volume.level(0).map_err(VolumeRefusal::Volume)?;
+    let residency_capacity = full.dims.iter().copied().max().unwrap_or(0);
+    let requested = geometry.dims.iter().copied().max().unwrap_or(0);
+    let steps = geometry.dims[2];
     with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, id| {
+        graph
+            .volume_ray_capacity_fits(ctx, id, requested, steps, residency_capacity)
+            .map_err(graph_refusal)?;
         for key in keys {
             if graph.brick_texture(key).is_none() {
                 let brick = volume
-                    .cut_ready_brick(key.brick)
+                    .cut_level_brick(level, key.brick)
                     .map_err(VolumeRefusal::Volume)?;
                 graph
                     .upload_brick(ctx, adapter, *key, brick)
                     .map_err(|(_, error)| graph_refusal(error))?;
             }
         }
-        let bricks: Vec<_> = keys
-            .iter()
-            .map(|key| VolumeBrick {
-                key,
-                coord: key.brick,
-            })
-            .collect();
-        let flags =
-            vec![0; usize::try_from(volume.dims[2]).map_err(|_| VolumeRefusal::RayCapacity)?];
+        scratch.bricks.clear();
+        scratch.bricks.extend(keys.iter().map(|key| VolumeBrick {
+            key: *key,
+            coord: key.brick,
+        }));
+        let flag_steps = usize::try_from(steps).map_err(|_| VolumeRefusal::RayCapacity)?;
+        scratch.flags.clear();
+        scratch.flags.resize(flag_steps, 0);
         graph
             .bind_volume_ray(
                 ctx,
                 adapter,
                 id,
                 VolumeRaySource {
-                    bricks: &bricks,
-                    edge: volume.brick_grid().edge,
-                    dims: volume.dims,
-                    flags: &flags,
+                    bricks: scratch.bricks.as_slice(),
+                    edge: volume
+                        .brick_grid_at(level)
+                        .map_err(VolumeRefusal::Volume)?
+                        .edge,
+                    dims: geometry.dims,
+                    flags: scratch.flags.as_slice(),
                     sampled_limit: sampled_texture_limit(adapter),
-                    spacing_mm: volume.spacing.map(f32_from_f64),
-                    origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
+                    spacing_mm: geometry.spacing.map(f32_from_f64),
+                    origin_mm,
                     direction: volume.direction.to_cols_array_2d(),
+                    opacity_reference_step_mm: reference,
+                    residency_capacity,
                 },
             )
             .map_err(graph_refusal)
@@ -846,7 +944,7 @@ fn stage_ready_bricks(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "F-120 adds the worker's selection buffers beside the held ray, camera and progressive flag"
+    reason = "F-120 and F-121 add the worker's selection buffers and level beside the held ray, camera and progressive flag"
 )]
 fn stage_ray(
     handle: u32,
@@ -854,16 +952,23 @@ fn stage_ray(
     residency: &Residency,
     request: [f64; 5],
     camera: VolumeRayCamera,
+    level: u32,
     previous: Option<AppliedRay>,
     advance_bricks: bool,
     footprint: Footprint,
     keys: &mut [Vec<BrickKey>; 3],
+    scratch: &mut RayScratch,
 ) -> Result<RayCandidate, VolumeRefusal> {
     let [next, held_keys, _] = keys;
+    let volume = &residency.volume;
+    let (geometry, origin_mm, _) = level_geometry(volume, level)?;
+    let camera = camera
+        .at_level(geometry.dims, geometry.spacing, origin_mm)
+        .ok_or(VolumeRefusal::RayCamera)?;
     let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
         Ok(graph.volume_ray_brick_slots())
     })?;
-    visible_keys(residency, &camera, footprint, next)?;
+    visible_keys(residency, &camera, level, footprint, next)?;
     let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
     let held = previous.map(|held| BindingPlan {
         resident: held.resident,
@@ -874,7 +979,7 @@ fn stage_ray(
     let rebound = match previous {
         None => true,
         Some(held) => {
-            visible_keys(residency, &held.camera, footprint, held_keys)?;
+            visible_keys(residency, &held.camera, held.level, footprint, held_keys)?;
             held_keys
                 .truncate(usize::try_from(held.resident).map_err(|_| VolumeRefusal::RayCapacity)?);
             held_keys != next
@@ -882,7 +987,7 @@ fn stage_ray(
     };
     if rebound {
         // A failed staging keeps its uploads until the frame's sweep.
-        stage_ready_bricks(viewport, residency, next)?;
+        stage_ready_bricks(viewport, residency, level, next, scratch)?;
     }
     let movement = volume_move_surface_to(viewport, SurfaceRow::Ray)?;
     let prepared = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _adapter, row| {
@@ -898,6 +1003,7 @@ fn stage_ray(
             row,
             request,
             camera,
+            level,
             previous,
             resident,
             total,
@@ -912,7 +1018,7 @@ fn stage_ray(
             let _ = volume_move_surface_to(viewport, restore);
         }
         if let Some(held) = previous {
-            restore_binding(viewport, residency, held, rebound, footprint, keys);
+            restore_binding(viewport, residency, held, rebound, footprint, keys, scratch);
         }
     }
     prepared
@@ -946,17 +1052,18 @@ fn restore_binding(
     rebound: bool,
     footprint: Footprint,
     keys: &mut [Vec<BrickKey>; 3],
+    scratch: &mut RayScratch,
 ) {
     if glue::device_lost() {
         return;
     }
     let [_, held_keys, _] = keys;
     if rebound
-        && visible_keys(residency, &held.camera, footprint, held_keys).is_ok()
+        && visible_keys(residency, &held.camera, held.level, footprint, held_keys).is_ok()
         && let Ok(count) = usize::try_from(held.resident)
     {
         held_keys.truncate(count);
-        let _ = stage_ready_bricks(viewport, residency, held_keys);
+        let _ = stage_ready_bricks(viewport, residency, held.level, held_keys, scratch);
     }
     let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _adapter, row| {
         graph
@@ -995,6 +1102,7 @@ fn present_frame(frame: &mut [Option<FrameRay>]) {
                 Ok(AppliedRay {
                     request: ray.request,
                     camera,
+                    level: ray.level,
                     resident: ray.resident,
                     total: ray.total,
                     brick_uploads: graph.brick_uploads(),

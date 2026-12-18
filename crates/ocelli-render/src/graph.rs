@@ -1128,7 +1128,7 @@ fn ray_module_for(slots: u32, signed: bool) -> String {
         .replace("__BRICK_CASES__", &cases)
 }
 
-const _: () = assert!(std::mem::size_of::<RayHeader>() == 48);
+const _: () = assert!(std::mem::size_of::<RayHeader>() == 64);
 
 /// Bytes of the ray uniform, header then one `vec4<u32>` per compiled slot.
 fn ray_uniform_bytes(header: &RayHeader, coords: &[[u32; 3]], slots: u32) -> Vec<u8> {
@@ -1202,8 +1202,8 @@ fn brick_slot_count(limits: &wgpu::Limits) -> u32 {
 /// worker and `SampledTextureLimit` by the graph, never drawn as a subset.
 /// `ocelli-wasm` pins this value against its budget.
 ///
-/// The ray uniform holds one 16-byte coordinate per slot after a 48-byte
-/// header, so 512 slots is 8240 bytes, inside wgpu's WebGL2 downlevel 16 KiB
+/// The ray uniform holds one 16-byte coordinate per slot after a 64-byte
+/// header, so 512 slots is 8256 bytes, inside wgpu's WebGL2 downlevel 16 KiB
 /// for `max_uniform_buffer_binding_size`, and so inside WebGPU's 64 KiB.
 pub const RAY_BRICK_SLOT_CAP: u32 = 512;
 
@@ -1554,9 +1554,13 @@ pub const SLAB_STAMP_SAMPLE_BYTES: u64 = 8;
 const _: () = assert!(std::mem::size_of::<SlabSampleStamp>() as u64 == SLAB_STAMP_SAMPLE_BYTES);
 
 /// One ready brick already uploaded for a volume ray.
-pub struct VolumeBrick<'a> {
+///
+/// F-121. The key is owned, so the worker can refill one preallocated
+/// descriptor vector across ray requests instead of allocating per bind.
+#[derive(Clone, Copy)]
+pub struct VolumeBrick {
     /// The key `upload_brick` stored.
-    pub key: &'a BrickKey,
+    pub key: BrickKey,
     /// Brick coordinate, x then y then z.
     pub coord: [u32; 3],
 }
@@ -1568,7 +1572,7 @@ pub struct VolumeBrick<'a> {
 /// when it fits the sampled-texture room and the compiled slot count.
 pub struct VolumeRaySource<'a> {
     /// The bricks to bind, in any order. The length is the ready count.
-    pub bricks: &'a [VolumeBrick<'a>],
+    pub bricks: &'a [VolumeBrick],
     /// Brick edge in voxels. Eight-bit volumes use 128.
     pub edge: u32,
     /// Voxel dimensions, x then y then z.
@@ -1586,6 +1590,19 @@ pub struct VolumeRaySource<'a> {
     /// Direction columns, the same order as `Volume::direction.col`. Column 0
     /// scales with `spacing_mm[0]` and the x index.
     pub direction: [[f64; 3]; 3],
+    /// F-121. The opacity reference step in patient millimetres, HLD
+    /// section 30.1's `ds_ref`. The worker supplies level 0's minimum
+    /// spacing so a coarser level's longer segments keep the same composite
+    /// opacity. Must be finite and greater than zero.
+    pub opacity_reference_step_mm: f32,
+    /// F-121. Residency texels to reserve on the first bind beyond this
+    /// source's own `max(dims)`. A worker that can later draw a finer level
+    /// supplies level 0's longest axis, so a coarse first bind leaves room
+    /// for that level. The graph reserves
+    /// `max(residency_capacity, max(dims))`, capped at the device
+    /// `max_texture_dimension_2d`, and refuses a later request above that
+    /// capacity before any upload. Zero keeps the single-level rule.
+    pub residency_capacity: u32,
 }
 
 /// Complete appearance retained when a ray's GPU binding is replaced.
@@ -1636,8 +1653,9 @@ struct VolumeRayBinding {
 
 /// Fixed prefix of the ray uniform. Field order matches `raycast.wgsl`.
 ///
-/// The brick-coordinate array follows these 48 bytes, one `vec4<u32>` per
-/// compiled slot. `edge` is the brick edge. `brick_count` is the ready set.
+/// The brick-coordinate array follows these 64 bytes, one `vec4<u32>` per
+/// compiled slot, because a `vec4` array has 16-byte alignment. `edge` is
+/// the brick edge. `brick_count` is the ready set.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct RayHeader {
@@ -1650,13 +1668,19 @@ struct RayHeader {
     kind: u32,
     edge: u32,
     brick_count: u32,
-    /// Millimetres between columns. The last three words stay inside the
-    /// 48-byte prefix. They are not shade weights.
+    /// Millimetres between columns. These are the sampled level's spacing
+    /// and drive the gradient differentials. They are not shade weights.
     spacing_x: f32,
     /// Millimetres between rows.
     spacing_y: f32,
     /// Millimetres between slices.
     spacing_z: f32,
+    /// F-121. The level-zero minimum spacing in millimetres, HLD section
+    /// 30.1's `ds_ref`. The composite divides a segment's physical length
+    /// by this, never by the sampled level's own spacing.
+    opacity_reference_step_mm: f32,
+    /// The `vec4` array's 16-byte alignment after the four trailing floats.
+    _pad: [f32; 3],
 }
 
 /// What an accepted upload writes, decided before anything is written.
@@ -4342,16 +4366,54 @@ impl RenderGraph {
         }
     }
 
+    /// Check that a volume-ray bind fits the residency row before a caller
+    /// uploads any brick.
+    ///
+    /// The first bind fixes the row at `max(requested, residency_capacity)`
+    /// capped at the device `max_texture_dimension_2d`. A later bind reuses
+    /// that capacity. F-121's worker calls this before its upload loop so an
+    /// over-capacity level refuses without a texture upload.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::ViewportNotRebound`] when the viewport has no GPU slot,
+    /// and [`GraphError::CapacityExhausted`] when `requested` or `steps`
+    /// exceeds the fixed capacity.
+    pub fn volume_ray_capacity_fits(
+        &self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        requested: u32,
+        steps: u32,
+        residency_capacity: u32,
+    ) -> Result<(), GraphError> {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let device_max = ctx.device().limits().max_texture_dimension_2d;
+        let capacity = match slot.ray.as_ref() {
+            Some(existing) => existing.capacity,
+            None => requested.max(residency_capacity).min(device_max),
+        };
+        if requested > capacity || steps > capacity {
+            return Err(GraphError::CapacityExhausted);
+        }
+        Ok(())
+    }
+
     /// Bind the bricks in `source` and a residency row for a volume viewport.
     ///
     /// The residency texture is `R32Uint`, one texel per step of the view
     /// axis, written with `write_texture`. Its width is fixed at the first
-    /// bind from `max(dims)`. A later bind that needs a longer axis returns
-    /// [`GraphError::CapacityExhausted`] and keeps the previous binding.
-    /// [`volume_ray_admission`] runs before any texture is created.
-    /// A residency row longer than the device `max_texture_dimension_2d` is
-    /// [`GraphError::RayUnavailable`] before that texture is created. The
-    /// previous binding stays.
+    /// bind from `max(dims, residency_capacity)`. A later bind that needs a
+    /// longer axis returns [`GraphError::CapacityExhausted`] and keeps the
+    /// previous binding. [`volume_ray_admission`] runs before any texture is
+    /// created. A residency row longer than the device
+    /// `max_texture_dimension_2d` is [`GraphError::RayUnavailable`] before
+    /// that texture is created. The previous binding stays.
     ///
     /// # Errors
     ///
@@ -4374,9 +4436,14 @@ impl RenderGraph {
             spacing_mm,
             origin_mm,
             direction,
+            opacity_reference_step_mm,
+            residency_capacity,
         } = source;
         let ready_bricks = u32::try_from(bricks.len()).map_err(|_| GraphError::RayUnavailable)?;
         volume_ray_admission(self.tier, ready_bricks, sampled_limit)?;
+        if !opacity_reference_step_mm.is_finite() || opacity_reference_step_mm <= 0.0 {
+            return Err(GraphError::RayUnavailable);
+        }
         if !spacing_mm_ok(spacing_mm)
             || dims.contains(&0)
             || dims
@@ -4416,6 +4483,7 @@ impl RenderGraph {
         if steps > requested {
             return Err(GraphError::RayUnavailable);
         }
+        let device_max = ctx.device().limits().max_texture_dimension_2d;
         let capacity = {
             let slot = self
                 .gpu
@@ -4423,15 +4491,13 @@ impl RenderGraph {
                 .and_then(Option::as_ref)
                 .ok_or(GraphError::ViewportNotRebound)?;
             match slot.ray.as_ref() {
-                Some(existing) => {
-                    if requested > existing.capacity || steps > existing.capacity {
-                        return Err(GraphError::CapacityExhausted);
-                    }
-                    existing.capacity
-                }
-                None => requested,
+                Some(existing) => existing.capacity,
+                None => requested.max(residency_capacity).min(device_max),
             }
         };
+        if requested > capacity || steps > capacity {
+            return Err(GraphError::CapacityExhausted);
+        }
         if edge == 0 {
             return Err(GraphError::RayUnavailable);
         }
@@ -4442,7 +4508,7 @@ impl RenderGraph {
                     return Err(GraphError::RayUnavailable);
                 }
             }
-            let Some(texture) = self.bricks.texture(ready.key) else {
+            let Some(texture) = self.bricks.texture(&ready.key) else {
                 return Err(GraphError::RayUnavailable);
             };
             let format = texture.format();
@@ -4460,7 +4526,7 @@ impl RenderGraph {
                 return Err(GraphError::RayUnavailable);
             }
             brick_format = Some(format);
-            let Some(extent) = self.bricks.extent_of(ready.key) else {
+            let Some(extent) = self.bricks.extent_of(&ready.key) else {
                 return Err(GraphError::RayUnavailable);
             };
             let Some(need) = clipped_brick(dims, ready.coord, edge) else {
@@ -4552,7 +4618,7 @@ impl RenderGraph {
         });
         let mut brick_views = Vec::new();
         for ready in bricks {
-            let Some(texture) = self.bricks.texture(ready.key) else {
+            let Some(texture) = self.bricks.texture(&ready.key) else {
                 return Err(GraphError::RayUnavailable);
             };
             brick_views.push(texture.create_view(&wgpu::TextureViewDescriptor {
@@ -4579,6 +4645,8 @@ impl RenderGraph {
             spacing_x: spacing_mm[0],
             spacing_y: spacing_mm[1],
             spacing_z: spacing_mm[2],
+            opacity_reference_step_mm,
+            _pad: [0.0; 3],
         };
         let coords: Vec<[u32; 3]> = bricks.iter().map(|ready| ready.coord).collect();
         let uniform = ray_uniform_bytes(&header, &coords, self.brick_slots);
@@ -4718,7 +4786,7 @@ impl RenderGraph {
             .get_mut(index)
             .and_then(Option::as_mut)
             .ok_or(GraphError::ViewportNotRebound)?;
-        let keys = bricks.iter().map(|ready| *ready.key).collect();
+        let keys = bricks.iter().map(|ready| ready.key).collect();
         let binding = VolumeRayBinding {
             capacity,
             residency,
@@ -4737,7 +4805,7 @@ impl RenderGraph {
         };
         // The texture and the uniforms stay on the slot. Dropping any of
         // them would free a resource the bind group samples.
-        let uniform_bytes = 48u64 + u64::from(self.brick_slots.max(1)) * 16;
+        let uniform_bytes = 64u64 + u64::from(self.brick_slots.max(1)) * 16;
         if binding.residency.size().width != binding.capacity
             || binding.params.size() != uniform_bytes
             || binding.opacity.size() != 1024
@@ -8468,8 +8536,8 @@ mod route_tests {
         assert_eq!(brick_slot_count(&edge(513)), 511);
         assert_eq!(brick_slot_count(&edge(514)), 512);
         assert_eq!(brick_slot_count(&edge(515)), 512);
-        let uniform = 48 + u64::from(RAY_BRICK_SLOT_CAP) * 16;
-        assert_eq!(uniform, 8240);
+        let uniform = 64 + u64::from(RAY_BRICK_SLOT_CAP) * 16;
+        assert_eq!(uniform, 8256);
         assert!(
             uniform <= wgpu::Limits::downlevel_webgl2_defaults().max_uniform_buffer_binding_size
         );

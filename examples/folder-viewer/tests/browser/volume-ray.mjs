@@ -17,6 +17,27 @@ const CANVAS = `${CELL} .mpr-plane`;
 const APPEARANCE = `${CELL} [data-volume-appearance]`;
 const STACK = `${CELL} .stage canvas.view`;
 const CT = "1.2.840.10008.5.1.4.1.1.2";
+
+// F-121. Equipped evidence runs the approved Chrome stable build named by
+// the common equipped variables. On Linux that build exposes no WebGPU
+// adapter in headless mode, so it also opens a headed window. The gate's
+// default stays the bundled headless Chromium it already installs.
+const EQUIPPED = process.env.OCELLI_F262_EQUIPPED === "1";
+const APPROVED_CHROME = process.env.OCELLI_F262_CHROME_VERSION ?? "";
+const launchChromium = async (chromium, args) => {
+  const browser = await chromium.launch({
+    ...(EQUIPPED ? { channel: "chrome" } : {}),
+    headless: !EQUIPPED,
+    args,
+  });
+  if (EQUIPPED) {
+    assert.match(APPROVED_CHROME, /^\d+\.\d+\.\d+\.\d+$/u,
+      "the equipped run needs OCELLI_F262_CHROME_VERSION");
+    assert.equal(browser.version(), APPROVED_CHROME,
+      "the launched Chrome is not the approved equipped version");
+  }
+  return browser;
+};
 const WEBGL_COUNT_WRAP = `
 (() => {
   const get = self.OffscreenCanvas.prototype.getContext;
@@ -27,6 +48,7 @@ const WEBGL_COUNT_WRAP = `
       const renderer = debug ? result.getParameter(debug.UNMASKED_RENDERER_WEBGL) : result.getParameter(result.RENDERER);
       console.log("[gpucount] WebGL2 " + renderer);
       console.log("[gpucount] GL sampled " + result.getParameter(result.MAX_TEXTURE_IMAGE_UNITS));
+      console.log("[gpucount] GL maxtexture " + result.getParameter(result.MAX_TEXTURE_SIZE));
       const upload = result.texSubImage3D;
       result.texSubImage3D = function (...uploadArgs) {
         console.log("[gpucount] brick upload");
@@ -43,7 +65,7 @@ const WEBGPU_LIMIT_WRAP = `
   const request = self.GPUAdapter.prototype.requestDevice;
   self.GPUAdapter.prototype.requestDevice = async function (...args) {
     const device = await request.apply(this, args);
-    console.log("[gpucount] limits " + device.limits.maxSampledTexturesPerShaderStage + " " + device.limits.maxBindingsPerBindGroup);
+    console.log("[gpucount] limits " + device.limits.maxSampledTexturesPerShaderStage + " " + device.limits.maxBindingsPerBindGroup + " " + device.limits.maxTextureDimension2D);
     return device;
   };
   const upload = self.GPUQueue.prototype.writeTexture;
@@ -442,9 +464,13 @@ function installRayProviderProbe() {
   };
 }
 
-async function setup(browser, url, folder, forceWebGl = false, lifecycle = false, named = null) {
-  const page = await browser.newPage({ viewport: { width: 920, height: 700 } });
-  page.setDefaultTimeout(30_000);
+async function setup(browser, url, folder, forceWebGl = false, lifecycle = false, named = null,
+  viewport = { width: 920, height: 700 }) {
+  const page = await browser.newPage({ viewport });
+  // The equipped device's first volume pipeline can take two minutes to
+  // compile before the browser cache holds it. The measured latency rows
+  // keep their own thresholds; this only bounds how long a reply may take.
+  page.setDefaultTimeout(EQUIPPED ? 180_000 : 30_000);
   await page.addInitScript(recordWorkerMessages);
   const adapter = [];
   const errors = [];
@@ -912,7 +938,12 @@ async function armAppearancePublication(page, failures) {
 }
 
 async function appearancePeerRollback(browser, url, folder) {
-  const { page, adapter } = await setup(browser, url, folder, true, true);
+  // The 3D appearance popover is 20rem wide, and a 920-pixel two-cell
+  // layout gives each cell about 244 pixels, so the popover overflows into
+  // the series panel and its picker trigger is covered. A wider page keeps
+  // the popover inside cell 0; the ray semantics do not depend on it.
+  const { page, adapter } = await setup(browser, url, folder, true, true, null,
+    { width: 1280, height: 720 });
   const peer = '.cell[data-cell="1"]';
   const peerCanvas = `${peer} .mpr-plane`;
   try {
@@ -1124,49 +1155,130 @@ async function rayAdmission(page, folder, adapter, tier) {
     : adapter.findLast((entry) => entry.startsWith("[gpucount] GL sampled "));
   assert.ok(line, `missing device limits in ${JSON.stringify(adapter)}`);
   const [sampled, bindings = Number.MAX_SAFE_INTEGER] = line.split(" ").slice(tier === "A" ? 2 : 3).map(Number);
-  const slots = Math.min(sampled - 2, bindings - 1);
+  // The WebGL2 worker compiles its ray against wgpu's GL backend limits, not
+  // the GL context's reported maximum. The pinned wgpu-hal 30.0.1 sets
+  // `MAX_TEXTURE_SLOTS = 16` in `src/gles/mod.rs:135` and derives
+  // `max_sampled_textures_per_shader_stage` from it in
+  // `src/gles/adapter.rs:784`, while `src/gles/adapter.rs:772` takes
+  // `max_texture_dimension_2d` from the GL maximum texture size. So the
+  // effective sampled limit is `min(GL, 16)` and the compiled slots are that
+  // minus the residency texture and the folded modality table.
+  const effective = tier === "A" ? sampled : Math.min(sampled, 16);
+  const slots = Math.min(effective - 2, bindings - 1);
   assert.ok(Number.isSafeInteger(slots) && slots >= 2, line);
-  // F-120. A one-row source `8 (slots + 2)` bricks wide still shows more
-  // than `slots` bricks at zoom 8, the page's last capacity retry, because
-  // the ray hull spans at least an eighth of its width.
-  const brickColumns = 8 * (slots + 2);
-  const width = (brickColumns - 1) * 64 + 1;
-  assert.ok(width <= 65_535, `a ${slots}-slot device needs a source wider than Columns allows`);
+  // F-121. The residency row is reserved up to level 0's longest axis,
+  // capped at the device's `max_texture_dimension_2d`. A source wider than
+  // that cap makes the first coarse bind reserve the device maximum. The
+  // full view selects a coarse level that draws. A zoom whose selected
+  // level axis still fits the reservation draws a finer level. A zoom that
+  // selects level 0, whose axis is above the cap, refuses before any upload
+  // and keeps the finer frame.
+  const deviceMax = tier === "A"
+    ? Number(line.split(" ")[4])
+    : Number(adapter.findLast((entry) => entry.startsWith("[gpucount] GL maxtexture "))?.split(" ").at(-1));
+  assert.ok(Number.isSafeInteger(deviceMax) && deviceMax >= 8192,
+    `missing the device texture dimension in ${JSON.stringify(adapter)}`);
+  assert.ok(deviceMax <= 65_471, `a ${deviceMax}-texel device cannot be exceeded by Columns`);
+  // F-121. The full view selects level L when the source width is in
+  // `[min_dim 2^L, min_dim 2^(L+1))`, and that level's grid has at most
+  // `width / (64 2^L)` bricks. Pick a width in that window that is above
+  // the device maximum, so level 0 exceeds the reserved row, and at most
+  // twice it, so level 1 still fits the reservation. The observed cell
+  // canvas is 648 by 580, so `min_dim` is 580.
+  const minDim = 580;
+  let width = 0;
+  for (let level = 1; level < 16 && width === 0; level += 1) {
+    const low = Math.max(minDim * 2 ** level, deviceMax + 1);
+    const high = Math.min(minDim * 2 ** (level + 1) - 1,
+      slots * 64 * 2 ** level, 2 * deviceMax, 65_535);
+    if (low <= high) width = Math.floor((low + high) / 2);
+  }
+  assert.ok(width > 0,
+    `no source width selects a coarse level within ${slots} slots above ${deviceMax}`);
+  const levelZeroBricks = Math.ceil(width / 64);
+  const height = 40;
+  assert.ok(width <= 65_535, `a ${deviceMax}-texel device cannot be exceeded by Columns`);
   const oversized = mkdtempSync(join(folder, "capacity-"));
   for (let index = 0; index < 3; index += 1) {
-    writeFileSync(join(oversized, `2-${index}.dcm`), signedSlice(2, index, width, 1));
+    writeFileSync(join(oversized, `2-${index}.dcm`), signedSlice(2, index, width, height));
   }
   await page.locator("#folder").setInputFiles(oversized);
   await page.locator("#series-list button", { hasText: "#2" }).first().click();
   await page.waitForFunction((columns) => viewports[0]?.imageWidth === columns, width);
   const acquired = await snapshot(page, undefined, undefined, STACK);
   const uploads = adapter.filter((entry) => entry.includes("brick upload")).length;
-  console.log(`Trying ${brickColumns} bricks over the ${slots}-slot budget from ${line}`);
-  const capacityBefore = await page.evaluate(() =>
-    window.rayReplies.filter((reply) => reply.ok === false && reply.name === "ray-capacity").length);
+  const before = await lastOwnId(page);
+  console.log(`Opening a ${levelZeroBricks}-brick level-0 grid wider than the ${deviceMax}-texel residency row from ${line}`);
   await mode(page, "ray");
+  let opened;
   try {
-    // Zoom 1, 2, 4 and 8 each refuse before the cell leaves 3D.
-    await page.waitForFunction((count) =>
-      window.rayReplies.filter((reply) => reply.ok === false && reply.name === "ray-capacity").length >= count + 4,
-    capacityBefore);
-    await refusal(page, "ray-capacity");
+    opened = await ownRay(page, before, { zoom: 1 });
   } catch (error) {
     const state = await page.evaluate(() => ({
       status: document.getElementById("status")?.textContent,
       mode: viewports[0]?.mprMode, residency: viewports[0]?.mprResidency,
       replies: window.rayReplies.slice(-4), trace: window.volumeTrace.slice(-24),
     }));
-    throw new Error(`capacity fixture did not collect its refusal: ${JSON.stringify(state)}`, { cause: error });
+    throw new Error(`capacity fixture did not draw its coarse level: ${JSON.stringify(state)}`, { cause: error });
   }
-  const refusedAtCap = await page.evaluate(() =>
-    window.rayReplies.findLast((reply) => reply.ok === false && reply.name === "ray-capacity"));
-  assert.equal(refusedAtCap.lod?.state, "available", JSON.stringify(refusedAtCap));
-  assert.match(await page.locator("#status").textContent(),
-    new RegExp(`Even at zoom 8, more level 0 bricks are in view.*Level ${refusedAtCap.lod.level} is selected`));
+  assert.equal(opened.lod?.state, "available", JSON.stringify(opened));
+  assert.equal(Math.min(opened.width, opened.height), minDim,
+    `the fixture width assumed a ${minDim}-pixel canvas minimum ${JSON.stringify(opened)}`);
+  assert.ok(opened.lod.level > 0, `the full view selects a coarse level ${JSON.stringify(opened.lod)}`);
+  assert.equal(opened.residentBricks, opened.totalBricks, JSON.stringify(opened));
+  assert.ok(opened.totalBricks <= slots, JSON.stringify([opened.totalBricks, slots]));
+  const lod = page.locator(`${CELL} .mpr-ray-lod`);
+  assert.equal(await lod.textContent(),
+    `Level ${opened.lod.level}, ${opened.lod.visibleBricks}/${opened.lod.totalBricks} bricks`);
+  assert.match(await lod.getAttribute("title"),
+    new RegExp(`Drawing level ${opened.lod.level}, ${opened.residentBricks} of ${opened.totalBricks} bricks bound`));
+  const afterOpenUploads = adapter.filter((entry) => entry.includes("brick upload")).length;
+  assert.ok(afterOpenUploads > uploads,
+    `the coarse level uploaded its bricks ${JSON.stringify([uploads, afterOpenUploads])}`);
   assert.equal((await snapshot(page, undefined, acquired.fingerprint, STACK)).fingerprint, acquired.fingerprint);
-  assert.equal(adapter.filter((entry) => entry.includes("brick upload")).length, uploads);
-  console.log(`The ${brickColumns}-brick source exceeded ${slots} measured slots at zoom 8 and kept the acquired image without uploading a brick`);
+  // A pixel size of 2.5 mm selects level 1, whose 2.4 mm projected voxel is
+  // the coarsest at or below 2.5. Level 1's axis is half the source width,
+  // inside the reserved row, and the view meets only a few of its bricks.
+  const inBudgetZoom = opened.millimetresPerPixel / 2.5;
+  await page.evaluate((zoom) => window.volumeSetRayControls(viewports[0], { zoom }), inBudgetZoom);
+  const zoomed = await ownRay(page, opened.id, { zoom: inBudgetZoom });
+  assert.equal(zoomed.lod?.state, "available", JSON.stringify(zoomed));
+  assert.ok(zoomed.lod.level < opened.lod.level,
+    `zooming in selects a finer level ${JSON.stringify([opened.lod, zoomed.lod])}`);
+  assert.equal(zoomed.residentBricks, zoomed.totalBricks, JSON.stringify(zoomed));
+  assert.ok(zoomed.totalBricks <= slots, JSON.stringify([zoomed.totalBricks, slots]));
+  assert.equal(await lod.textContent(),
+    `Level ${zoomed.lod.level}, ${zoomed.lod.visibleBricks}/${zoomed.lod.totalBricks} bricks`);
+  assert.match(await lod.getAttribute("title"),
+    new RegExp(`Drawing level ${zoomed.lod.level}, ${zoomed.residentBricks} of ${zoomed.totalBricks} bricks bound`));
+  const afterZoomUploads = adapter.filter((entry) => entry.includes("brick upload")).length;
+  assert.ok(afterZoomUploads > afterOpenUploads,
+    `the finer level uploaded its bricks ${JSON.stringify([afterOpenUploads, afterZoomUploads])}`);
+  const zoomedFrame = await snapshot(page, undefined, undefined, CANVAS);
+  // A pixel size of 0.6 mm selects level 0, whose full axis is above the
+  // device maximum the coarse bind reserved. The bind refuses before any
+  // upload and the finer frame stays.
+  const overBudgetZoom = opened.millimetresPerPixel / 0.6;
+  await page.evaluate((zoom) => window.volumeSetRayControls(viewports[0], { zoom }), overBudgetZoom);
+  const refused = await ownRefusal(page, zoomed.id);
+  assert.equal(refused.name, "graph-refused", JSON.stringify(refused));
+  assert.equal(refused.code, 42, JSON.stringify(refused));
+  assert.equal(refused.lod?.state, "available", JSON.stringify(refused));
+  assert.equal(refused.lod.level, 0, JSON.stringify(refused));
+  assert.ok(refused.lod.visibleBricks <= slots, JSON.stringify([refused.lod, slots]));
+  assert.match(await page.locator("#status").textContent(), /graph-refused/);
+  assert.equal(adapter.filter((entry) => entry.includes("brick upload")).length, afterZoomUploads);
+  const heldFrame = await snapshot(page, undefined, zoomedFrame.fingerprint, CANVAS);
+  assert.equal(heldFrame.fingerprint, zoomedFrame.fingerprint);
+  const held = await page.evaluate(() => ({
+    mode: viewports[0]?.mprMode,
+    shown: viewports[0]?.mprShownSnap?.ray?.id,
+    facts: viewports[0]?.mprRayFacts?.id,
+  }));
+  assert.equal(held.mode, "ray", JSON.stringify(held));
+  assert.equal(held.shown, zoomed.id, JSON.stringify(held));
+  assert.equal(held.facts, zoomed.id, JSON.stringify(held));
+  console.log(`The ${levelZeroBricks}-brick source drew level ${opened.lod.level} with ${opened.totalBricks} bricks under ${slots} slots, drew level ${zoomed.lod.level} at the reserved row's finer level, refused level 0 at the device maximum and kept the finer frame without uploading a brick`);
   await rayCulling(page, folder, adapter, tier, slots);
   await raySeams(page, folder);
 }
@@ -1340,19 +1452,31 @@ function lastOwnId(page) {
   return page.evaluate(() => Math.max(0, ...window.rayReplies.map((reply) => reply.id).filter((id) => id < 100_000)));
 }
 
-// F-120, AC11 to AC13. A source one brick wider than the slots opens in 3D
-// zoomed in at the widest zoom that fits. Reset view asks for the full
-// view, which refuses and keeps the zoomed view. A sweep across the source
-// uploads each brick that enters, and once the residency holds more
-// textures than slots the frame's sweep releases the unbound ones, so
-// returning to the start uploads again. A late refusal of a camera that
-// changed the bound set keeps the held frame, and the next camera draws.
+// F-120, AC11 to AC13, with F-121's adaptive level. A source whose
+// level-zero grid exceeds the slots opens at its full view, where F-121
+// selects a coarse level whose bricks fit. Zoom 2 selects level 0 for the
+// sweep. Reset view returns to the coarse full view, and back to zoom 2
+// restores the same level-0 frame. A sweep across the source uploads each
+// brick that enters, and once the residency holds more textures than slots
+// the frame's sweep releases the unbound ones, so returning to the start
+// uploads again. A late refusal of a camera that changed the bound set
+// keeps the held frame, and the next camera draws.
 async function rayCulling(page, folder, adapter, tier, slots) {
   const brickColumns = Math.min(32, slots + 1);
   const brickRows = Math.ceil((slots + 1) / brickColumns);
-  const width = (brickColumns - 1) * 64 + 1;
-  const height = (brickRows - 1) * 64 + 1;
-  const grid = brickColumns * brickRows;
+  // F-121. The full view must select a coarse level so the first entry
+  // draws it, and the level-zero grid must exceed the slots so the sweep
+  // releases bricks. Level 1 is the coarsest the fit scale can reach when
+  // the source is at least twice the 580-pixel canvas minimum wide, so
+  // 1200 voxels keep a 14-slot tier on level 1 while leaving a grid above
+  // its slots.
+  const width = Math.max((brickColumns - 1) * 64 + 1, 1200);
+  // A one-row tier would otherwise give a one-voxel-high source, which the
+  // 72-pixel snapshot downsample cannot see. Forty voxels still lie in the
+  // single level-zero brick row, and give the coarse and zoom-2 frames
+  // different vertical coverage.
+  const height = Math.max((brickRows - 1) * 64 + 1, 40);
+  const grid = Math.ceil(width / 64) * Math.ceil(height / 64);
   const large = mkdtempSync(join(folder, "culling-"));
   for (let index = 0; index < 3; index += 1) {
     // Stripes 16 columns wide, so every pan of more than a pixel moves an
@@ -1365,31 +1489,47 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   await page.waitForFunction((columns) => viewports[0]?.imageWidth === columns, width);
   const before = await lastOwnId(page);
   await mode(page, "ray");
-  const opened = await page.waitForFunction((id) => window.rayReplies.find((reply) =>
-    reply.kind === "rayFacts" && reply.id > id && reply.id < 100_000 &&
-    reply.residentBricks === reply.totalBricks), before).then((handle) => handle.jsonValue());
-  assert.ok([2, 4, 8].includes(opened.zoom) && opened.totalBricks <= slots && opened.totalBricks < grid,
-    JSON.stringify(opened));
-  assert.match(await page.locator("#status").textContent(), new RegExp(`3D opened at zoom ${opened.zoom}, because`));
-  assert.equal(opened.lod?.state, "available", JSON.stringify(opened.lod));
+  // F-121. The full view selects a coarse level whose bricks fit the slots,
+  // so the first entry draws it instead of retrying at zoom 2, 4 and 8.
+  const first = await ownRay(page, before, { zoom: 1 });
+  assert.equal(first.lod?.state, "available", JSON.stringify(first.lod));
+  assert.ok(first.lod.level > 0, `the full view selects a coarse level ${JSON.stringify(first.lod)}`);
+  assert.equal(first.residentBricks, first.totalBricks, JSON.stringify(first));
+  assert.ok(first.totalBricks <= slots, JSON.stringify([first.totalBricks, slots]));
   const lod = page.locator(`${CELL} .mpr-ray-lod`);
   assert.equal(await lod.textContent(),
-    `Level ${opened.lod.level}, ${opened.lod.visibleBricks}/${opened.lod.totalBricks} bricks`);
+    `Level ${first.lod.level}, ${first.lod.visibleBricks}/${first.lod.totalBricks} bricks`);
   assert.match(await lod.getAttribute("title"),
-    new RegExp(`Drawing level 0, ${opened.residentBricks} of ${opened.totalBricks} bricks bound`));
-  const shown = await snapshot(page);
+    new RegExp(`Drawing level ${first.lod.level}, ${first.residentBricks} of ${first.totalBricks} bricks bound`));
+  const coarseFrame = await snapshot(page, undefined, undefined, CANVAS, { minimumId: first.id });
+  // Zoom 2 selects level 0, the grid the sweep and the F-296 margin case
+  // below are written for.
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 2 }));
+  const opened = await ownRay(page, first.id, { panXmm: 0, zoom: 2 });
+  assert.equal(opened.lod?.state, "available", JSON.stringify(opened.lod));
+  assert.equal(opened.lod.level, 0, JSON.stringify(opened.lod));
+  assert.ok(opened.totalBricks <= slots && opened.totalBricks < grid, JSON.stringify(opened));
+  const openedFrame = await snapshot(page, coarseFrame.fingerprint, undefined, CANVAS, { minimumId: opened.id });
+  // Reset view returns to the full view and its coarse level.
   await page.getByRole("button", { name: "Reset view" }).click();
-  const reset = await ownRefusal(page, opened.id);
-  assert.equal(reset.name, "ray-capacity", JSON.stringify(reset));
-  // AC13. At zoom 2 the pixel is 2.05 mm and level 1's 2.40 mm column step
-  // is too coarse, so level 0. At the full view the pixel is 4.1 mm, level
-  // 1 fits and level 2's 4.79 mm does not, so level 1.
-  assert.ok(reset.lod?.level > opened.lod.level, `the full view selects a coarser level ${JSON.stringify([opened.lod, reset.lod])}`);
-  assert.match(await page.locator("#status").textContent(), /so the previous 3D view stays/);
-  await snapshot(page, undefined, shown.fingerprint);
+  const reset = await ownRay(page, opened.id, { zoom: 1 });
+  assert.ok(reset.lod?.level > opened.lod.level,
+    `the full view selects a coarser level ${JSON.stringify([opened.lod, reset.lod])}`);
+  assert.equal(reset.residentBricks, reset.totalBricks, JSON.stringify(reset));
+  assert.equal(await lod.textContent(),
+    `Level ${reset.lod.level}, ${reset.lod.visibleBricks}/${reset.lod.totalBricks} bricks`);
+  assert.match(await lod.getAttribute("title"),
+    new RegExp(`Drawing level ${reset.lod.level}, ${reset.residentBricks} of ${reset.totalBricks} bricks bound`));
+  const resetFrame = await snapshot(page, undefined, coarseFrame.fingerprint, CANVAS, { minimumId: reset.id });
+  assert.equal(resetFrame.fingerprint, coarseFrame.fingerprint,
+    "the reset view redraws the same coarse frame");
   // Column spacing is 1.2 mm, so the source is `width * 1.2` mm wide.
   const millimetres = width * 1.2;
-  let applied = opened;
+  // Back to zoom 2 restores the level-0 frame before the sweep.
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 2 }));
+  let applied = await ownRay(page, reset.id, { panXmm: 0, zoom: 2 });
+  assert.equal((await snapshot(page, undefined, openedFrame.fingerprint, CANVAS, { minimumId: applied.id })).fingerprint,
+    openedFrame.fingerprint, "returning to zoom 2 restores the level-0 frame");
   for (const fraction of [-0.45, -0.3, -0.15, 0.15, 0.3, 0.45]) {
     await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan, zoom: viewports[0].mprRayFacts.zoom }), fraction * millimetres);
     applied = await ownRay(page, Math.max(applied.id, reset.id), { panXmm: fraction * millimetres });
@@ -1461,7 +1601,7 @@ async function rayCulling(page, folder, adapter, tier, slots) {
   assert.equal(lit.totalBricks, unlit.totalBricks + brickRows,
     `the gradient margin binds brick column ${k} ${JSON.stringify([unlit.totalBricks, lit.totalBricks])}`);
   await shade(1, 0);
-  console.log(`Opened ${grid} bricks at zoom ${opened.zoom} with ${opened.totalBricks} in view under ${slots} slots, kept the view on a refused reset and a refused rebind, and released unbound bricks above the slot count`);
+  console.log(`A ${grid}-brick level-0 grid drew level ${first.lod.level} with ${first.totalBricks} bricks at the full view, zoom ${opened.zoom} drew level 0 with ${opened.totalBricks} in view under ${slots} slots, the reset redrew the coarse level, and a refused rebind kept the frame while unbound bricks above the slot count were released`);
 }
 
 async function remoteRayState(page) {
@@ -1592,7 +1732,12 @@ async function main() {
       named = await createVolumeRayObserver({ runId, binary, viewerUrl: server.url, assets, observeControl: observeImagesControl });
     }
     writeFixture(folder);
-    const cpu = await chromium.launch({ args: TIER_C_ARGS });
+    // Chrome stable keeps a physical WebGPU adapter when only WebGPU and
+    // WebGL are disabled. `--disable-3d-apis` with `--disable-gpu`, the pair
+    // metadata.mjs uses, leaves no WebGPU adapter and no WebGL for Tier C.
+    const cpu = await launchChromium(chromium,
+      EQUIPPED ? ["--disable-3d-apis", "--disable-gpu"] : TIER_C_ARGS);
+    if (EQUIPPED) console.log(`Tier C browser ${cpu.version()} (approved stable channel)`);
     try {
       const { page, adapter } = await setup(cpu, server.url, folder);
       await mode(page, "ray");
@@ -1608,7 +1753,13 @@ async function main() {
       await named.finishUnmeasured({ hostedCpu: true });
       return;
     }
-    const gpu = await chromium.launch({ args: forceWebGl ? webgl : GPU_ARGS });
+    // The equipped stable build reaches its real adapter with default flags.
+    // Forcing Vulkan ANGLE there leaves the worker without a WebGPU device.
+    // Tier B keeps the WebGL2 ANGLE flags and the worker's navigator.gpu
+    // override, as the existing suite does.
+    const gpuArgs = EQUIPPED && !forceWebGl ? [] : (forceWebGl ? webgl : GPU_ARGS);
+    const gpu = await launchChromium(chromium, gpuArgs);
+    if (EQUIPPED) console.log(`GPU browser ${gpu.version()} (approved stable channel)`);
     try {
       if (process.argv.includes("--appearance-peer-rollback")) {
         assert.equal(expected, "B", "the shared publication check needs physical WebGL2");

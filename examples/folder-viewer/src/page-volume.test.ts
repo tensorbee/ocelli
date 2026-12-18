@@ -426,13 +426,13 @@ describe("F120 ray level readout", () => {
     return page(["VOLUME_RAY_LOD_UNAVAILABLE", "volumeRayLodText"]);
   }
 
-  it("names the selected level and the level 0 bricks the ray binds", () => {
+  it("names the selected level and the bricks the ray binds at it", () => {
     const facts = {
       residentBricks: 4, totalBricks: 9,
       lod: { state: "available", level: 2, visibleBricks: 3, totalBricks: 4 },
     };
     expect(readout().call("volumeRayLodText", facts)).toBe(
-      "Level 2 selected, 3 of 4 bricks in view. Drawing level 0, 4 of 9 bricks bound.",
+      "Level 2 selected, 3 of 4 bricks in view. Drawing level 2, 4 of 9 bricks bound.",
     );
   });
 
@@ -466,10 +466,10 @@ describe("F120 ray level readout", () => {
     p.call("volumeRefuseSentence", { ok: false, name: "ray-capacity", lod: { state: "pyramid-budget" } });
     p.call("volumeRefuseSentence", { ok: false, name: "ray-camera" });
     expect(sentences).toEqual([
-      "The volume route refused: ray-capacity. More level 0 bricks are in view than the GPU can bind, so the previous 3D view stays. " +
-        "Level 3 is selected for this view and is not drawn yet.",
-      "The volume route refused: ray-capacity. Even at zoom 8, more level 0 bricks are in view than the GPU can bind. " +
-        "Level 3 is selected for this view and is not drawn yet.",
+      "The volume route refused: ray-capacity. More level 3 bricks are in view than the GPU can bind, so the previous 3D view stays. " +
+        "Level 3 is selected for this view and cannot be drawn.",
+      "The volume route refused: ray-capacity. Even at zoom 8, more level 3 bricks are in view than the GPU can bind. " +
+        "Level 3 is selected for this view and cannot be drawn.",
       "The volume route refused: ray-capacity.",
       "The volume route refused: ray-camera.",
     ]);

@@ -710,6 +710,23 @@ impl Volume {
         BrickGrid::new(self.dims, BrickWidth::from(self.voxel))
     }
 
+    /// F-121. The per-request scratch capacities a ray worker reserves at
+    /// row registration: level 0's step count and the graph's brick slot
+    /// cap.
+    ///
+    /// Level 0 is the finest grid, so no selected level's step count
+    /// exceeds its `dims[2]`, and no binding holds more bricks than the
+    /// slot cap. Both vectors therefore keep their capacity across a
+    /// coarse-to-finer zoom.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::LevelAbsent`] when level 0 is absent.
+    pub fn ray_scratch_capacities(&self, slots: u32) -> Result<(usize, usize), VolumeError> {
+        let full = self.level(0)?;
+        Ok((full.dims[2] as usize, slots as usize))
+    }
+
     /// Assemble a candidate into a volume, or refuse it with the reason.
     ///
     /// Slices sort by projected position. Spacing between slices is the
@@ -1373,5 +1390,96 @@ mod tests {
     fn scaffold_declares_its_own_name() {
         assert_eq!(super::CRATE_NAME, env!("CARGO_PKG_NAME"));
         assert!(super::CRATE_NAME.starts_with("ocelli"));
+    }
+}
+
+#[cfg(test)]
+mod scratch_capacities {
+    use super::{Footprint, Level, SlicePresence, ViewBox, Volume, VoxelKind, VoxelStore};
+    use glam::DMat3;
+    use ocelli_cache::VolumeId;
+    use ocelli_core::{Pt, World};
+
+    /// F-121. A 4 by 4 by 4 volume at 1 mm with a 2 by 2 by 2 level 1 at
+    /// 2 mm, the fixture the opacity correction uses.
+    fn pyramid() -> Volume {
+        let dims = [4, 4, 4];
+        Volume {
+            dims,
+            spacing: [1.0, 1.0, 1.0],
+            origin: Pt::<World>::new(0.0, 0.0, 0.0),
+            direction: DMat3::IDENTITY,
+            voxel: VoxelKind::U8,
+            data: VoxelStore::new(dims, VoxelKind::U8),
+            levels: vec![
+                Level {
+                    dims,
+                    spacing: [1.0; 3],
+                    offset: 0,
+                },
+                Level {
+                    dims: [2, 2, 2],
+                    spacing: [2.0; 3],
+                    offset: 64,
+                },
+            ],
+            present: SlicePresence::new(dims[2]),
+            order: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_scratch_capacities_cover_a_coarse_to_finer_transition() {
+        let volume = pyramid();
+        let capacities = volume.ray_scratch_capacities(14);
+        assert!(capacities.is_ok(), "the fixture has level 0");
+        let Ok((steps, bricks)) = capacities else {
+            return;
+        };
+        assert_eq!((steps, bricks), (4, 14));
+        // The worker reserves `steps` flags and `bricks` descriptors once at
+        // row registration. Every level's step count and every view's
+        // visible count must fit, so refilling them across a coarse-to-finer
+        // zoom never grows either vector.
+        let mut flags: Vec<u32> = Vec::with_capacity(steps);
+        let mut descriptors: Vec<(VolumeId, [u32; 3])> = Vec::with_capacity(bricks);
+        let flag_capacity = flags.capacity();
+        let descriptor_capacity = descriptors.capacity();
+        let view = ViewBox {
+            centre: Pt::<World>::new(0.5, 0.5, 0.5),
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            half_extent_mm: [2.0, 2.0, 2.0],
+            millimetres_per_pixel: 1.0,
+        };
+        let mut keys = Vec::new();
+        for level in (0..2).rev() {
+            let selected = volume.level(level);
+            assert!(selected.is_ok(), "the fixture has level {level}");
+            let Ok(selected) = selected else {
+                return;
+            };
+            let level_steps = selected.dims[2] as usize;
+            assert!(
+                level_steps <= steps,
+                "level {level} steps exceed the reservation"
+            );
+            flags.clear();
+            flags.resize(level_steps, 0);
+            keys.clear();
+            let selected_bricks =
+                volume.select_bricks(&view, level, Footprint::Cells, VolumeId(1), &mut keys);
+            assert!(selected_bricks.is_ok(), "the fixture selects level {level}");
+            assert!(
+                keys.len() <= bricks,
+                "level {level} visible bricks exceed the slot reservation"
+            );
+            descriptors.clear();
+            descriptors.extend(keys.iter().map(|key| (key.volume, key.brick)));
+            assert_eq!(
+                (flags.capacity(), descriptors.capacity()),
+                (flag_capacity, descriptor_capacity),
+                "level {level} grew the scratch"
+            );
+        }
     }
 }

@@ -272,14 +272,15 @@ upload increments it by one and replaces any texture already held for that
 increment `brick_uploads`, `uploads`, or `lut_uploads`. `install_recovered`
 drops the brick textures and their stamps and does not increment the counter.
 `volume_brick_textures` counts a volume's textures, bound or not. The
-volume worker binds only the level 0 bricks a camera's ray hull meets.
-After every row of a frame has finished, `settle_volume_ray_bricks`
+volume worker binds only the bricks of the level F-120 selects that the
+camera's ray hull meets. F-121 draws that level. After every row of a frame
+has finished, `settle_volume_ray_bricks`
 releases the textures no row binds when the volume holds more textures than
 `volume_ray_brick_slots` or when no row binds any texture of the volume.
 Nothing is released while the frame's rows are still committing or
 refusing. Removing a ray row outside a frame, as leaving 3D does, releases
-every texture no row binds. There is no byte-budget eviction. Drawing the
-level F-120 selects, the indirection texture and prefetch are HLD section
+every texture no row binds. There is no byte-budget eviction. The
+indirection texture and prefetch are HLD section
 30 and are not built. The host brick is not inserted into `BrickCache` after
 a successful copy.
 
@@ -294,7 +295,9 @@ is bound to drops that ray and marks the viewport data-dirty. The next tick
 is `Unavailable` until `bind_volume_ray` builds views of the new texture.
 Tier C returns `BrickUploadError::Unavailable`
 before a cut and before a stamp write. A grid product that does not fit in
-`u32` is `ProgressError::Grid`. Coarser levels are not uploaded.
+`u32` is `ProgressError::Grid`. `sync_volume` uploads level 0 only. The ray worker
+uploads a coarser level's brick through `cut_level_brick` when it draws that
+level.
 `ProgressReport` returns `present_count` and `dims[2]`. `sync_volume` takes
 the same `&ResolvedAdapter` `upload_brick` already requires.
 
@@ -348,8 +351,9 @@ an index past a volume face clamps to the face, as the reference renderer's
 clamp-to-edge texture does, and a neighbour in a brick that is not bound reads
 the centre's value. With diffuse above 0 that happens only while the
 progressive prefix is incomplete. At diffuse 0 the binding leaves margin
-bricks out and the neighbour cannot change the shade. Spacing is the last
-three words of the 48-byte ray header. The fixed-axis light keeps its decreasing-index direction.
+bricks out and the neighbour cannot change the shade. Spacing is three of
+the four trailing floats of the 64-byte ray header, and the fourth is the
+level-zero opacity reference step. The fixed-axis light keeps its decreasing-index direction.
 Camera light points toward the eye in the volume's physical basis. Shade
 is ambient when the gradient length is 0.
 Otherwise it is `ambient + diffuse * abs(dot(n, light))`, two-sided as the
@@ -377,6 +381,22 @@ limit of zero, a ready count of zero, or a count above that room returns
 error before any texture for that call is created. The ray does not draw a
 subset. The caller slice is not compared with `Volume::ready_bricks`.
 
+**The residency row reserves the finest level the worker can draw.** The
+first bind fixes the row width at `max(dims, residency_capacity)`, capped at
+the device `max_texture_dimension_2d`. F-121's worker supplies level 0's
+longest axis, so a coarse first bind leaves room for a finer level at the
+same viewport. A later bind whose requested axis or step count exceeds that
+capacity returns `CapacityExhausted` before any upload and keeps the previous
+binding. A single-level source supplies zero, which keeps the `max(dims)`
+rule.
+
+**F-121's worker reserves its request scratch at row registration.** The
+per-request flag vector takes level 0's step count, the finest grid, and
+the descriptor vector takes the graph's brick slot cap, so no selected
+level's steps and no view's visible count exceeds them. A coarse-to-finer
+zoom refills both without growing either, and staged upload pooling stays
+with F-122.
+
 **Tier C returns `TierCUnavailable`.** `RenderGraph::new`,
 `volume_ray_admission`, `set_opacity`, `set_shade` and `set_clip_planes` refuse CPU before an image exists.
 This story does not return a CPU vector of ray colours. F-X005 owns that path.
@@ -387,14 +407,24 @@ for a volume viewport. The ray pass does not accept `set_view`.
 
 `VolumeRayCamera::fit` constructs the patient-space orthographic camera
 against the device pixel extent and the volume's physical dimensions.
-`set_volume_ray_camera` writes a 96-byte uniform after verifying that the
-camera matches the bound volume and target. An equal update writes nothing
-and leaves the row clean. A prospective extent can be checked before
-reconfiguring the surface. A ray intersects voxel-centred bounds and walks
-the positive-length intervals, advancing all axes tied at a crossing.
-For opacity `a`, chord length `d` in millimetres and minimum voxel spacing
-`s`, the ray uses `1 - pow(1 - a, d / s)` and preserves the exact zero and
-one endpoints. Fixed-axis callers keep the per-voxel integral.
+`VolumeRayCamera::at_level` re-expresses that camera in a drawn level's
+index space by inverting F-119's half-voxel map, so its patient centre,
+device pixel size, view box and ray diameter are unchanged. The bound
+source carries that level's dimensions, spacing and voxel-zero patient
+origin, and `set_volume_ray_camera` writes a 96-byte uniform after verifying
+that the camera matches the bound level and target. An equal update writes
+nothing and leaves the row clean. A prospective extent can be checked
+before reconfiguring the surface. A ray intersects voxel-centred bounds and
+walks the positive-length intervals, advancing all axes tied at a crossing.
+The camera path clips the whole ray once against the six plane half-spaces,
+then each segment contributes its intersection with the kept interval, so a
+plane through a voxel centre keeps half that voxel's chord. A zero-width
+intersection adds nothing even at full opacity. For opacity `a`, chord
+length `d` in millimetres and the level-zero minimum spacing `ds_ref`, the
+ray uses `1 - pow(1 - a, d / ds_ref)` and preserves the exact zero and one
+endpoints. The drawn level's own spacing drives the gradient differentials
+only. Fixed-axis callers keep the per-voxel integral and their centre clip
+test.
 
 The worker checks the complete candidate's brick count against the graph's
 actual compiled slots before staging. At most one new ready brick enters

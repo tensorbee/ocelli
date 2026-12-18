@@ -567,7 +567,7 @@ fn the_ray_binds_the_declared_container_and_refuses_a_disagreement() {
         level: 0,
         brick: coord,
     };
-    let bricks = [ocelli_render::VolumeBrick { key: &key, coord }];
+    let bricks = [ocelli_render::VolumeBrick { key, coord }];
     let ray_source = || ocelli_render::VolumeRaySource {
         bricks: &bricks,
         edge: volume.brick_grid().edge,
@@ -577,6 +577,8 @@ fn the_ray_binds_the_declared_container_and_refuses_a_disagreement() {
         spacing_mm: [1.0, 1.0, 1.0],
         origin_mm: [0.0, 0.0, 0.0],
         direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        residency_capacity: 0,
+        opacity_reference_step_mm: 1.0,
     };
     // The agreeing declaration binds.
     let (view, _texture) = target(context.device(), 1);

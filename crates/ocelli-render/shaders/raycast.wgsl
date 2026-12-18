@@ -42,6 +42,10 @@ struct RayParams {
     spacing_x : f32,
     spacing_y : f32,
     spacing_z : f32,
+    // F-121. The level-zero minimum spacing, HLD 30.1's ds_ref. A coarse
+    // level's longer segment is corrected against this, never against its
+    // own spacing.
+    opacity_reference_step_mm : f32,
     coords : array<vec4<u32>, __RAY_SLOTS__>,
 }
 
@@ -251,12 +255,15 @@ fn shade_of(gradient : vec3<f32>, light : vec3<f32>) -> f32 {
     return ambient + diffuse * facing;
 }
 
-fn patient_point(voxel : vec3<i32>) -> vec3<f32> {
-    let index = vec3<f32>(voxel);
+fn patient_at(index : vec3<f32>) -> vec3<f32> {
     return crop.origin.xyz
         + crop.axis_x.xyz * (ray.spacing_x * index.x)
         + crop.axis_y.xyz * (ray.spacing_y * index.y)
         + crop.axis_z.xyz * (ray.spacing_z * index.z);
+}
+
+fn patient_point(voxel : vec3<i32>) -> vec3<f32> {
+    return patient_at(vec3<f32>(voxel));
 }
 
 fn sample_kept(point : vec3<f32>) -> bool {
@@ -274,9 +281,17 @@ fn sample_kept(point : vec3<f32>) -> bool {
 }
 
 // Return light and opacity for a complete voxel in a ready
-// brick. A missing brick or clipped centre contributes no opacity.
-fn voxel_sample(voxel : vec3<i32>, light : vec3<f32>, length_in_min_spacing : f32) -> vec4<f32> {
-    if (!sample_kept(patient_point(voxel))) {
+// brick. A missing brick contributes no opacity. `require_kept` is the
+// fixed-axis centre test: a step whose centre is clipped adds nothing. A
+// camera ray clips its whole span once and passes a positive kept length,
+// so a voxel the plane only partly covers still contributes that part.
+fn voxel_sample(
+    voxel : vec3<i32>,
+    light : vec3<f32>,
+    length_in_min_spacing : f32,
+    require_kept : bool,
+) -> vec4<f32> {
+    if (require_kept && !sample_kept(patient_point(voxel))) {
         return vec4<f32>(0.0);
     }
     let index = vec3<u32>(voxel);
@@ -321,9 +336,50 @@ fn fixed_ray(px : u32, py : u32) -> vec4<f32> {
             continue;
         }
         let voxel = voxel_of(px, py, step);
-        result = composite(result, voxel_sample(voxel, light_toward_near(), 1.0));
+        result = composite(result, voxel_sample(voxel, light_toward_near(), 1.0, true));
     }
     return result;
+}
+
+// F-121. The part of the whole ray the clip planes keep, in ray
+// millimetres. The kept half-space is `dot(point - origin, normal) >= 0`,
+// and the patient point is linear in the ray parameter, so each active
+// plane contributes one linear bound and the intersection is one interval.
+// A zero-width result clips the whole ray. An axis-aligned face through a
+// voxel shortens that voxel's segment, which the level-zero reference then
+// corrects.
+fn clipped_ray(start : vec3<f32>, velocity : vec3<f32>, entry : f32, exit : f32) -> vec2<f32> {
+    let base = patient_at(start + entry * velocity);
+    let rate = crop.axis_x.xyz * (ray.spacing_x * velocity.x)
+        + crop.axis_y.xyz * (ray.spacing_y * velocity.y)
+        + crop.axis_z.xyz * (ray.spacing_z * velocity.z);
+    var low = entry;
+    var high = exit;
+    for (var i = 0u; i < 6u; i = i + 1u) {
+        let normal = crop.planes[i].normal;
+        if (normal.w == 0.0) {
+            continue;
+        }
+        let offset = dot(base - crop.planes[i].origin.xyz, normal.xyz);
+        let slope = dot(rate, normal.xyz);
+        if (slope == 0.0) {
+            if (offset < 0.0) {
+                return vec2<f32>(entry, entry);
+            }
+        } else {
+            // offset + slope * (t - entry) >= 0.
+            let crossing = entry - offset / slope;
+            if (slope > 0.0) {
+                low = max(low, crossing);
+            } else {
+                high = min(high, crossing);
+            }
+        }
+    }
+    if (high <= low) {
+        return vec2<f32>(entry, entry);
+    }
+    return vec2<f32>(low, high);
 }
 
 fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
@@ -352,12 +408,16 @@ fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
     if (!(entry < exit)) {
         return vec4<f32>(0.0);
     }
+    let clipped = clipped_ray(start, velocity, entry, exit);
+    if (!(clipped.x < clipped.y)) {
+        return vec4<f32>(0.0);
+    }
     let delta = vec3<i32>(sign(velocity));
     let shifted = start + entry * velocity + vec3<f32>(0.5);
     // An exact boundary starts in the voxel entered in the walk direction.
     let first = select(floor(shifted), ceil(shifted) - vec3<f32>(1.0), delta < vec3<i32>(0));
     var voxel = clamp(vec3<i32>(first), vec3<i32>(0), dims - vec3<i32>(1));
-    let min_spacing = min(ray.spacing_x, min(ray.spacing_y, ray.spacing_z));
+    let reference = ray.opacity_reference_step_mm;
     let half_step = 0.5 * vec3<f32>(delta);
     var result = vec4<f32>(0.0);
     for (var i = 0u; i < camera.extent.z; i += 1u) {
@@ -373,8 +433,18 @@ fn camera_ray(pixel : vec2<u32>) -> vec4<f32> {
         }
         let next = min(exit, min(crossing.x, min(crossing.y, crossing.z)));
         if (next > entry) {
-            let sample = voxel_sample(voxel, camera.light.xyz, (next - entry) / min_spacing);
-            result = composite(result, sample);
+            let low = max(entry, clipped.x);
+            let high = min(next, clipped.y);
+            // A zero-width span adds nothing, including at full opacity.
+            if (high > low) {
+                let sample = voxel_sample(
+                    voxel,
+                    camera.light.xyz,
+                    (high - low) / reference,
+                    false,
+                );
+                result = composite(result, sample);
+            }
         }
         if (next >= exit) {
             break;

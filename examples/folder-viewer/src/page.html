@@ -22762,9 +22762,10 @@ function volumeSendRay(vp) {
   }, null, (reply) => volumeRayReply(vp, generation, seq, reply));
 }
 
-// F-120. A first 3D entry whose view reaches more level 0 bricks than the
-// device can bind retries at twice the zoom, up to this zoom, so a large
-// volume opens at the first of zoom 2, 4 and 8 that the device can draw.
+// F-120. A first 3D entry whose view reaches more bricks of the selected
+// level than the device can bind retries at twice the zoom, up to this zoom,
+// so a large volume opens at the first of zoom 2, 4 and 8 that the device can
+// draw.
 const VOLUME_RAY_CAPACITY_ZOOM = 8;
 
 function volumeRayReply(vp, generation, seq, reply) {
@@ -23512,7 +23513,7 @@ function volumeRayLodText(facts) {
     return `Level selection unavailable: ${VOLUME_RAY_LOD_UNAVAILABLE[lod.state] ?? lod.state}`;
   }
   return `Level ${lod.level} selected, ${lod.visibleBricks} of ${lod.totalBricks} bricks in view. ` +
-    `Drawing level 0, ${facts.residentBricks} of ${facts.totalBricks} bricks bound.`;
+    `Drawing level ${lod.level}, ${facts.residentBricks} of ${facts.totalBricks} bricks bound.`;
 }
 
 function volumeRayLodChip(facts) {
@@ -23526,10 +23527,10 @@ function volumeRefuseSentence(reply, held = false) {
   const name = reply && reply.name ? reply.name : "";
   if (name === "ray-capacity" && reply.lod?.state === "available") {
     const outcome = held
-      ? "More level 0 bricks are in view than the GPU can bind, so the previous 3D view stays."
-      : `Even at zoom ${VOLUME_RAY_CAPACITY_ZOOM}, more level 0 bricks are in view than the GPU can bind.`;
+      ? `More level ${reply.lod.level} bricks are in view than the GPU can bind, so the previous 3D view stays.`
+      : `Even at zoom ${VOLUME_RAY_CAPACITY_ZOOM}, more level ${reply.lod.level} bricks are in view than the GPU can bind.`;
     volumeSentence(`The volume route refused: ray-capacity. ${outcome} ` +
-      `Level ${reply.lod.level} is selected for this view and is not drawn yet.`);
+      `Level ${reply.lod.level} is selected for this view and cannot be drawn.`);
     return;
   }
   volumeSentence(name ? "The volume route refused: " + name + "." : "The volume route refused the request.");

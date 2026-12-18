@@ -540,6 +540,17 @@ fn read_pixel(context: &ocelli_render::GpuContext, target: &wgpu::Texture) -> [f
     pixel
 }
 
+/// Two traversals accumulate in different orders, so the same physical view
+/// may differ by the readback's two ULP, never more.
+fn assert_same_ray(left: [f32; 4], right: [f32; 4]) {
+    for (lane, (got, expected)) in left.iter().zip(right).enumerate() {
+        assert!(
+            within_two_ulp(*got, expected),
+            "lane {lane}: {got} is not within 2 ULP of {expected}"
+        );
+    }
+}
+
 fn assert_ray(pixel: [f32; 4], colour: f32, alpha: f32) {
     assert!(
         within_two_ulp(pixel[0], colour),
@@ -618,7 +629,7 @@ fn camera_row_into(
     let bricks: Vec<_> = keys
         .iter()
         .map(|key| VolumeBrick {
-            key,
+            key: *key,
             coord: key.brick,
         })
         .collect();
@@ -638,9 +649,85 @@ fn camera_row_into(
             spacing_mm: spacing_of(volume),
             origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
             direction: direction_of(volume),
+            residency_capacity: 0,
+            opacity_reference_step_mm: reference_step(spacing_of(volume)),
         },
     )?;
     Ok((viewport, texture))
+}
+
+// F-121. Bind one source at an explicit dims and reservation. The first
+// bind fixes the residency row; later binds reuse it.
+fn bind_test_source(
+    fixture: &mut RayFixture,
+    viewport: ViewportId,
+    bricks: &[VolumeBrick],
+    dims: [u32; 3],
+    residency_capacity: u32,
+) -> Result<(), GraphError> {
+    let flags = vec![0; usize::try_from(dims[2]).unwrap_or(0)];
+    fixture.graph.bind_volume_ray(
+        &fixture.context,
+        &fixture.adapter,
+        viewport,
+        VolumeRaySource {
+            bricks,
+            edge: 64,
+            dims,
+            flags: &flags,
+            sampled_limit: fixture.limit,
+            spacing_mm: [1.0; 3],
+            origin_mm: ORIGIN_MM,
+            direction: IDENTITY_DIRECTION,
+            residency_capacity,
+            opacity_reference_step_mm: 1.0,
+        },
+    )
+}
+
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_coarse_first_bind_reserves_the_level_zero_residency_capacity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([64, 1, 1]);
+    volume.place(0, &[64; 64])?;
+    fixture
+        .graph
+        .sync_volume(&fixture.context, &fixture.adapter, VolumeId(1), &volume)?;
+    let (view, _texture) = target(fixture.context.device());
+    let source = dummy_source(fixture.context.device());
+    let chain = exact_chain(127.5, 255.0);
+    let viewport = fixture.graph.register(
+        &fixture.context,
+        view,
+        source,
+        Pass::VolumeRaycast(VolumePass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+            axis: RayAxis::Slice,
+            from_far: false,
+        }),
+        StoredRoute::Tabled {
+            first: 0,
+            count: 256,
+        },
+    )?;
+    let coord = [0, 0, 0];
+    let key = key_at(1, coord);
+    let bricks = [VolumeBrick { key, coord }];
+    // The coarse first bind reserves level 0's 64-voxel axis.
+    bind_test_source(&mut fixture, viewport, &bricks, [32, 1, 1], 64)?;
+    // A finer level within the reservation succeeds.
+    bind_test_source(&mut fixture, viewport, &bricks, [64, 1, 1], 64)?;
+    // A request above the reservation refuses before any upload.
+    let uploads = fixture.graph.brick_uploads();
+    assert_eq!(
+        bind_test_source(&mut fixture, viewport, &bricks, [65, 1, 1], 64),
+        Err(GraphError::CapacityExhausted)
+    );
+    assert_eq!(fixture.graph.brick_uploads(), uploads);
+    Ok(())
 }
 
 #[test]
@@ -903,8 +990,16 @@ fn volume_camera_keeps_the_rotated_patient_clip_boundary() -> Result<(), Box<dyn
         .set_volume_ray_camera(&fixture.context, row, camera)?;
 
     // Column centres lie at patient y=20, 20.5 and 21 mm. Both directions
-    // keep the middle centre. The 0.5 mm chords have exactly flat alpha.
-    for (direction_y, colour) in [(1.0, 110.0 / 255.0), (-1.0, 40.0 / 255.0)] {
+    // keep the middle centre, and F-121 shortens that voxel's segment to
+    // the half the plane keeps. Its 0.25 mm chord corrects to
+    // `1 - sqrt(1/2)` against the 0.5 mm reference. The full 0.5 mm chord
+    // stays at alpha 0.5.
+    let half = 0.5_f32.powf(0.5);
+    let partial = 1.0 - half;
+    let plus = (120.0_f32 / 255.0) * partial + (1.0 - partial) * (200.0_f32 / 255.0) * 0.5;
+    let minus = (20.0_f32 / 255.0) * 0.5 + (1.0 - 0.5) * (120.0_f32 / 255.0) * partial;
+    let alpha = 0.5 + 0.5 * partial;
+    for (direction_y, colour) in [(1.0, plus), (-1.0, minus)] {
         let plane = ClipPlane {
             origin_mm: [10.0, 20.5, 30.0],
             normal: [0.0, direction_y, 0.0],
@@ -919,7 +1014,7 @@ fn volume_camera_keeps_the_rotated_patient_clip_boundary() -> Result<(), Box<dyn
                 passes: 1
             }
         );
-        assert_ray(read_pixel(&fixture.context, &texture), colour, 0.75);
+        assert_ray(read_pixel(&fixture.context, &texture), colour, alpha);
     }
     Ok(())
 }
@@ -1073,7 +1168,7 @@ fn draw_ray_table(
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     assert!(
         fixture
             .graph
@@ -1090,6 +1185,8 @@ fn draw_ray_table(
                     spacing_mm: [1.0, 1.0, 1.0],
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
@@ -1161,7 +1258,7 @@ fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     let source = VolumeRaySource {
         bricks: &bricks,
         edge: volume.brick_grid().edge,
@@ -1171,6 +1268,8 @@ fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
         spacing_mm: [1.0, 1.0, 1.0],
         origin_mm: ORIGIN_MM,
         direction: IDENTITY_DIRECTION,
+        residency_capacity: 0,
+        opacity_reference_step_mm: reference_step(spacing_of(&volume)),
     };
     assert!(
         fixture
@@ -1217,6 +1316,8 @@ fn a_replaced_brick_is_not_sampled_until_the_ray_is_bound_again() {
         spacing_mm: [1.0, 1.0, 1.0],
         origin_mm: ORIGIN_MM,
         direction: IDENTITY_DIRECTION,
+        residency_capacity: 0,
+        opacity_reference_step_mm: reference_step(spacing_of(&volume)),
     };
     assert!(
         fixture
@@ -1301,11 +1402,11 @@ fn two_ready_bricks_both_contribute() {
     let far_key = key_at(1, far);
     let bricks = [
         VolumeBrick {
-            key: &near_key,
+            key: near_key,
             coord: near,
         },
         VolumeBrick {
-            key: &far_key,
+            key: far_key,
             coord: far,
         },
     ];
@@ -1355,6 +1456,8 @@ fn two_ready_bricks_both_contribute() {
                     spacing_mm: [1.0, 1.0, 1.0],
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
@@ -1403,7 +1506,7 @@ fn set_opacity_does_not_upload_bricks() {
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     let chain = exact_chain(127.5, 255.0);
     let (view, texture) = target(fixture.context.device());
     let source = dummy_source(fixture.context.device());
@@ -1441,6 +1544,8 @@ fn set_opacity_does_not_upload_bricks() {
                     spacing_mm: [1.0, 1.0, 1.0],
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
@@ -1629,7 +1734,7 @@ fn draw_centre(samples: [u16; 3], weights: Option<&ShadeWeights>) -> Option<[f32
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     assert!(
         fixture
             .graph
@@ -1646,6 +1751,8 @@ fn draw_centre(samples: [u16; 3], weights: Option<&ShadeWeights>) -> Option<[f32
                     spacing_mm: [1.0, 1.0, 1.0],
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
@@ -1748,7 +1855,7 @@ fn light_against_the_gradient_lights_two_sided() {
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     let before = fixture.graph.brick_uploads();
     assert!(
         fixture
@@ -1766,6 +1873,8 @@ fn light_against_the_gradient_lights_two_sided() {
                     spacing_mm: [1.0, 1.0, 1.0],
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
@@ -1813,6 +1922,209 @@ fn a_zero_gradient_uses_the_ambient_weight() {
         return;
     };
     assert_ray(pixel, (200.0_f32 / 255.0) * 0.25, 0.5);
+}
+
+/// Bind one level's single brick and draw the same physical view through it.
+///
+/// The fixture is `4 x 4 x 4` at 1 mm, level 1 is `2 x 2 x 2` at 2 mm, so
+/// the sampled level's minimum spacing really changes from 1 mm to 2 mm.
+/// A shader that divides by the sampled level's minimum spacing therefore
+/// gives 3/4 at level 1 where the level-zero reference gives 15/16.
+fn draw_level(
+    fixture: &mut RayFixture,
+    volume: &Volume,
+    viewport: ViewportId,
+    texture: &wgpu::Texture,
+    level: u32,
+    clip: &[ClipPlane],
+    opacity: &OpacityTable,
+) -> Result<[f32; 4], Box<dyn std::error::Error>> {
+    let geometry = *volume.level(level)?;
+    let level0_origin = volume.level_voxel_to_level0(level, [0.0, 0.0, 0.0])?;
+    let origin = volume.voxel_world(level0_origin);
+    let origin_mm = [origin.x, origin.y, origin.z];
+    let key = BrickKey {
+        volume: VolumeId(1),
+        level,
+        brick: [0, 0, 0],
+    };
+    if fixture.graph.brick_texture(&key).is_none() {
+        fixture
+            .graph
+            .upload_brick(
+                &fixture.context,
+                &fixture.adapter,
+                key,
+                volume.cut_level_brick(level, [0, 0, 0])?,
+            )
+            .map_err(|(_, error)| error)?;
+    }
+    let bricks = [VolumeBrick {
+        key,
+        coord: [0, 0, 0],
+    }];
+    let flags = vec![0; usize::try_from(geometry.dims[2])?];
+    fixture.graph.bind_volume_ray(
+        &fixture.context,
+        &fixture.adapter,
+        viewport,
+        VolumeRaySource {
+            bricks: &bricks,
+            edge: volume.brick_grid_at(level)?.edge,
+            dims: geometry.dims,
+            flags: &flags,
+            sampled_limit: fixture.limit,
+            spacing_mm: geometry.spacing.map(ocelli_viewport::view::f32_from_f64),
+            origin_mm,
+            direction: direction_of(volume),
+            residency_capacity: 0,
+            opacity_reference_step_mm: 1.0,
+        },
+    )?;
+    let camera = VolumeRayCamera::fit(volume, [1, 1], 0.0, 0.0, [0.0; 2], 1.0)?
+        .at_level(geometry.dims, geometry.spacing, origin_mm)
+        .ok_or("the level camera rebase was refused")?;
+    fixture
+        .graph
+        .set_volume_ray_camera(&fixture.context, viewport, camera)?;
+    fixture.graph.set_volume_ray_appearance(
+        &fixture.context,
+        viewport,
+        opacity,
+        ocelli_render::colour::VolumeRayColour::Grayscale,
+        &ShadeWeights::unlit(),
+        clip,
+    )?;
+    assert_eq!(
+        fixture.graph.tick(&fixture.context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    Ok(read_pixel(&fixture.context, texture))
+}
+
+/// F-121, AC2. Level 0 is four 1 mm segments at alpha 0.5, so
+/// `1 - 0.5^4 = 15/16`. Level 1 is two 2 mm segments corrected against the
+/// level-zero 1 mm reference: each alpha is `1 - 0.5^2 = 3/4`, so
+/// `1 - (1/4)^2 = 15/16`. A clip keeping 3 mm leaves one 2 mm segment
+/// (3/4) and one 1 mm segment (1/2), so `1 - (1/4)(1/2) = 7/8`.
+/// HLD section 30.1, `alpha' = 1 - (1 - alpha)^(ds / ds_ref)`.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn adaptive_level_one_uses_the_level_zero_reference_step() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut fixture = open_ray().ok_or("expected a real GPU adapter")?;
+    let mut volume = empty_volume([4, 4, 4]);
+    for z in 0..4 {
+        volume.place(z, &[200; 16])?;
+    }
+    assert_eq!(volume.append_level([2, 2, 2], &[200; 8])?, 1);
+    fixture
+        .graph
+        .sync_volume(&fixture.context, &fixture.adapter, VolumeId(1), &volume)?;
+    let route = StoredRoute::Tabled {
+        first: 0,
+        count: 256,
+    };
+    let chain = exact_chain(127.5, 255.0);
+    let (view, texture) = target(fixture.context.device());
+    let source = dummy_source(fixture.context.device());
+    let viewport = fixture.graph.register(
+        &fixture.context,
+        view,
+        source,
+        Pass::VolumeRaycast(VolumePass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+            axis: RayAxis::Slice,
+            from_far: false,
+        }),
+        route,
+    )?;
+    let flat = OpacityTable::preset(OpacityPreset::Flat);
+    let colour = (200.0_f32 / 255.0) * (15.0 / 16.0);
+    let zero = OpacityTable::from_entries(&[0.0; 256])?;
+    let full = OpacityTable::from_entries(&[1.0; 256])?;
+    // The same physical 4 mm support through level 0 and level 1. A
+    // level-local reference gives 3/4 at level 1, so the comparison is the
+    // assertion that rejects it.
+    let level0 = draw_level(&mut fixture, &volume, viewport, &texture, 0, &[], &flat)?;
+    assert_ray(level0, colour, 15.0 / 16.0);
+    let level1 = draw_level(&mut fixture, &volume, viewport, &texture, 1, &[], &flat)?;
+    assert_ray(level1, colour, 15.0 / 16.0);
+    assert_same_ray(level0, level1);
+    // Zero and full opacity are controls the correction must leave alone.
+    assert_ray(
+        draw_level(&mut fixture, &volume, viewport, &texture, 1, &[], &zero)?,
+        0.0,
+        0.0,
+    );
+    assert_ray(
+        draw_level(&mut fixture, &volume, viewport, &texture, 1, &[], &full)?,
+        200.0 / 255.0,
+        1.0,
+    );
+    // A +Z face at 2.5 mm keeps 3 mm of the 4 mm support.
+    let clip = [ClipPlane {
+        origin_mm: [0.0, 0.0, 2.5],
+        normal: [0.0, 0.0, -1.0],
+    }];
+    let cut = (200.0_f32 / 255.0) * (7.0 / 8.0);
+    assert_ray(
+        draw_level(&mut fixture, &volume, viewport, &texture, 0, &clip, &flat)?,
+        cut,
+        7.0 / 8.0,
+    );
+    assert_ray(
+        draw_level(&mut fixture, &volume, viewport, &texture, 1, &clip, &flat)?,
+        cut,
+        7.0 / 8.0,
+    );
+    // Noncentral crossings, both signs. A plane at 2.0 mm keeps half of
+    // level 1's second 2 mm voxel, whose centre at 2.5 mm is clipped. A
+    // plane at 1.0 mm keeps half of the first. Both leave one full 2 mm
+    // segment (3/4) and one half segment (1 - sqrt(1/2)), so
+    // `1 - (1/4) * sqrt(1/2)` at either level. A centre test would drop
+    // the partial voxel entirely and give 3/4.
+    let partial = 1.0 - 0.25 * 0.5_f32.powf(0.5);
+    let colour = (200.0_f32 / 255.0) * partial;
+    for plane in [
+        ClipPlane {
+            origin_mm: [0.0, 0.0, 2.0],
+            normal: [0.0, 0.0, -1.0],
+        },
+        ClipPlane {
+            origin_mm: [0.0, 0.0, 1.0],
+            normal: [0.0, 0.0, 1.0],
+        },
+    ] {
+        let planes = [plane];
+        let level0 = draw_level(&mut fixture, &volume, viewport, &texture, 0, &planes, &flat)?;
+        let level1 = draw_level(&mut fixture, &volume, viewport, &texture, 1, &planes, &flat)?;
+        assert_ray(level0, colour, partial);
+        assert_ray(level1, colour, partial);
+        assert_same_ray(level0, level1);
+    }
+    // A plane that keeps none of the ray contributes nothing even at full
+    // opacity, where the correction is skipped.
+    let none = [ClipPlane {
+        origin_mm: [0.0, 0.0, -1.0],
+        normal: [0.0, 0.0, -1.0],
+    }];
+    assert_ray(
+        draw_level(&mut fixture, &volume, viewport, &texture, 1, &none, &full)?,
+        0.0,
+        0.0,
+    );
+    Ok(())
+}
+
+/// F-121. The level-zero reference step a single-level producer supplies,
+/// the minimum spacing the shader used before this story.
+fn reference_step(spacing: [f32; 3]) -> f32 {
+    spacing.iter().copied().fold(f32::INFINITY, f32::min)
 }
 
 fn spacing_of(volume: &Volume) -> [f32; 3] {
@@ -1883,7 +2195,7 @@ fn draw_clip(samples: &[u8], spacing_z: f64, planes: Option<&[ClipPlane]>) -> Op
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     let flags = vec![1_u32; samples.len()];
     assert!(
         fixture
@@ -1901,6 +2213,8 @@ fn draw_clip(samples: &[u8], spacing_z: f64, planes: Option<&[ClipPlane]>) -> Op
                     spacing_mm: spacing_of(&volume),
                     origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
                     direction: direction_of(&volume),
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
@@ -2036,7 +2350,7 @@ fn a_refused_plane_list_keeps_the_clipped_colour() {
         unreachable!("one ready brick");
     };
     let key = key_at(1, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     let before = fixture.graph.brick_uploads();
     assert!(
         fixture
@@ -2054,6 +2368,8 @@ fn a_refused_plane_list_keeps_the_clipped_colour() {
                     spacing_mm: spacing_of(&volume),
                     origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
                     direction: direction_of(&volume),
+                    residency_capacity: 0,
+                    opacity_reference_step_mm: reference_step(spacing_of(&volume)),
                 },
             )
             .is_ok()
