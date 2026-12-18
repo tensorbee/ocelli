@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import dcmjs from "dcmjs";
 
 import type { ContentItem } from "./sr.js";
+import { DOCUMENT_INPUT_MAX_BYTES } from "./document-codec.js";
 import { readTid1500, writeTid1500, type TidSource } from "./tid1500.js";
 
 const concept: ContentItem["concept"] = {
@@ -104,6 +105,23 @@ describe("TID 1500", () => {
     expect(dataset.SOPClassUID).toBe("1.2.840.10008.5.1.4.1.1.88.34");
   });
 
+  it("writes the required root Value Type the legacy writer omitted", () => {
+    // PS3.3 C.17.2 makes Value Type (0040,A040) Type 1 at the document root.
+    // dcmjs 0.52.2 omitted it; F-330 writes it, and dcmjs still reads the
+    // bytes. This is the one deliberate writer semantic difference.
+    const bytes = writeTid1500([numItem(2, true)], source);
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const copy = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(copy).set(bytes);
+    const dict = dcmjs.data.DicomMessage.readFile(copy);
+    const dataset = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.dict);
+    expect(dataset.ValueType).toBe("CONTAINER");
+    expect(readTid1500(bytes)).toHaveLength(1);
+  });
+
   it("returns nothing for a refused tree, a root with no NUM, and an empty source", () => {
     const bad: ContentItem = {
       relationship: "CONTAINS",
@@ -134,6 +152,22 @@ describe("TID 1500", () => {
     expect(writeTid1500([two], source)).toBeNull();
   });
 
+  it("returns nothing for a null or undefined list instead of throwing", () => {
+    expect(writeTid1500(null as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500(undefined as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500({} as unknown as ContentItem[], source)).toBeNull();
+  });
+
+  it("returns nothing for a detached buffer or view", () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(readTid1500(buffer)).toBeNull();
+    const view = new Uint8Array(new ArrayBuffer(8));
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(readTid1500(view)).toBeNull();
+    expect(readTid1500(-1 as unknown as ArrayBuffer)).toBeNull();
+  });
+
   it("reads template 1499 as nothing", () => {
     const bytes = writeTid1500([numItem(3, true)], source);
     expect(bytes).not.toBeNull();
@@ -154,6 +188,11 @@ describe("TID 1500", () => {
     const produced = rewritten.write();
     const view = produced instanceof Uint8Array ? produced : new Uint8Array(produced);
     expect(readTid1500(view)).toBeNull();
+  });
+
+  it("refuses a document above the input bound before it crosses to Wasm", () => {
+    const oversized = new Uint8Array(DOCUMENT_INPUT_MAX_BYTES + 1);
+    expect(readTid1500(oversized)).toBeNull();
   });
 
   it("reads two measurements in caller order", () => {

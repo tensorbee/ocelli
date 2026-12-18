@@ -12,7 +12,9 @@
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "lint": "eslint .",
+    "pretypecheck": "node scripts/document_wasm.mjs",
     "typecheck": "tsc --build",
+    "pretest": "node scripts/document_wasm.mjs",
     "test": "vitest run",
     "dev": "bin/folder-viewer-dev.mjs",
     "dev:boundary-demo": "bin/example-dev.sh",

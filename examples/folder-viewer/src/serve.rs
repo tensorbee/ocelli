@@ -196,7 +196,7 @@ struct Grey {
     shutter_state: ShutterState,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HtmlPage {
     Image,
     Use,
@@ -393,6 +393,7 @@ impl ServeContext {
             crate::csp::configured_main_policy(
                 served_page_source(HtmlPage::Image),
                 std::slice::from_ref(&config.connect_origin),
+                true,
             )
         });
         Self {
@@ -956,6 +957,7 @@ const LIBRARY_FILES: &[&str] = &[
     "cursor",
     "dicomweb",
     "dicomweb-viewer",
+    "document-codec",
     "errors",
     "events",
     "facts.generated",
@@ -964,6 +966,7 @@ const LIBRARY_FILES: &[&str] = &[
     "frame-cache",
     "frame-facts",
     "generated",
+    "generated/document-wasm",
     "index",
     "instance-bytes",
     "intersection",
@@ -1021,9 +1024,9 @@ fn library_root() -> std::path::PathBuf {
 /// The served library bytes, held per resolved file and shared.
 ///
 /// The bound: an entry exists only for a resolved file path from
-/// [`library_reply`]'s fixed match arms, which name the fixed module routes,
-/// dcmjs's one build and the names in [`LIBRARY_FILES`], or for the one
-/// fixed [`MARK_DOCUMENTS`] route. A request path that resolves to none of
+/// [`library_reply`]'s fixed match arms, which name the fixed module routes
+/// and the names in [`LIBRARY_FILES`], or for the one fixed
+/// [`MARK_DOCUMENTS`] route. A request path that resolves to none of
 /// them is refused before any read and never enters the map, so the map
 /// holds at most the bytes of that fixed set and never grows with traffic.
 /// A file entry is replaced, never added to: a request whose
@@ -1062,19 +1065,18 @@ enum LibraryPayload {
 static LIBRARY_BYTES: std::sync::LazyLock<std::sync::Mutex<LibraryBytes>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// `GET /lib/ocelli-core/<name>.js`, `GET /lib/dcmjs.js` and
-/// `GET /mark-documents.mjs`.
+/// `GET /lib/ocelli-core/<name>.js` and `GET /mark-documents.mjs`.
 ///
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
-/// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. The WASM package assets are also read by their
+/// by the request. The WASM package assets are also read by their
 /// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
 /// decode module from `crates/ocelli-wasm/pkg-decode`, the checks module
 /// from `crates/ocelli-wasm/pkg-checks`, the video module
 /// from `crates/ocelli-wasm/pkg-video` and the volume module from
 /// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
-/// `ocelli_wasm_bg.wasm` binary. Any other path
+/// `ocelli_wasm_bg.wasm` binary. The document module is embedded in Core
+/// and has no served asset. Any other path
 /// under `/lib/` is 404. A listed file that is not on disk is 404 with
 /// `X-Ocelli-Error: library`, and a missing module build with
 /// `X-Ocelli-Error: wasm`, which is how the page knows what is missing.
@@ -1252,14 +1254,6 @@ fn library_reply_through(
             "text/javascript; charset=utf-8",
             "library",
             "rendered capture is not built. Run npm run build -w @ocelli/folder-viewer in the repository",
-        ),
-        "/lib/dcmjs.js" => (
-            Some(LibraryPayload::File(
-                root.join("node_modules/dcmjs/build/dcmjs.es.js"),
-            )),
-            "text/javascript; charset=utf-8",
-            "library",
-            "dcmjs is not installed. Run npm ci in the repository",
         ),
         // The compiled-in marks script, served from the same shared cache
         // as the `/lib/` files instead of copied per request. There is no
@@ -4428,6 +4422,8 @@ fn write_reply_by(
         head.push_str("Content-Security-Policy: ");
         if let (HtmlPage::Image, Some(p)) = (page, policy) {
             head.push_str(p);
+        } else if page == HtmlPage::Image {
+            head.push_str(crate::csp::document_page_policy(served_page_source(page)));
         } else {
             head.push_str(crate::csp::page_policy(served_page_source(page)));
         }
@@ -7206,13 +7202,11 @@ mod tests {
 
     use crate::held::{GREY_CAP, N_MAX_PIXELS};
 
-    /// A root holding `packages/core/dist/index.js` and dcmjs's ES build.
+    /// A root holding `packages/core/dist/index.js` and its test fixtures.
     fn library_root(name: &str) -> Result<std::path::PathBuf, String> {
         let root = std::env::temp_dir().join(format!("ocelli-f213-{name}-{}", std::process::id()));
         let dist = root.join("packages/core/dist");
-        let dcmjs = root.join("node_modules/dcmjs/build");
         std::fs::create_dir_all(&dist).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&dcmjs).map_err(|error| error.to_string())?;
         std::fs::write(dist.join("index.js"), b"export const index = 1;\n")
             .map_err(|error| error.to_string())?;
         std::fs::write(dist.join("index.test.js"), b"export const test = 1;\n")
@@ -7220,8 +7214,6 @@ mod tests {
         std::fs::write(dist.join("other.js"), b"export const other = 1;\n")
             .map_err(|error| error.to_string())?;
         std::fs::write(root.join("packages/core/x.js"), b"export const x = 1;\n")
-            .map_err(|error| error.to_string())?;
-        std::fs::write(dcmjs.join("dcmjs.es.js"), b"export default {};\n")
             .map_err(|error| error.to_string())?;
         Ok(root)
     }
@@ -7439,6 +7431,7 @@ mod tests {
             let expected = crate::csp::configured_main_policy(
                 PAGE,
                 &[String::from("https://pacs.example:8443")],
+                true,
             );
             if policy != expected {
                 return Err(format!("{path} did not serve the configured main policy"));
@@ -7504,7 +7497,7 @@ mod tests {
         let (_, headers, _) = get_once(addr, "/")?;
         let policy = context_header(&headers, "Content-Security-Policy")
             .ok_or_else(|| "no policy on /".to_owned())?;
-        if policy != crate::csp::page_policy(PAGE) {
+        if policy != crate::csp::document_page_policy(PAGE) {
             return Err("the local server did not serve the cached main policy".to_owned());
         }
         Ok(())
@@ -7512,22 +7505,20 @@ mod tests {
 
     #[test]
     fn library_routes_serve_only_listed_modules() -> Result<(), String> {
-        // AC16. Only a name in `LIBRARY_FILES`, and dcmjs's one ES build,
-        // are read, from fixed directories under the root. The request
-        // never supplies a directory.
+        // AC16. Only a name in `LIBRARY_FILES` is read, from a fixed
+        // directory under the root. The request never supplies a directory.
+        // F-330 retired the dcmjs asset, so `/lib/dcmjs.js` is a plain 404.
         let root = library_root("routes")?;
         let checked = (|| {
-            for (path, body) in [
-                ("/lib/ocelli-core/index.js", "export const index = 1;\n"),
-                ("/lib/dcmjs.js", "export default {};\n"),
-            ] {
-                let reply = library_reply(&root, path, false);
-                if reply.status != 200
-                    || reply.content_type != "text/javascript; charset=utf-8"
-                    || reply.bytes() != body.as_bytes()
-                {
-                    return Err(format!("{path} answered {}", reply.status));
-                }
+            let reply = library_reply(&root, "/lib/ocelli-core/index.js", false);
+            if reply.status != 200
+                || reply.content_type != "text/javascript; charset=utf-8"
+                || reply.bytes() != b"export const index = 1;\n"
+            {
+                return Err(format!(
+                    "/lib/ocelli-core/index.js answered {}",
+                    reply.status
+                ));
             }
             for path in [
                 "/lib/ocelli-core/../x.js",
@@ -7536,6 +7527,7 @@ mod tests {
                 "/lib/ocelli-core/index",
                 "/lib/ocelli-core/",
                 "/lib/other.js",
+                "/lib/dcmjs.js",
                 "/lib/dcmjs.es.js",
             ] {
                 let reply = library_reply(&root, path, false);
@@ -7555,28 +7547,6 @@ mod tests {
             let reply = library_reply(&root, &format!("/lib/ocelli-core/{absent}.js"), false);
             if reply.status != 404 || reply.error != Some("library") {
                 return Err(format!("a missing {absent} answered {}", reply.status));
-            }
-            std::fs::remove_file(root.join("node_modules/dcmjs/build/dcmjs.es.js"))
-                .map_err(|error| error.to_string())?;
-            if reply.body
-                != b"the library build is not on disk. Run npm run build -w @ocelli/core in the repository"
-            {
-                return Err("a missing module did not name the library build".to_owned());
-            }
-            // The dcmjs file was served once at the top of this test, so the
-            // process cache holds its bytes and answers from them, which is
-            // the read-once contract. The missing-file reply this assertion
-            // checks is the state of a server that has not yet read the
-            // file, so it goes through the seam with an empty map.
-            let fresh: std::sync::Mutex<LibraryBytes> =
-                std::sync::Mutex::new(std::collections::HashMap::new());
-            let read = |file: &std::path::Path| std::fs::read(file);
-            let reply = library_reply_through(&fresh, &root, "/lib/dcmjs.js", false, &read);
-            if reply.status != 404
-                || reply.error != Some("library")
-                || reply.body != b"dcmjs is not installed. Run npm ci in the repository"
-            {
-                return Err(format!("a missing dcmjs answered {}", reply.status));
             }
             Ok(())
         })();
@@ -8415,8 +8385,8 @@ mod tests {
         if armed.len() != PAGE.len() + bootstrap.len() {
             return Err("the armed page is not the page literal plus one line".to_owned());
         }
-        let armed_policy = crate::csp::configured_main_policy(armed, &[]);
-        let plain_policy = crate::csp::page_policy(PAGE);
+        let armed_policy = crate::csp::configured_main_policy(armed, &[], true);
+        let plain_policy = crate::csp::document_page_policy(PAGE);
         if armed_policy == plain_policy {
             return Err("the armed policy does not cover the bootstrap".to_owned());
         }

@@ -95,6 +95,12 @@ BUDGET = ROOT / "ci" / "wasm-size-budget.json"
 PKG = ROOT / "crates" / "ocelli-wasm" / "pkg"
 DECODE_BUDGET = ROOT / "ci" / "wasm-decode-size.json"
 DECODE_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-decode"
+# F-330. The document module is embedded in @ocelli/core, not shipped as a
+# separate asset, so its size record is separate from the render and decode
+# budgets. It is measured raw and gzip at the same level and tolerance, and
+# the package gate also proves the packed Core embeds exactly these bytes.
+DOCUMENT_BUDGET = ROOT / "ci" / "wasm-document-size.json"
+DOCUMENT_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-document"
 # F-203. The volume worker's pack and its record, beside the decode ones.
 # The record is written only by --accept-volume after
 # `bin/ocelli.sh wasm-volume` has built pkg-volume, and is never edited
@@ -821,6 +827,106 @@ def check_decode_exports(pkg: Path) -> list[str]:
     return problems
 
 
+def check_document_size() -> list[str]:
+    """The F-330 document module, measured raw and gzip.
+
+    The module is embedded in the packed Core, so this record is separate
+    from the render and decode budgets. A missing record is a failure, not
+    an invitation to write one. The ceilings are the recorded figures times
+    1 + TOLERANCE, the same rule the other module records use.
+    """
+    module = wasm_module(DOCUMENT_PKG)
+    if module is None:
+        return [f"no .wasm found under {DOCUMENT_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-document` first."]
+    if not DOCUMENT_BUDGET.exists():
+        return ["ci/wasm-document-size.json is absent. Record the measured "
+                "document module. Do not invent the byte count."]
+    recorded = json.loads(DOCUMENT_BUDGET.read_text())
+    baseline = recorded["bytes"]
+    tolerance = recorded["tolerance"]
+    if tolerance != TOLERANCE:
+        return [f"document size tolerance is {tolerance}, not {TOLERANCE}."]
+    size = module.stat().st_size
+    ceiling = int(baseline * (1 + tolerance))
+    print(f"  document wasm size {size:,} bytes, baseline {baseline:,}, "
+          f"ceiling {ceiling:,}")
+    problems: list[str] = []
+    if size > ceiling:
+        problems.append(
+            f"document wasm module is {size:,} bytes, over the "
+            f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the document module with --accept-document-size "
+            f"and record why in the design plan. The render and decode "
+            f"budgets are different records.")
+    gzip_recorded = recorded.get("gzip_bytes")
+    gzip_recorded_level = recorded.get("gzip_level")
+    if gzip_recorded is None:
+        problems.append(
+            "document size record carries no gzip figure. The gate applies "
+            "a gzip ceiling beside the raw one, and an unmeasured figure "
+            "is never invented. Re-record the measured document module "
+            "with --accept-document-size.")
+    elif gzip_recorded_level != GZIP_LEVEL:
+        problems.append(
+            f"document size record's gzip level is {gzip_recorded_level}, "
+            f"not {GZIP_LEVEL}. A figure measured below level "
+            f"{GZIP_LEVEL} overstates the ceiling it licenses. Re-record "
+            f"the measured document module with --accept-document-size.")
+    else:
+        built_gzip = gzip_size(module)
+        gzip_ceiling = int(gzip_recorded * (1 + tolerance))
+        print(f"  document wasm gzip {built_gzip:,} bytes at level "
+              f"{GZIP_LEVEL}, recorded {gzip_recorded:,}, ceiling "
+              f"{gzip_ceiling:,}")
+        if built_gzip > gzip_ceiling:
+            problems.append(
+                f"document wasm module is {built_gzip:,} bytes gzip at "
+                f"level {GZIP_LEVEL}, over the {gzip_ceiling:,} byte "
+                f"gzip ceiling ({tolerance:.0%} above the "
+                f"{gzip_recorded:,} byte recorded figure). Either reduce "
+                f"it or re-baseline the document module with "
+                f"--accept-document-size and record why.")
+    return problems
+
+
+def accept_document_size(cause: str) -> list[str]:
+    """Write ci/wasm-document-size.json from the built document module.
+
+    The only writer of the record. It measures raw and gzip at the gate's
+    compression level, records the cause, and leaves every other budget
+    untouched. The package gate separately proves the packed Core embeds
+    these exact bytes.
+    """
+    module = wasm_module(DOCUMENT_PKG)
+    if module is None:
+        return [f"no .wasm found under {DOCUMENT_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-document` first."]
+    data = module.read_bytes()
+    record = {
+        "bytes": len(data),
+        "gzip_bytes": len(gzip.compress(data, GZIP_LEVEL)),
+        "gzip_level": GZIP_LEVEL,
+        "tolerance": TOLERANCE,
+        "artifact_sha256": hashlib.sha256(data).hexdigest(),
+        "note": (
+            "Recorded measurement, not a guess. Re-baselined with "
+            "--accept-document-size and --cause. The document module is "
+            "embedded in @ocelli/core, so this record is separate from the "
+            "render, decode, video, mpeg2 and volume budgets. Measured on "
+            "Linux x86_64 at the tree this record was written from, "
+            "wasm-pack 0.15.0, rustc 1.97.1, wasm-opt 125, with "
+            "--no-default-features --features document-worker."),
+        "cause": cause,
+    }
+    DOCUMENT_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    DOCUMENT_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  document size recorded at {record['bytes']:,} bytes raw, "
+          f"{record['gzip_bytes']:,} bytes gzip at level {GZIP_LEVEL}")
+    return []
+
+
 def check_decode_size() -> list[str]:
     """The F-110 decode module, measured, not guessed.
 
@@ -1454,8 +1560,9 @@ def check_size(accept: bool) -> list[str]:
         # The first baseline and the render re-baseline both still judge the
         # decode, video, mpeg2 and volume modules against their own
         # unedited records, N4.
-        return (check_decode_size() + check_video_size()
-                + check_mpeg2_size() + check_volume_size())
+        return (check_decode_size() + check_document_size()
+                + check_video_size() + check_mpeg2_size()
+                + check_volume_size())
 
     baseline = json.loads(BUDGET.read_text())["bytes"]
     ceiling = int(baseline * (1 + TOLERANCE))
@@ -1470,6 +1577,7 @@ def check_size(accept: bool) -> list[str]:
             f"re-baseline with --accept-size and record why.")
     if not accept:
         problems.extend(check_decode_size())
+        problems.extend(check_document_size())
         problems.extend(check_video_size())
         problems.extend(check_mpeg2_size())
         problems.extend(check_volume_size())
@@ -1987,8 +2095,15 @@ def main(argv: list[str] | None = None) -> int:
              "ci/wasm-decode-size.json and nothing else. Requires "
              "--cause. The render budget is never touched.")
     parser.add_argument(
+        "--accept-document-size", action="store_true",
+        help="re-baseline the document module from pkg-document, measuring "
+             "raw and gzip at compression level 9 and writing "
+             "ci/wasm-document-size.json and nothing else. Requires "
+             "--cause. The render and decode budgets are never touched.")
+    parser.add_argument(
         "--cause", action="store",
-        help="the recorded cause of a --accept-decode-size re-baseline")
+        help="the recorded cause of a --accept-decode-size or "
+             "--accept-document-size re-baseline")
     parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
@@ -1997,10 +2112,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # AC11. The accept records the cause beside the measurement, so a
     # cause-less accept is refused before anything is scanned or written.
-    if args.accept_decode_size and not args.cause:
+    if (args.accept_decode_size or args.accept_document_size) and not args.cause:
         print("FAIL: pin or size gate")
-        print("  --accept-decode-size requires --cause: the accept records "
-              "the cause of the re-baseline beside the measurement.")
+        print("  --accept-decode-size and --accept-document-size require "
+              "--cause: the accept records the cause of the re-baseline "
+              "beside the measurement.")
         return 1
 
     if args.scan_wasm_paths:
@@ -2032,7 +2148,8 @@ def main(argv: list[str] | None = None) -> int:
     # accept joins them: it is F-242's module and the pass 3 D2 shape.
     path_problems: list[str] | None = None
     if (args.accept_video or args.accept_mpeg2 or args.accept_volume
-            or args.with_size or args.accept_size or args.accept_decode_size):
+            or args.with_size or args.accept_size or args.accept_decode_size
+            or args.accept_document_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
     export_problems: list[str] | None = None
@@ -2054,6 +2171,8 @@ def main(argv: list[str] | None = None) -> int:
         problems += accept_volume_budget()
     if args.accept_decode_size and not path_problems:
         problems += accept_decode_size(args.cause)
+    if args.accept_document_size and not path_problems:
+        problems += accept_document_size(args.cause)
     if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)

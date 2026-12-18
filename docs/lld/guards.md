@@ -11,9 +11,12 @@ A guard is any refusal this repository can produce: a script that exits 1, a
 hook that rejects a commit, a gate that fails.
 `scripts/decode_graph_check.py` is the wasm gate's first command. The
 catalogue entry `decode-graph` claims that file. Its floor probes call the
-manifest and classifier functions. The pin entry also refuses a decode module
-over its recorded ceiling and a decode binding file that is not the panic
-surface.
+manifest and classifier functions. F-330's `document-worker` is the seventh
+module and is bounded like the lazy reader routes: it may name only
+`ocelli-dicom`, `serde` and `serde_json`, and its resolved graph is checked
+against the parser-only allowed set. The pin entry also refuses a decode
+module over its recorded ceiling and a decode binding file that is not the
+panic surface.
 `docs/runbooks/guard-verification.md` says why they need watching, in a
 sentence this file exists to mechanise:
 
@@ -653,7 +656,10 @@ template that names another holder, an unfilled placeholder, and a no-file
 crate with no pin and no recorded fallback. `packages.wasm-without-notices`
 is a level-1 probe
 on `scripts/package_check.py`. It refuses a tarball name list that carries a
-`.wasm` file and lacks `THIRD_PARTY_LICENSES` or `THIRD_PARTY_NOTICES`. The
+`.wasm` file, or the Core's embedded document module, and lacks
+`THIRD_PARTY_LICENSES` or `THIRD_PARTY_NOTICES`. The package gate also
+decodes the Core's `dist/generated/document-wasm.js` and refuses bytes that
+are not the release `pkg-document` build. The
 CI guards job runs `cargo fetch --locked` before `gate licences`, because the
 binaries section reads the registry cache offline.
 
@@ -669,10 +675,11 @@ This is the one floor gate whose verdict follows an external database. A new
 high advisory turns the gate red without a tree change. A missing or
 unreadable audit report is a failure and never a skip.
 
-The one recorded exception is adm-zip 0.5.17, scope unreachable, checked by
-`gate packages` on a real consumer install, on the paths that gate runs. An
-override of a closure package is refused, because a root override never
-reaches a consumer of the published package.
+F-330 removed the runtime dcmjs graph, so the published closure no longer
+reaches adm-zip and `ci/advisories.toml` holds no exception. The gate still
+refuses an override of a closure package, because a root override never
+reaches a consumer of the published package, and `gate packages` proves on a
+real consumer install that neither retired package is resolved.
 
 Recorded constants are `REFUSED`, `KNOWN`, `FIELDS`, `SCOPES` and `PROOFS`.
 

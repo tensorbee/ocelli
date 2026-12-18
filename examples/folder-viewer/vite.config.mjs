@@ -26,8 +26,11 @@ export default defineConfig({
         "rendered-capture": "src/rendered-capture.ts",
       },
       preserveEntrySignatures: "strict",
-      external: ["dcmjs"],
-      output: { entryFileNames: "[name].js", paths: { dcmjs: "/lib/dcmjs.js" } },
+      // F-330 retired the dcmjs provider. The rendered capture imports the
+      // Core source directly and bundles the generated document module, so
+      // the build generates that release module first. No runtime file names
+      // the retired asset.
+      output: { entryFileNames: "[name].js" },
       onwarn(warning, warn) {
         if (warning.code === "MODULE_LEVEL_DIRECTIVE" && warning.message.includes('"use client"')) return;
         warn(warning);

@@ -73,6 +73,19 @@ When the pkg is PRESENT, the build uses a decoded /@fs specifier during Rollup c
 module does not depend on `ocelli-render`, `ocelli-viewport` or `wgpu`.
 `eslint.config.js` ignores `**/pkg/**` and `**/pkg-decode/**`. Both are
 generated wasm-bindgen glue, and the floor lint walks the tree.
+`bin/ocelli.sh wasm-document` builds the same crate with
+`--no-default-features --features document-worker` into
+`crates/ocelli-wasm/pkg-document/`, also gitignored. The document module
+links `ocelli-dicom` and the bounded Part 10 document codec, with neither
+`ocelli-render` nor `wgpu`. Its measured size is recorded separately in
+`ci/wasm-document-size.json`: 1,014,485 bytes raw and 486,587 bytes gzip at
+compression level 9 on 2026-12-18, with the same 5 percent tolerance. The
+record is written only by `--accept-document-size`. The packed Core embeds
+these exact bytes as base64 in `dist/generated/document-wasm.js`, and the
+package gate decodes them and compares them to the release build. The Core
+tarball carries `THIRD_PARTY_LICENSES` and `THIRD_PARTY_NOTICES`, staged
+from the repository root at prepack time.
+
 `ci/wasm-decode-size.json` records its measured size and is not the render
 budget. The recorded size has re-baselined four times since F-110's 16455-byte
 first measurement: F-202's approved decode-worker edges took it to 2204235
@@ -1252,9 +1265,10 @@ WebCodecs and holds the Rust MPEG-2 decoder the source policy permits,
 `jpeg-decoder` and the `jxl` crates are still-image decoders, and
 `web-sys` carries the `VideoDecoder` bindings, which call the browser's
 decoder and contain none. `npm ls --omit=dev --all -w @ocelli/core
---package-lock-only` exits 0 and lists 13 packages, `@ocelli/core`,
-`@ocelli/wasm` and `dcmjs` with dcmjs's ten dependencies, and none decodes
-video. The lock-resolved form is the one recorded because a worktree whose
+--package-lock-only` exits 0 and lists two packages, `@ocelli/core` and
+`@ocelli/wasm`, and none decodes video. F-330 moved `dcmjs` to
+`devDependencies`, so the published runtime closure carries neither it nor
+`adm-zip`. The lock-resolved form is the one recorded because a worktree whose
 `node_modules` is linked from another checkout makes the plain form read
 that other install. The volume module's graph is not listed: it is F-203's
 and enters with that story.

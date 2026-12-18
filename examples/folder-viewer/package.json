@@ -5,8 +5,10 @@
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
+    "generate": "node ../../scripts/document_wasm.mjs",
+    "prebuild": "npm run generate",
     "build": "vite build",
-    "postinstall": "vite build"
+    "postinstall": "npm run build"
   },
   "dependencies": {
     "@radix-ui/react-select": "2.4.1",

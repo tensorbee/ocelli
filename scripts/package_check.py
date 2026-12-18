@@ -17,11 +17,12 @@ So the tarballs are built, installed OUTSIDE the workspace, and imported.
 
 ## Why there is no bundler
 
-`@ocelli/core` emits ESM with declarations through `tsc --build`. Its one
-runtime dependency is `dcmjs`, which a consumer resolves. A bundler would add
-a tool in the path and change what the tarball is. `AGENTS.md` asks whether a
-construct reduces the cases a reader must consider or increases the places
-they must look, and it increases them.
+`@ocelli/core` emits ESM with declarations through `tsc --build`. Its
+document codec is a generated, embedded Wasm module, so the packed tarball
+carries no dcmjs runtime dependency and a consumer resolves nothing extra.
+A bundler would add a tool in the path and change what the tarball is.
+`AGENTS.md` asks whether a construct reduces the cases a reader must
+consider or increases the places they must look, and it increases them.
 
 What the story needed from "bundling" is that a consumer's resolver handles the
 published tarball. That is a property of the tarball, not of a build step here,
@@ -35,6 +36,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
 import hashlib
 import json
 import re
@@ -65,6 +68,12 @@ REQUIRED = ["package.json", "README.md", "LICENSE-MIT", "LICENSE-APACHE",
 FORBIDDEN_PREFIXES = ["src/", "node_modules/"]
 FORBIDDEN_SUFFIXES = [".tsbuildinfo"]
 
+# F-330. The packed Core carries an embedded document module, so no packed
+# runtime file and no runtime dependency field may name the retired dcmjs
+# provider or the adm-zip dependency only dcmjs pulled in. dcmjs stays in
+# devDependencies for the legacy interoperability tests.
+FORBIDDEN_PACKED_DEPENDENCIES = ("dcmjs", "adm-zip")
+
 # The module package, F-237. Its tarball carries both wasm-pack outputs, and
 # the identity that says which HEAD they were built from. docs/RELEASE.md
 # item 6 refuses a module that is not the one its HEAD builds, so the tarball
@@ -88,6 +97,18 @@ CORE_REQUIRED = tuple(
     for suffix in (".js", ".d.ts"))
 PACKAGE_REQUIRED = {MODULE_PACKAGE: MODULE_REQUIRED,
                     CORE_PACKAGE: CORE_REQUIRED}
+# F-330. Core embeds a release wasm module in a JavaScript file, so it has no
+# standalone `.wasm` for `check_tarball` to notice. The compiled dependency
+# notices travel with it anyway, exactly as they do for @ocelli/wasm.
+CORE_NOTICES = ("THIRD_PARTY_LICENSES", "THIRD_PARTY_NOTICES")
+# The generated file names the wasm bytes as one base64 constant. The
+# package gate decodes it and compares the bytes to the release build, then
+# prints the raw and gzip measurements that the separate size record keeps.
+DOCUMENT_MODULE_PATH = "dist/generated/document-wasm.js"
+DOCUMENT_WASM_CONST = re.compile(
+    r'const DOCUMENT_WASM_BASE64 = "([A-Za-z0-9+/=]+)";')
+DOCUMENT_BUILT = (ROOT / "crates" / "ocelli-wasm" / "pkg-document"
+                  / "ocelli_wasm_bg.wasm")
 BUILD_ID_PATH = "dist/build-id.json"
 BUILD_ID_MODULES = ("dist/ocelli_wasm_bg.wasm",
                     "dist/decode/ocelli_wasm_bg.wasm")
@@ -166,6 +187,19 @@ def check_manifest(name: str, manifest: dict, version: str) -> list[str]:
             f"not the version @ocelli/wasm publishes, {version!r}. A "
             f"released shell and its module are one version or the pairing "
             f"is not a supported configuration.")
+
+    if name == "core":
+        for field in ("dependencies", "optionalDependencies", "peerDependencies"):
+            declared = manifest.get(field, {})
+            if not isinstance(declared, dict):
+                continue
+            for dependency in FORBIDDEN_PACKED_DEPENDENCIES:
+                if dependency in declared:
+                    problems.append(
+                        f"@ocelli/core declares {dependency!r} under {field}. "
+                        f"F-330 embeds the document codec in the packed Core, "
+                        f"so the retired provider and its dependency graph "
+                        f"must not be a runtime dependency.")
     return problems
 
 
@@ -232,7 +266,53 @@ def check_tarball(name: str, manifest: dict, names: list[str]) -> list[str]:
                 problems.append(
                     f"@ocelli/{name} tarball carries {wasm[0]} and has no "
                     f"{required}")
+    # F-330. Core embeds the module in JavaScript, so the file-name test
+    # above sees no `.wasm`. The notices still travel with the bytes.
+    if name == CORE_PACKAGE and DOCUMENT_MODULE_PATH in present:
+        for required in CORE_NOTICES:
+            if required not in present:
+                problems.append(
+                    f"@ocelli/{name} tarball embeds {DOCUMENT_MODULE_PATH} "
+                    f"and has no {required}")
     return problems
+
+
+def embedded_document_problems(tarball: Path) -> list[str]:
+    """The packed Core embeds exactly the release document module.
+
+    The generated file is built from `pkg-document`, so a stale dist, a
+    hand-edited base64 string or a different build is refused here. The
+    decoded bytes are compared to the module the prepack build just wrote,
+    and the raw and gzip measurements are printed. The separate
+    `ci/wasm-document-size.json` record carries the ceilings.
+    """
+    if not DOCUMENT_BUILT.is_file():
+        return ["the release document module is absent. Run "
+                "bin/ocelli.sh wasm-document before packing."]
+    try:
+        with tarfile.open(tarball) as archive:
+            member = archive.extractfile(f"package/{DOCUMENT_MODULE_PATH}")
+            text = member.read().decode("utf-8") if member is not None else ""
+    except (OSError, tarfile.TarError, UnicodeDecodeError) as error:
+        return [f"the packed Core document module could not be read: {error}"]
+    match = DOCUMENT_WASM_CONST.search(text)
+    if match is None:
+        return [f"{DOCUMENT_MODULE_PATH} carries no DOCUMENT_WASM_BASE64 "
+                f"constant, so the packed Core has no document module."]
+    try:
+        embedded = base64.b64decode(match.group(1), validate=True)
+    except ValueError as error:
+        return [f"{DOCUMENT_MODULE_PATH} carries invalid base64: {error}"]
+    built = DOCUMENT_BUILT.read_bytes()
+    if embedded != built:
+        return [f"{DOCUMENT_MODULE_PATH} embeds {len(embedded):,} bytes "
+                f"that are not the {len(built):,} bytes of the release "
+                f"document module. Rebuild Core with prepack before packing."]
+    raw = len(built)
+    compressed = len(gzip.compress(built, compresslevel=9, mtime=0))
+    print(f"OK: packed Core embeds the release document module, "
+          f"{raw:,} bytes raw, {compressed:,} bytes gzip at level 9")
+    return []
 
 
 def wasm_identity_problems(build_id_bytes: bytes | None,
@@ -462,13 +542,6 @@ def _script_texts(consumer: Path, names: set[str]) -> dict[str, str]:
     return files
 
 
-# The smoke import of @ocelli/core resolves dcmjs through its `import`
-# condition. createRequire resolves the `require` condition. A trace that
-# misses either URL did not see that load.
-DCMJS_ES_ENTRY = "node_modules/dcmjs/build/dcmjs.es.js"
-DCMJS_CJS_ENTRY = "node_modules/dcmjs/build/dcmjs.js"
-DCMJS_TRACE_ENTRIES = (DCMJS_ES_ENTRY, DCMJS_CJS_ENTRY)
-
 # Node 24's `module.registerHooks` records both ESM and CommonJS resolution.
 # `module.register` installs an asynchronous ESM loader hook and does not see
 # a `require` made through `createRequire`. The root package.json has no
@@ -490,34 +563,64 @@ registerHooks({
 """
 
 
-def trace_entry_problems(resolved: list[str]) -> list[str]:
-    """The smoke run must resolve both dcmjs builds.
+def packed_specifier_problems(tarball: Path, names: set[str]) -> list[str]:
+    """No packed runtime file may name a retired dependency.
 
-    An empty or absent trace used to pass, which made the unreachability
-    check green when the hook recorded nothing. The CommonJS URL is the
-    one `createRequire` loads. A hook that only records the ESM import
-    leaves it absent.
+    The check reads the tarball's own bytes, so a generated file or a
+    stale build cannot hide a specifier behind the workspace path mapping.
+    `package.json` dependency fields are checked by `check_manifest`.
     """
+    files: dict[str, str] = {}
+    with tarfile.open(tarball) as archive:
+        for member in archive.getmembers():
+            path = member.name.removeprefix("package/")
+            if not member.isfile() or not path.endswith(
+                    (".js", ".mjs", ".cjs", ".d.ts")):
+                continue
+            extracted = archive.extractfile(member)
+            if extracted is not None:
+                files[path] = extracted.read().decode("utf-8", errors="replace")
+    return specifier_problems(files, names)
+
+
+def forbidden_trace_problems(resolved: list[str]) -> list[str]:
+    """No consumer resolve may reach the retired provider or adm-zip."""
     problems: list[str] = []
-    for entry in DCMJS_TRACE_ENTRIES:
-        if any(entry in url for url in resolved):
-            continue
-        shown = entry.removeprefix("node_modules/")
-        problems.append(f"the resolve trace does not record {shown}")
+    for url in resolved:
+        for name in FORBIDDEN_PACKED_DEPENDENCIES:
+            marker = f"/node_modules/{name}/"
+            if marker in url or url.endswith(f"/node_modules/{name}"):
+                problems.append(
+                    f"{url} reaches the retired runtime dependency {name}")
     return problems
 
 
 def smoke_wiring_problems(smoke: str, hook: str) -> list[str]:
-    """The smoke text must require dcmjs and the hook must call registerHooks.
+    """The smoke must exercise the document API and the hook must register.
 
-    A trace a test writes can name both dcmjs builds without either line
-    being present. `module.register` does not record a `require` from
-    `createRequire`, and a smoke script that never calls `createRequire`
-    never loads the CommonJS build.
+    A trace a test writes can name a forbidden package without the smoke
+    ever loading it. The document calls are the proof that the embedded
+    Wasm codec runs from the packed tarball, not just that it imports.
     """
     problems: list[str] = []
-    if 'createRequire(import.meta.url)("dcmjs")' not in smoke:
-        problems.append("the smoke script does not require dcmjs")
+    required = (
+        "writeTid1500(",
+        "readTid1500(",
+        "writeTid1500Groups(",
+        "readTid1500Groups(",
+        "writeKeyObject(",
+        "readKeyObject(",
+        "writeKeyObjects(",
+        "readKeyObjects(",
+        "writeSecondaryCapture(",
+        "readSecondaryCapture(",
+        "writeRenderedSecondaryCapture(",
+    )
+    for call in required:
+        if call not in smoke:
+            problems.append(f"the smoke script does not call {call[:-1]}")
+    if 'createRequire(import.meta.url)("dcmjs")' in smoke:
+        problems.append("the smoke script still requires dcmjs")
     if "registerHooks(" not in hook:
         problems.append("the resolve hook does not use registerHooks")
     return problems
@@ -532,53 +635,73 @@ def smoke_wiring_problems(smoke: str, hook: str) -> list[str]:
 # which the decode-worker build does not compile.
 RENDER_ONLY_EXPORT = "apply_commands"
 
-# createRequire loads the CommonJS build before the package import. A
-# static import is hoisted, so a throw while the ESM build evaluates would
-# skip the require and the trace would miss dcmjs.js. The dynamic import
-# runs after that require. registerHooks records both. A string built
-# inside either file is on this trace only when that file runs. The static
-# imports of the module package are its generated glue, which loads no
-# dependency of its own, so they do not reach dcmjs either way.
+# The consumer installs the module at the same version as the shell and
+# loads it through loadCore, the public path a real consumer takes. The bytes
+# come from the installed tarball through import.meta.resolve, never from a
+# repository path, because node cannot fetch a file URL and the installed
+# module is the thing under test. The decode module is the second artefact in
+# the same package and is initialised directly: loadCore latches once per
+# realm, and the decode pool builds its own instances. Both modules report
+# ocelli_version() and it must equal the VERSION string the shell exports,
+# which is the one version a released pairing ships. The namespace imports
+# are there so the proof can tell the two modules apart: the root entry must
+# export apply_commands, the render-only export, and ./decode must not carry
+# it.
 #
-# F-237. The consumer then installs the module at the same version as the
-# shell and loads it through loadCore, the public path a real consumer
-# takes. The bytes come from the installed tarball through
-# import.meta.resolve, never from a repository path, because node cannot
-# fetch a file URL and the installed module is the thing under test. The
-# decode module is the second artefact in the same package and is
-# initialised directly: loadCore latches once per realm, and the decode
-# pool builds its own instances. Both modules report ocelli_version() and
-# it must equal the VERSION string the shell exports, which is the one
-# version a released pairing ships. The namespace imports are there so the
-# proof can tell the two modules apart: the root entry must export
-# apply_commands, the render-only export, and ./decode must not carry it.
+# F-330. The same smoke run calls every public document operation on the
+# packed tarball. That proves the generated document module is in the
+# tarball and runs, not just that the package imports. The document codec is
+# embedded in Core, so no dcmjs require and no import-map entry remain.
 SMOKE_SCRIPT = (
     'import { readFileSync } from "node:fs";\n'
-    'import { createRequire } from "node:module";\n'
     'import init, * as wasm from "@ocelli/wasm";\n'
     'import initDecode, * as decode from "@ocelli/wasm/decode";\n'
-    'createRequire(import.meta.url)("dcmjs");\n'
-    'const { VERSION, coreAvailable, writeFrame, readEvent, loadCore } = '
-    'await import("@ocelli/core");\n'
+    'const { VERSION, coreAvailable, writeFrame, readEvent, loadCore,\n'
+    '  writeTid1500, readTid1500, writeTid1500Groups, readTid1500Groups,\n'
+    '  writeKeyObject, readKeyObject, writeKeyObjects, readKeyObjects,\n'
+    '  writeSecondaryCapture, readSecondaryCapture,\n'
+    '  writeRenderedSecondaryCapture } = await import("@ocelli/core");\n'
     'if (typeof VERSION !== "string") { throw new Error("VERSION"); }\n'
     'if (coreAvailable() !== false) { throw new Error("coreAvailable"); }\n'
     'if (typeof writeFrame !== "function") { throw new Error("writeFrame"); }\n'
     'if (typeof readEvent !== "function") { throw new Error("readEvent"); }\n'
+    'const concept = { scheme: "SCT", value: "410668003", meaning: "Length" };\n'
+    'const num = { relationship: null, valueType: "NUM", concept, number: 1, unit: "mm", children: [] };\n'
+    'const tidSource = { study: "1.2.3.4.5", series: "1.2.3.4.6", sopClass: "1.2.840.10008.5.1.4.1.1.2", sopInstance: "1.2.3.4.7" };\n'
+    'const tid = writeTid1500([num], tidSource);\n'
+    'if (!(tid instanceof Uint8Array)) { throw new Error("writeTid1500"); }\n'
+    'const tidRead = readTid1500(tid);\n'
+    'if (!Array.isArray(tidRead) || tidRead.length !== 1) { throw new Error("readTid1500"); }\n'
+    'const childNum = { relationship: "CONTAINS", valueType: "NUM", concept, number: 1, unit: "mm", children: [] };\n'
+    'const group = { relationship: null, valueType: "CONTAINER", concept: { scheme: "DCM", value: "125007", meaning: "Measurement Group" }, children: [childNum] };\n'
+    'const report = { study: "1.2.3.4.5", patientName: "Synthetic^Phantom", patientId: "SYNTH-1", studyDate: "20240102", studyTime: "101500", accession: "ACC1", contentDate: "20261108", contentTime: "093000", evidence: [{ series: "1.2.3.4.6", sopClass: "1.2.840.10008.5.1.4.1.1.2", sopInstance: "1.2.3.4.7" }], predecessors: [] };\n'
+    'const groups = writeTid1500Groups([group], report);\n'
+    'if (!(groups instanceof Uint8Array)) { throw new Error("writeTid1500Groups"); }\n'
+    'const groupsRead = readTid1500Groups(groups);\n'
+    'if (!groupsRead || groupsRead.groups.length !== 1) { throw new Error("readTid1500Groups"); }\n'
+    'const ko = writeKeyObject({ title: "Key", study: "2.25.1", series: "2.25.2", instance: "2.25.3", referencedClass: "1.2.840.10008.5.1.4.1.1.2", referencedInstance: "1.2.3.4.7" });\n'
+    'if (!(ko instanceof Uint8Array)) { throw new Error("writeKeyObject"); }\n'
+    'const koRead = readKeyObject(ko);\n'
+    'if (!koRead || koRead.title !== "Key") { throw new Error("readKeyObject"); }\n'
+    'const kos = writeKeyObjects([{ sopClass: "1.2.840.10008.5.1.4.1.1.2", sopInstance: "1.2.3.4.7" }], report);\n'
+    'if (!(kos instanceof Uint8Array)) { throw new Error("writeKeyObjects"); }\n'
+    'const kosRead = readKeyObjects(kos);\n'
+    'if (!kosRead || kosRead.references.length !== 1) { throw new Error("readKeyObjects"); }\n'
+    'const sc = writeSecondaryCapture({ study: "2.25.1", series: "2.25.2", instance: "2.25.3", columns: 2, rows: 2, pixels: new Uint8Array([0, 1, 2, 3]) });\n'
+    'if (!(sc instanceof Uint8Array)) { throw new Error("writeSecondaryCapture"); }\n'
+    'const scRead = readSecondaryCapture(sc);\n'
+    'if (!scRead || scRead.columns !== 2 || scRead.rows !== 2) { throw new Error("readSecondaryCapture"); }\n'
+    'const rsc = writeRenderedSecondaryCapture({ sourceStudy: "2.25.10", sources: [{ series: "2.25.11", sopClass: "1.2.840.10008.5.1.4.1.1.2", instance: "2.25.12" }], series: "2.25.13", instance: "2.25.14", columns: 1, rows: 1, format: "RGB", pixels: new Uint8Array([1, 2, 3]), identity: {} });\n'
+    'if (!(rsc instanceof Uint8Array)) { throw new Error("writeRenderedSecondaryCapture"); }\n'
     'const glue = import.meta.resolve("@ocelli/wasm");\n'
     'const decodeGlue = import.meta.resolve("@ocelli/wasm/decode");\n'
-    'await loadCore(() => init({ module_or_path: '
-    'readFileSync(new URL("ocelli_wasm_bg.wasm", glue)) }));\n'
-    'if (coreAvailable() !== true) { throw new Error("coreAvailable after '
-    'loadCore"); }\n'
-    'if (typeof wasm.apply_commands !== "function") '
-    '{ throw new Error("render module: apply_commands"); }\n'
+    'await loadCore(() => init({ module_or_path: readFileSync(new URL("ocelli_wasm_bg.wasm", glue)) }));\n'
+    'if (coreAvailable() !== true) { throw new Error("coreAvailable after loadCore"); }\n'
+    'if (typeof wasm.apply_commands !== "function") { throw new Error("render module: apply_commands"); }\n'
     'if (wasm.ocelli_version() !== VERSION) { throw new Error("ocelli_version"); }\n'
-    'await initDecode({ module_or_path: '
-    'readFileSync(new URL("ocelli_wasm_bg.wasm", decodeGlue)) });\n'
-    'if (typeof decode.apply_commands !== "undefined") '
-    '{ throw new Error("decode module carries the render surface"); }\n'
-    'if (decode.ocelli_version() !== VERSION) { throw new Error("decode '
-    'ocelli_version"); }\n'
+    'await initDecode({ module_or_path: readFileSync(new URL("ocelli_wasm_bg.wasm", decodeGlue)) });\n'
+    'if (typeof decode.apply_commands !== "undefined") { throw new Error("decode module carries the render surface"); }\n'
+    'if (decode.ocelli_version() !== VERSION) { throw new Error("decode ocelli_version"); }\n'
     'console.log("ok", VERSION);\n'
 )
 
@@ -591,8 +714,15 @@ SMOKE_SCRIPT = (
 CHECK_TS = (
     'import { VERSION, coreAvailable, writeFrame, readEvent } '
     'from "@ocelli/core";\n'
-    'import type { BulkSink, OcelliEvent, WasmMemory } '
-    'from "@ocelli/core";\n'
+    'import { writeTid1500, readTid1500, writeTid1500Groups, '
+    'readTid1500Groups, writeKeyObject, readKeyObject, writeKeyObjects, '
+    'readKeyObjects, writeSecondaryCapture, readSecondaryCapture, '
+    'writeRenderedSecondaryCapture } from "@ocelli/core";\n'
+    'import type { BulkSink, ContentItem, DocumentReference, '
+    'KeyObjectDocument, KeyObjectRequest, KeyObjects, KeyReference, '
+    'OcelliEvent, RenderedSecondaryCapture, ReportSource, '
+    'SecondaryCaptureImage, SecondaryCaptureRequest, TidGroups, TidSource, '
+    'WasmMemory } from "@ocelli/core";\n'
     'import { OcelliViewport } from "@ocelli/react";\n'
     'import init from "@ocelli/wasm";\n'
     'import { ocelli_version } from "@ocelli/wasm";\n'
@@ -614,6 +744,28 @@ CHECK_TS = (
     'm: unknown) => void = writeFrame;\n'
     'export const read: (v: DataView, o: number) => OcelliEvent '
     '= readEvent;\n'
+    'export const tidWrite: (items: readonly ContentItem[], source: '
+    'TidSource) => Uint8Array | null = writeTid1500;\n'
+    'export const tidRead: (bytes: Uint8Array | ArrayBuffer) => '
+    'readonly ContentItem[] | null = readTid1500;\n'
+    'export const tidGroupsWrite: (groups: readonly ContentItem[], '
+    'source: ReportSource) => Uint8Array | null = writeTid1500Groups;\n'
+    'export const tidGroupsRead: (bytes: Uint8Array | ArrayBuffer) => '
+    'TidGroups | null = readTid1500Groups;\n'
+    'export const koWrite: (request: KeyObjectRequest) => Uint8Array | '
+    'null = writeKeyObject;\n'
+    'export const koRead: (bytes: Uint8Array | ArrayBuffer) => '
+    'KeyObjectDocument | null = readKeyObject;\n'
+    'export const kosWrite: (references: readonly KeyReference[], source: '
+    'ReportSource) => Uint8Array | null = writeKeyObjects;\n'
+    'export const kosRead: (bytes: Uint8Array | ArrayBuffer) => '
+    'KeyObjects | null = readKeyObjects;\n'
+    'export const scWrite: (request: SecondaryCaptureRequest) => '
+    'Uint8Array | null = writeSecondaryCapture;\n'
+    'export const scRead: (bytes: Uint8Array | ArrayBuffer) => '
+    'SecondaryCaptureImage | null = readSecondaryCapture;\n'
+    'export const rscWrite: (capture: RenderedSecondaryCapture) => '
+    'Uint8Array | null = writeRenderedSecondaryCapture;\n'
 )
 
 
@@ -674,11 +826,15 @@ def unreachable_problems(consumer: Path, rows: list[dict]) -> list[str]:
     names = {str(row.get("package", "")).strip() for row in rows
              if advisory_check.scope_is_unreachable(row.get("scope"))
              and str(row.get("package", "")).strip()}
+    # The static scan keeps the retired runtime dependencies in scope even
+    # when no advisory row names them, so a shipped file that still names
+    # dcmjs or adm-zip is caught by the same read.
+    scan_names = names | set(FORBIDDEN_PACKED_DEPENDENCIES)
     return [
         *consumer_version_problems(rows, consumer_lock),
-        *trace_entry_problems(resolved),
+        *forbidden_trace_problems(resolved),
         *resolved_package_problems(resolved, names),
-        *specifier_problems(_script_texts(consumer, names), names),
+        *specifier_problems(_script_texts(consumer, names), scan_names),
     ]
 
 
@@ -713,10 +869,10 @@ def check_consumer(work: Path, tarballs: list[Path]) -> list[str]:
     # asserted the published tarball does. Deleting either export left eslint,
     # tsc and vitest all at 0 and this consumer green, because it exercised
     # only `VERSION`, `coreAvailable` and the React component.
-    # SMOKE_SCRIPT requires the CommonJS build first, then dynamically
-    # imports @ocelli/core so the ESM build loads second. registerHooks
-    # records both. A string built inside either file is on this trace only
-    # when that file runs.
+    # SMOKE_SCRIPT dynamically imports @ocelli/core and calls every public
+    # document operation, so the embedded document module is the thing under
+    # test. registerHooks records every resolve, so a reintroduced dcmjs or
+    # adm-zip edge is caught by the trace.
     (consumer / "smoke.mjs").write_text(SMOKE_SCRIPT)
     (consumer / "trace.mjs").write_text(TRACE_REGISTER)
     smoke = run(
@@ -726,8 +882,17 @@ def check_consumer(work: Path, tarballs: list[Path]) -> list[str]:
             f"the published @ocelli/core does not import under node:\n"
             f"{smoke.stderr.strip()}")
 
+    # The packed Core's own bytes must not name the retired provider or its
+    # dependency, so a generated file or a stale build cannot hide one.
+    core_tarball = next((t for t in tarballs if t.parent.name == "core"), None)
+    if core_tarball is None:
+        problems.append("the core tarball is absent from the consumer proof")
+    else:
+        problems += packed_specifier_problems(
+            core_tarball, set(FORBIDDEN_PACKED_DEPENDENCIES))
+
     # The unreachable-package check. The smoke run above is the traced run,
-    # so the resolve hook and both dcmjs entry points are one execution.
+    # so a resolve that reaches a forbidden package is caught.
     problems += smoke_wiring_problems(SMOKE_SCRIPT, TRACE_REGISTER)
     problems += module_surface_problems(SMOKE_SCRIPT, CHECK_TS)
     problems += unreachable_problems(consumer, _unreachable_rows())
@@ -1056,6 +1221,8 @@ def main() -> int:
                 continue
             tarballs.append(tarball)
             problems += check_tarball(name, manifest, names)
+            if name == CORE_PACKAGE:
+                problems += embedded_document_problems(tarball)
             if name == MODULE_PACKAGE:
                 problems += wasm_identity_from_tarball(tarball, version)
 

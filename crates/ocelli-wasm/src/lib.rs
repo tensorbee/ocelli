@@ -143,6 +143,12 @@ mod remote_waveform;
 #[cfg(all(target_arch = "wasm32", feature = "waveform-worker"))]
 mod waveform;
 
+// F-330. The synchronous document module. It carries the document codec and
+// the bounded Part 10 reader alone, so the TypeScript document functions
+// never reach dcmjs and never need the render worker.
+#[cfg(all(target_arch = "wasm32", feature = "document-worker"))]
+mod document;
+
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
