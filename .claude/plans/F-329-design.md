@@ -99,8 +99,11 @@ or suppress a high result to make a gate pass.
 
 Start with the root lock and dependency paths already identified.
 Use the F-330 package proof when retiring the old adm-zip exception.
-Verify the graph from a real tarball install after F-330. The earlier
-1.1.1 upgrade probe is available as historical evidence. Keep the recorded reference semantics. Audit
+Verify the graph from a real tarball install after F-330. Keep
+Core's independent dev reader and writer on dcmjs 1.1.1, which
+does not resolve adm-zip. Preserve the prior F-330 compatibility
+evidence against 0.52.2. The separately pinned reference keeps its
+direct dependencies and uses tested transitive patch overrides. Audit
 vendored locks and compiled dependency edges, update provenance if a
 vendor revision changes and verify licenses before adopting it. Use
 existing guard tooling instead of a second advisory register.
@@ -150,6 +153,8 @@ D-11 governs the pinned oracle reference. No new deviation identified.
 
 Update the guards and TypeScript packaging docs to describe the audited
 graph, the Rust/Wasm document provider and recurring evidence.
+The canonical release preflight links to the full audit and requires
+complete evidence before the existing approval step.
 
 ## User-facing documentation impact
 

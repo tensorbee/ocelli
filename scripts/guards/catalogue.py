@@ -8673,22 +8673,23 @@ sys.exit(1 if bad else 0)
 """
 
 
-def _seed_advisory_exception(box: Sandbox) -> None:
+def _seed_advisory_exception(box: Sandbox, *, install_script: bool = False) -> None:
     """A runtime-reachable package and its matching exception row.
 
-    F-330 moved dcmjs and adm-zip to dev-only, so the published closure is
-    only `@ocelli/core` and no exception row can be valid against it. These
-    probes need a row the guard ACCEPTS before they mutate it, so the seed
-    makes adm-zip reachable from Core and appends the row. The unmutated
-    control is then green, and each probe changes exactly the field it
-    names. The row uses the strings the probes substitute, so a reshaped
-    row reaches the harness as a failed substitution rather than as a
-    green run.
+    F-329 removes adm-zip from the workspace lock. These probes seed the
+    matching manifest, locked package and exception in their disposable
+    repository, so they can exercise a valid exception and change only
+    the property each refusal checks.
     """
     box.substitute(
         "packages/core/package.json",
         '"dependencies": {},',
         '"dependencies": {\n    "adm-zip": "0.5.17"\n  },')
+    lock = json.loads(box.read("package-lock.json"))
+    lock["packages"]["node_modules/adm-zip"] = {
+        "version": "0.5.17", "hasInstallScript": install_script,
+    }
+    box.write("package-lock.json", json.dumps(lock, indent=2) + "\n")
     box.append(
         "ci/advisories.toml",
         "\n[[exception]]\n"
@@ -9606,12 +9607,7 @@ def _advisory_stale_version(box: Sandbox) -> None:
 
 def _advisory_install_script(box: Sandbox) -> None:
     """An install script runs before any import trace can see it."""
-    _seed_advisory_exception(box)
-    box.substitute(
-        "package-lock.json",
-        '"node_modules/adm-zip": {\n      "version": "0.5.17",',
-        '"node_modules/adm-zip": {\n      "version": "0.5.17",\n'
-        '      "hasInstallScript": true,')
+    _seed_advisory_exception(box, install_script=True)
 
 
 def _advisory_shipped_override(box: Sandbox) -> None:
@@ -17545,7 +17541,8 @@ GUARDS: tuple[Guard, ...] = (
                      "a step later in the paragraph. The exemption holds "
                      "only in the phrase's own position."),
         ),
-        covered_by=("scripts/tests/test_release_wasm.py",),
+        covered_by=("scripts/tests/test_release_wasm.py",
+                    "scripts/tests/test_package_check_evidence.py"),
         limit="F-308's post-publication controls run in the standing "
               "suite: unrelated npm failures, tag absence or wrong target, "
               "missing tagged manifest, registry download failure, and "
@@ -17825,6 +17822,21 @@ GUARDS: tuple[Guard, ...] = (
               "becomes the run-failure refusal here. The refusal of a guide "
               "citing no anchor once the worked example exists is driven by "
               "the unit suite, since the sandbox has no example file.",
+    ),
+    Guard(
+        id="advisories.audit-lock-evidence",
+        file="scripts/audit_locks.py",
+        gate="advisories",
+        spec="F-329 AC1 and AC6, `.claude/plans/F-329-design.md`",
+        refuses="Incomplete or inconsistent dependency reports, source-lock "
+                "drift, and consumer tarballs that fail their locked identity.",
+        claims=("*",),
+        covered_by=("scripts/tests/test_audit_locks.py "
+                    "(run by the advisories gate)",),
+        limit="The unit suite exercises report shape, nonzero outcomes, tracked "
+              "lock identity and local tarball provenance without contacting "
+              "advisory services. Live full coverage requires a separately "
+              "installed tarball consumer and a current RustSec snapshot.",
     ),
     Guard(
         id="advisories",

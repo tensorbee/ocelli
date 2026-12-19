@@ -22784,10 +22784,11 @@ function volumeRayAppearanceAction(vp, target) {
 function volumeSendRay(vp) {
   const generation = vp.mprGeneration;
   const seq = ++vp.mprSendSeq;
+  const controls = vp.mprRayControls || volumeRayFit();
   volumeSend({
     kind: "ray", id: volumeNextId++, generation, viewport: vp.cell,
-    series: volumeViewportSeries(vp), ...(vp.mprRayControls || volumeRayFit()),
-  }, null, (reply) => volumeRayReply(vp, generation, seq, reply));
+    series: volumeViewportSeries(vp), ...controls,
+  }, null, (reply) => volumeRayReply(vp, generation, seq, reply, controls));
 }
 
 // F-120. A first 3D entry whose view reaches more bricks of the selected
@@ -22796,7 +22797,7 @@ function volumeSendRay(vp) {
 // draw.
 const VOLUME_RAY_CAPACITY_ZOOM = 8;
 
-function volumeRayReply(vp, generation, seq, reply) {
+function volumeRayReply(vp, generation, seq, reply, controls) {
   if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
   const capacityZoom = vp.mprCapacityZoom || 0;
   vp.mprCapacityZoom = 0;
@@ -22834,7 +22835,7 @@ function volumeRayReply(vp, generation, seq, reply) {
   }
   const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
-  vp.mprShownSnap = { mode: "ray", ray: reply, controls: vp.mprRayControls, rotation: 0 };
+  vp.mprShownSnap = { mode: "ray", ray: reply, controls, rotation: 0 };
   vp.mprShownStamp = null;
   vp.mprFacts = null;
   vp.mprDrawnStamp = null;
@@ -22891,7 +22892,8 @@ function volumeSendSolid(vp, kind, fields) {
 function volumeSendPlane(vp) {
   if (vp.mprMode === "ray") { volumeSendRay(vp); return; }
   if (vp.mprMode === "solid") {
-    volumeSendSolid(vp, "solid-camera", vp.mprRayControls || volumeRayFit());
+    const { azimuthDeg, elevationDeg, panXmm, panYmm, zoom } = vp.mprRayControls || volumeRayFit();
+    volumeSendSolid(vp, "solid-camera", { azimuthDeg, elevationDeg, panXmm, panYmm, zoom });
     return;
   }
   const fields = volumePlaneFields(vp);
@@ -23302,9 +23304,9 @@ function syncVolumeBar(vp) {
   if (dom.mprBar.dataset.mode !== mode) dom.mprBar.dataset.mode = mode;
   const ray = mode === "ray";
   if (dom.mprRayReset) dom.mprRayReset.hidden = !ray && mode !== "solid";
-  if (dom.mprRayDepthField) dom.mprRayDepthField.hidden = !ray && mode !== "solid";
-  if (dom.mprRayDepthReadout) dom.mprRayDepthReadout.hidden = !ray && mode !== "solid";
-  if (ray || mode === "solid") volumeSyncDepthControl(vp);
+  if (dom.mprRayDepthField) dom.mprRayDepthField.hidden = !ray;
+  if (dom.mprRayDepthReadout) dom.mprRayDepthReadout.hidden = !ray;
+  if (ray) volumeSyncDepthControl(vp);
   if (dom.mprRayAppearance) {
     const hidden = !volumeRayAppearanceShown(vp);
     if (dom.mprRayAppearance.hidden !== hidden) dom.mprRayAppearance.hidden = hidden;
@@ -23472,7 +23474,9 @@ function volumeTrap() {
     vp.mprResidency = 0;
     vp.mprConstructPending = null;
     vp.mprFacts = null;
-    if (vp.mprRayFacts) vp.mprRayControls = volumeRayControls(vp.mprRayFacts);
+    if (vp.mprRayFacts) {
+      vp.mprRayControls = volumeRayControls({ ...vp.mprRayFacts, depth: vp.mprShownSnap?.controls?.depth });
+    }
     vp.mprRayFacts = null;
     vp.mprRayAppearance = null;
     vp.mprRayAppearanceFlight = null;

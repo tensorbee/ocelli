@@ -33,7 +33,7 @@
   },
   "dependencies": {},
   "devDependencies": {
-    "dcmjs": "0.52.2"
+    "dcmjs": "1.1.1"
   },
   "peerDependencies": {
     "@ocelli/wasm": "0.1.1"

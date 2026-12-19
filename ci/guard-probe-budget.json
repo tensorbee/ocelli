@@ -304,6 +304,7 @@
   "constants_count": 60,
   "entry_sites": {
     "advisories": 13,
+    "advisories.audit-lock-evidence": 30,
     "backlog": 10,
     "bench": 33,
     "bench.cold-start": 7,
@@ -381,7 +382,7 @@
     "oracle.unsupported": 3,
     "oracle.voi": 6,
     "oracle.volume": 31,
-    "packages": 89,
+    "packages": 94,
     "panic-probe": 1,
     "pins": 139,
     "populate-corpus": 10,

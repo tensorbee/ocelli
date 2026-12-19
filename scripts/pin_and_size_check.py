@@ -153,11 +153,13 @@ RITK_INVENTORY_SHA256 = "066d80ffd6b74bd9410df63f1d694c209431be8e3efde37b7c427f7
 # comment-only audit whose corrections landed in four jpeg_ls files. On
 # 2026-11-24 the F-270 patch's hunks were rustfmt-formatted, which moved the
 # digests of eight jpeg_2000 files and of this record beside them.
-RITK_PROVENANCE_SHA256 = "0d94d97e1120d050a028a64ae0029148438bea78a9a1703b727fa041e4afa5c3"
-# Every published source file this repository has patched, with the exact
+RITK_PROVENANCE_SHA256 = "e60085c60964f7b87f4c1877ac2f8a594bcd0c2e75e97766cc2308b5d644ace7"
+# Every published file this repository has patched, with the exact
 # bytes of the reviewed patch. Anything else must stay byte-identical to the
 # archive.
 RITK_PATCHED_HASHES = {
+    # F-329. The separately locked library test graph.
+    "Cargo.lock": "23580746df7e9da90b3ac83a6f6dd6088d34574881077a947401a57b195f9be9",
     # F-239 and D-31. The colour decode: three-component LRCP packet walking,
     # the inverse component transform before the level shift, and the exports.
     "src/jpeg_2000/image.rs": "56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6",
@@ -431,14 +433,16 @@ OPENJPH_ADDITIONS = {
     *OPENJPH_NOTICE_FILES,
 }
 # The reviewed patch record, hashed like its ritk counterpart.
-OPENJPH_PROVENANCE_SHA256 = "8619d0c0d8710d7b5562c844dba2eab1a99f2ff27999d5e8f204b8b8d6433d8b"
-# The published files D-31's patch changes, with the exact bytes of the
-# reviewed patch. The decode path runs the codestream's own inverse colour
-# transform before the DC level shift and its clamp, which the published
+OPENJPH_PROVENANCE_SHA256 = "2cb9fdee8f10c87d3941cdf18a439088381244b2ec535f4d7f903e14b49b67bd"
+# The published files changed by reviewed patches, held to their exact bytes.
+# The decode path runs the codestream's own inverse colour transform before
+# the DC level shift and its clamp, which the published
 # package never does, and the inverse coefficients are pinned to Annex G
 # equation G-6's literals. Every other published file must stay
 # byte-identical.
 OPENJPH_PATCHED_HASHES = {
+    # F-329. The separately locked library test graph.
+    "Cargo.lock": "24d6b7c843b7bada4880f94e6977475b5a724c2e356185c2282f83f7642a4e7b",
     "src/transform/colour.rs": "8d13e0db444ac9b9049b70dc5a65fe42b69568a3aeb717156fe12f7234cda829",
     "src/codestream/tile.rs": "551f0f6f174c38e663bbff2f68573e602e7a7eff64b8195d64290e9853b59b0a",
     "src/codestream/tile_comp.rs": "0585e14229f26b83c16fb8e1c7ab1aefb1edef42bdea0f31299cd01cd98c469c",
@@ -1909,8 +1913,8 @@ def check_openjph_vendor(
     """Prove the exact published package and its workspace wiring.
 
     Deviation D-22 with the D-31 patch recorded beside it: every published
-    file must match the archive byte for byte except the two patched source
-    files, which are held to their own reviewed digests. The additions this
+    file must match the archive byte for byte except the patched source
+    files and standalone test lock, which have their own reviewed digests. The additions this
     repository writes are the inventory, the patch provenance and the
     licence notice.
     """
@@ -1970,7 +1974,7 @@ def check_openjph_vendor(
         if path.is_file() and file_sha256(path) != digest:
             problems.append(
                 f"openjph-core {name} has undeclared changes beyond the "
-                "exact D-31 colour-transform patch")
+                "exact D-31 colour-transform or F-329 test-lock patch")
 
     try:
         root = tomllib.loads(workspace.read_text())

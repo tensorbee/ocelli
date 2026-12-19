@@ -145,9 +145,7 @@ describe("TID 1500", () => {
     new Uint8Array(copy).set(bytes);
     const dict = dcmjs.data.DicomMessage.readFile(copy);
     const dataset = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.dict);
-    const template = dataset.ContentTemplateSequence;
-    const identifier = Array.isArray(template) ? template[0]?.TemplateIdentifier : undefined;
-    expect(identifier).toBe("1500");
+    expect(dataset.ContentTemplateSequence).toMatchObject({ TemplateIdentifier: "1500" });
     expect(dataset.SOPClassUID).toBe("1.2.840.10008.5.1.4.1.1.88.34");
   });
 
@@ -225,14 +223,19 @@ describe("TID 1500", () => {
     const dict = dcmjs.data.DicomMessage.readFile(copy);
     const dataset = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.dict);
     const template = dataset.ContentTemplateSequence;
-    if (!Array.isArray(template) || template[0] === undefined) {
+    if (template === null || typeof template !== "object" || !("TemplateIdentifier" in template)) {
       throw new Error("expected a template");
     }
-    template[0].TemplateIdentifier = "1499";
+    template.TemplateIdentifier = "1499";
     const rewritten = new dcmjs.data.DicomDict(dict.meta);
     rewritten.dict = dcmjs.data.DicomMetaDictionary.denaturalizeDataset(dataset);
     const produced = rewritten.write();
     const view = produced instanceof Uint8Array ? produced : new Uint8Array(produced);
+    const verification = new ArrayBuffer(view.byteLength);
+    new Uint8Array(verification).set(view);
+    const mutated = dcmjs.data.DicomMessage.readFile(verification);
+    expect(dcmjs.data.DicomMetaDictionary.naturalizeDataset(mutated.dict).ContentTemplateSequence)
+      .toMatchObject({ TemplateIdentifier: "1499" });
     expect(readTid1500(view)).toBeNull();
   });
 

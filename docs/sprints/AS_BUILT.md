@@ -9791,3 +9791,51 @@ targets and guards.
 describe the module and document-page policy.
 **Deviations from the design plan.** The approved design documents the
 required CONTAINER difference and the supported legacy deflate behavior.
+
+## F-329, Audit and remediate locked dependencies, completed 2026-12-19
+
+**What was built.** Compatibility updates cover the root npm and Cargo
+workspaces, the separately pinned oracle and the two active standalone
+vendor test locks. The independent Core document test reader uses dcmjs
+1.1.1, which does not resolve adm-zip. The published consumer resolves
+neither dependency. A repeated audit binds all supported locks and the
+packed installation to one staged tree.
+
+**HLD sections implemented.** Sections 11 and 27.2.
+**Deviations.** D-11 still fixes the direct reference pins.
+**Crates / packages modified.** Root and vendor Cargo locks, root npm
+workspaces, oracle tooling, package and advisory scripts.
+**Tests added.** Audit report counts, completeness and source identity.
+Package receipt controls cover source and consumer drift. The independent
+document reader checks exercise code, value, reference and pixel semantics.
+**Fixture provenance.** PS3.16 TID 1500 and TID 2010, PS3.3 A.8, C.7.2.1
+and C.17.2, and existing synthetic document and capture fixtures. Audit
+controls use fictional reports and disposable package metadata.
+**Verification.** Stage `b10de279fbf91865bd3f028211754bdbab3a795b`
+packed three real artifacts and resolved them in an external consumer
+under bundler and node16. All 24 audit reports completed against RustSec
+snapshot `5d94d31d658764648610f41b095c1408ac29fa34`. All npm and Python
+views found zero vulnerabilities. The final feature receipt records the
+repository checks.
+**Corpus.** The independent patched oracle reproduced all 133 reference
+planes, PNGs and per-view sidecars byte for byte. The exact tree's
+corpus verification is recorded in the feature receipt.
+**Tier coverage.** Changes apply to the dependencies built on each tier.
+Existing independent reference parity receipts cover the locked output.
+**LLD updated.** Guard and TypeScript packaging docs document complete
+dependency evidence, the consumer receipt and the audit exit states.
+The release preflight now requires a complete report before approval.
+**User-facing documentation.** The changelog describes the dependency
+update and the folder viewer Use book explains the test-only reader.
+**Deviations from the design plan.** None.
+
+**Remaining findings.** The workspace retains maintenance notices for
+chrono, encoding and paste. The separate Cargo Deny advisory check
+treats those three maintenance notices as errors. It reported no
+vulnerabilities. The two active vendor test graphs have no
+RustSec vulnerabilities. Six archived vendor locks have vulnerability
+findings, and three further archived locks have only yanked selections.
+These archive records preserve upstream provenance. The workspace and
+two active standalone test graphs resolve their own audited locks. The
+build maintainer owns triage of the workspace maintenance notices. The
+codec maintainer owns triage before using a previously archived test graph.

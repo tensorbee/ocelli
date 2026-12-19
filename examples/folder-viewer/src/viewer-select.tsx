@@ -1,5 +1,5 @@
 import * as Select from "@radix-ui/react-select";
-import React, { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 type PickerProps = {

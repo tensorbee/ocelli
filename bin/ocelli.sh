@@ -408,7 +408,7 @@ run_gate() {
     # contract sat in tests no gate ran.
     #
     # `--offline` and `--locked` keep the build off the network and leave each
-    # published Cargo.lock byte-identical, which the sha256 in the story's
+    # reviewed Cargo.lock byte-identical, which the sha256 in the story's
     # evidence and the pins gate both prove. The fetch ahead of each test is
     # the dependency supply, and it is in the arm because the workspace's own
     # Cargo.lock does not carry everything the two crates' tests compile:
@@ -772,13 +772,17 @@ run_gate() {
                  python3 -B -m unittest discover -s scripts/tests \
                    -p test_viewer_build_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
-                   -p test_unreachable_injections.py ;;
+                   -p test_unreachable_injections.py &&
+                 python3 -B -m unittest discover -s scripts/tests \
+                   -p test_package_check_evidence.py ;;
     # F-218. The audit asks the registry. A new high advisory turns this red
     # without a tree change, and a missing report fails closed. There is no
     # skip for an absent node_modules, because the audit reads the lock.
     advisories)  python3 scripts/advisory_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
-                   -p test_advisory_check.py ;;
+                   -p test_advisory_check.py &&
+                 python3 -B -m unittest discover -s scripts/tests \
+                   -p test_audit_locks.py ;;
     # Needs no corpus, so it is IN the floor. The runner fails on a skipped
     # test rather than on the exit status, because the suites exit 0 under an
     # interpreter with no pydicom while reporting a skip, and this project's

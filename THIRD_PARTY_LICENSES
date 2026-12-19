@@ -476,7 +476,7 @@ source: crates.io
 expression: MIT OR Apache-2.0
 
 name: pin-project-lite
-version: 0.2.17
+version: 0.2.19
 source: crates.io
 expression: Apache-2.0 OR MIT
 
@@ -546,22 +546,22 @@ source: crates.io
 expression: MIT OR Apache-2.0
 
 name: serde
-version: 1.0.229
+version: 1.0.230
 source: crates.io
 expression: MIT OR Apache-2.0
 
 name: serde_core
-version: 1.0.229
+version: 1.0.230
 source: crates.io
 expression: MIT OR Apache-2.0
 
 name: serde_derive
-version: 1.0.229
+version: 1.0.230
 source: crates.io
 expression: MIT OR Apache-2.0
 
 name: serde_json
-version: 1.0.151
+version: 1.0.157
 source: crates.io
 expression: MIT OR Apache-2.0
 
@@ -1051,15 +1051,15 @@ carrier: jxl-threadpool 1.0.0 LICENSE-MIT
 carrier: jxl-vardct 0.11.1 LICENSE-MIT
 carrier: khronos-egl 6.0.0 LICENSE-MIT
 carrier: once_cell 1.21.4 LICENSE-MIT
-carrier: pin-project-lite 0.2.17 LICENSE-MIT
+carrier: pin-project-lite 0.2.19 LICENSE-MIT
 carrier: proc-macro2 1.0.107 LICENSE-MIT
 carrier: quote 1.0.47 LICENSE-MIT
 carrier: rustc-hash 1.1.0 LICENSE-MIT
 carrier: rustversion 1.0.23 LICENSE-MIT
-carrier: serde 1.0.229 LICENSE-MIT
-carrier: serde_core 1.0.229 LICENSE-MIT
-carrier: serde_derive 1.0.229 LICENSE-MIT
-carrier: serde_json 1.0.151 LICENSE-MIT
+carrier: serde 1.0.230 LICENSE-MIT
+carrier: serde_core 1.0.230 LICENSE-MIT
+carrier: serde_derive 1.0.230 LICENSE-MIT
+carrier: serde_json 1.0.157 LICENSE-MIT
 carrier: syn 2.0.119 LICENSE-MIT
 carrier: syn 3.0.4 LICENSE-MIT
 carrier: thiserror 2.0.20 LICENSE-MIT
@@ -1135,10 +1135,10 @@ carrier: litrs 1.0.0 LICENSE-APACHE
 carrier: proc-macro2 1.0.107 LICENSE-APACHE
 carrier: quote 1.0.47 LICENSE-APACHE
 carrier: rustversion 1.0.23 LICENSE-APACHE
-carrier: serde 1.0.229 LICENSE-APACHE
-carrier: serde_core 1.0.229 LICENSE-APACHE
-carrier: serde_derive 1.0.229 LICENSE-APACHE
-carrier: serde_json 1.0.151 LICENSE-APACHE
+carrier: serde 1.0.230 LICENSE-APACHE
+carrier: serde_core 1.0.230 LICENSE-APACHE
+carrier: serde_derive 1.0.230 LICENSE-APACHE
+carrier: serde_json 1.0.157 LICENSE-APACHE
 carrier: syn 2.0.119 LICENSE-APACHE
 carrier: syn 3.0.4 LICENSE-APACHE
 carrier: thiserror 2.0.20 LICENSE-APACHE
@@ -5821,7 +5821,7 @@ SOFTWARE.
 
 sha256: 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
 carrier: miniz_oxide 0.9.1 LICENSE-APACHE.md
-carrier: pin-project-lite 0.2.17 LICENSE-APACHE
+carrier: pin-project-lite 0.2.19 LICENSE-APACHE
 carrier: raw-window-handle 0.6.2 LICENSE-APACHE.md
 
 

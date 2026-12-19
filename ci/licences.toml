@@ -73,16 +73,6 @@ decided = "2026-11-05"
 decided_by = "operator"
 
 [[exception]]
-ecosystem = "npm"
-package = "rechoir"
-version = "0.6.2"
-licence = "MIT"
-reason = "Its package.json uses the legacy licenses array, which npm does not copy into the lock. The package is MIT."
-scope = "tool"
-decided = "2026-11-05"
-decided_by = "operator"
-
-[[exception]]
 ecosystem = "python"
 package = "numpy"
 version = "2.5.2"

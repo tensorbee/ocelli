@@ -270,7 +270,7 @@ describe("TID 1500 measurement groups", () => {
     expect(series.map((item) => item.SeriesInstanceUID)).toEqual(["1.2.3.4.6", "1.2.3.4.8"]);
     expect(first(series[1]?.ReferencedSOPSequence).ReferencedSOPClassUID).toBe(ENHANCED_CT);
     // PS3.3 C.7.1.1 Patient, C.7.2.1 General Study, C.7.5.1 General Equipment.
-    expect(dataset.PatientName).toEqual([{ Alphabetic: "Synthetic^Phantom" }]);
+    expect(dataset.PatientName).toMatchObject({ Alphabetic: "Synthetic^Phantom" });
     expect(dataset.PatientID).toBe("SYNTH-1");
     expect(dataset.StudyInstanceUID).toBe("1.2.3.4.5");
     expect(dataset.StudyDate).toBe("20240102");
@@ -459,7 +459,7 @@ describe("TID 1500 measurement groups", () => {
       ],
     }));
     const bytes = bytesOf(groups);
-    expect(natural(bytes).SpecificCharacterSet).toBe("ISO_IR 192");
+    expect(natural(bytes).SpecificCharacterSet).toEqual(["ISO_IR 192"]);
     const loaded = readTid1500Groups(bytes);
     const read = loaded?.groups.map((one) => {
       const comment = one.children[3];

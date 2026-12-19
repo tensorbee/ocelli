@@ -142,7 +142,7 @@ class RitkVendor(unittest.TestCase):
         self.assertTrue(any("published file changed" in problem
                             for problem in problems), problems)
 
-    def test_a_planted_byte_in_each_patched_source_file_is_refused(self):
+    def test_a_planted_byte_in_each_patched_file_is_refused(self):
         # A patched file is exempt from the archive inventory, so it is held
         # to its own recorded bytes instead, and the refusal names it. F-239
         # records the D-31 colour-decode files, F-243 the D-20 JPEG-LS
@@ -150,6 +150,7 @@ class RitkVendor(unittest.TestCase):
         # dequantisation and geometry files, and a planted byte in each is
         # refused by name.
         self.assertEqual(sorted(pin_and_size_check.RITK_PATCHED_HASHES), [
+            "Cargo.lock",
             "src/jpeg_2000/codestream.rs",
             "src/jpeg_2000/ebcot/decoder.rs",
             "src/jpeg_2000/ebcot/tests.rs",
@@ -246,6 +247,20 @@ class RitkVendor(unittest.TestCase):
         self.assertTrue(any("Cargo.toml.orig" in problem and
                             "default-features" in problem
                             for problem in problems), problems)
+
+
+class OpenjphVendor(unittest.TestCase):
+    def test_the_exact_standalone_test_lock_is_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            vendor = Path(directory) / "openjph-core-0.1.0"
+            shutil.copytree(pin_and_size_check.OPENJPH_VENDOR, vendor)
+            self.assertEqual(pin_and_size_check.check_openjph_vendor(vendor), [])
+            lock = vendor / "Cargo.lock"
+            lock.write_bytes(lock.read_bytes() + b" ")
+            self.assertEqual(pin_and_size_check.check_openjph_vendor(vendor), [
+                "openjph-core Cargo.lock has undeclared changes beyond the "
+                "exact D-31 colour-transform or F-329 test-lock patch"
+            ])
 
 
 class ReconstructionVendors(unittest.TestCase):

@@ -324,3 +324,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-121 | Adaptive per-LOD sample count with opacity correction | S54 | 8w | not measured | 2026-12-19 |
 | F-122 | Residency budget, prefetch and eviction policy | S54 | 8w | not measured | 2026-12-19 |
 | F-330 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | S54 | 6w | not measured | 2026-12-19 |
+| F-329 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | S54 | 2w | not measured | 2026-12-19 |

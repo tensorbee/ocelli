@@ -605,3 +605,18 @@ changed whitespace, line breaks and rustfmt's own trailing-comma placement,
 reordered two imports in `src/jpeg_2000/packet/reader.rs` lines 7-8, where
 `tag_tree::TagTree` now precedes `wavelet::ceil_div_pow2`, and changed
 nothing else, and the digests above are the formatted bytes.
+
+## F-329, Standalone vendor test lock
+
+`bin/ocelli.sh gate vendor-tests` uses this standalone lock for the
+library tests. The published archive and its inventory retain the original
+`Cargo.lock` digest `0741dfb29a81c1962fb52ffdcb480d7f26b4490e3954b1fe07cb4e139c715738`. The test lock now has SHA-256
+`23580746df7e9da90b3ac83a6f6dd6088d34574881077a947401a57b195f9be9`, checked against an independent pin in
+`scripts/pin_and_size_check.py`.
+
+Serde JSON 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+RUSTSEC-2026-0659 in the standalone test dependency graph. Rustix 1.1.6 fixes RUSTSEC-2026-0486.
+Serde 1.0.230 and pin-project-lite 0.2.19 replace the yanked test
+selections. The unmaintained paste advisory remains through the standalone image test graph.
+The targeted lock selections do not change published source or Cargo
+manifests. The workspace product graph is resolved by the root lock.

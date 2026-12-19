@@ -1,7 +1,7 @@
 # TypeScript packaging
 
-**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299, F-325, F-330
-**Last updated:** 2026-12-18
+**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299, F-325, F-330, F-329
+**Last updated:** 2026-12-19
 
 What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves it.
 
@@ -137,7 +137,8 @@ message names, `"f32"` or `"u16"`.
 `packages/core/tsconfig.test.json` and `packages/react/tsconfig.test.json`
 include only the test sources. The core test project also includes
 `src/node-test-modules.d.ts` and `src/dcmjs.d.ts`. The legacy
-interoperability tests import `dcmjs` directly as a development dependency,
+interoperability tests import `dcmjs` 1.1.1 as a development dependency.
+That version does not resolve `adm-zip`,
 and that ambient module declaration does not cross a project reference. Each references its library project, and the
 react test project also references `packages/core`. The react test project
 sets `jsx` to `react-jsx`, because it extends the base config and the base
@@ -420,6 +421,15 @@ outside the tree, and imported from there.
 and not the other.** `bundler` is what a Vite or webpack consumer uses.
 `node16` is what a plain `tsc` consumer uses and it is the stricter of the two.
 
+### Retaining a consumer for dependency audits
+
+`scripts/package_check.py --consumer-evidence <directory>` retains the
+three tarballs, external installation and its lock after a successful
+package check. The receipt names the staged Git tree, consumer lock
+hash and each installed tarball's version and SHA-512 digest. The
+[full dependency audit](guards.md#full-dependency-audit-evidence)
+checks the receipt before using that installation.
+
 ### Why no override is used
 
 npm's documentation says "Overrides are only considered in the root
@@ -451,8 +461,9 @@ CI pins node 24, and `registerHooks` is the node 24 API this check uses. The
 packages gate also runs `scripts/tests/test_unreachable_injections.py` after
 that check.
 
-The published closure now lists no advisory row, because the two packages
-that carried the adm-zip finding are development-only.
+The published closure contains neither package. The separate oracle
+dependency graph still resolves patched `adm-zip` through its pinned
+reference reader and is included in the full audit.
 
 ## `npm publish --dry-run`
 

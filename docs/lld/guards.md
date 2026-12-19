@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321, F-322, F-330
-**Last updated:** 2026-12-18
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321, F-322, F-330, F-329
+**Last updated:** 2026-12-19
 
 Full source provenance checks distribute the inventory snapshot across
 three processes. They apply the same per-file rules and collect every
@@ -682,6 +682,42 @@ reaches a consumer of the published package, and `gate packages` proves on a
 real consumer install that neither retired package is resolved.
 
 Recorded constants are `REFUSED`, `KNOWN`, `FIELDS`, `SCOPES` and `PROOFS`.
+
+### Full dependency audit evidence
+
+The published npm advisory gate continues to enforce its runtime policy.
+For a dependency remediation or release candidate, retain a clean external
+tarball consumer and scan all locked graphs with Git, npm, `cargo-audit`,
+the project's pinned uv executable and access to the advisory services.
+From the repository root, with the candidate sources staged, run:
+
+```bash
+audit_dir="$(mktemp -d)"
+python3 scripts/package_check.py --consumer-evidence "$audit_dir/pack"
+python3 scripts/audit_locks.py \
+  --consumer "$audit_dir/pack/consumer" \
+  --consumer-evidence "$audit_dir/pack/consumer-evidence.json" \
+  --out "$audit_dir/report"
+```
+
+Use `--uv` to point to the pinned executable if it is outside `PATH`.
+The collector binds the staged tree, lockfiles and package receipt to
+the report. It records every tracked npm and Cargo lock, including
+separate tools and vendor locks. npm reports cover the combined and
+runtime-only views. Python markers are audited for macOS, Linux and
+Windows from the same uv lock. The manifest also records tool versions,
+raw report paths and the fresh RustSec database commit.
+
+The package guard also checks prerequisites for retaining a receipt. It
+refuses source or index drift, an occupied evidence directory and
+errors writing or validating the receipt. The packages gate runs
+`test_package_check_evidence.py` for these paths, and the advisories
+gate runs the collector's offline report and source-identity controls.
+
+Exit 0 means all scans completed and found no advisories. Exit 1 means
+all scans completed and recorded findings. Exit 2 means evidence is
+incomplete. Triage findings in archived vendor lockfiles separately
+from graphs used in builds, tests or installed packages.
 
 ## The two gates
 

@@ -248,7 +248,7 @@
         <tr><td><code>@ocelli/wasm</code></td><td><code>packages/wasm</code></td><td>The wasm module and the decode module, built by <code>wasm-pack</code> from <code>crates/ocelli-wasm</code> and packed with their third-party notices and a build id naming the HEAD they were built from, the tree of the staged index, and whether the working tree had unstaged tracked changes. <code>@ocelli/core</code> peer-depends on it at the same version.</td></tr>
       </tbody>
     </table></div>
-    <p><code>dcmjs</code> 0.52.2 is a development dependency of <code>@ocelli/core</code> only, for the legacy interoperability tests. It is not packed and no runtime file loads it.</p>
+    <p><code>dcmjs</code> 1.1.1 is a development dependency of <code>@ocelli/core</code> only, for the legacy interoperability tests. It is not packed and no runtime file loads it.</p>
     <p>Inside the workspace, the root <code>package.json</code> lists <code>packages/*</code> and <code>examples/*</code> as npm workspaces, so an example imports <code>@ocelli/core</code> by name and npm links the local package.</p>
     <p>For Rust, depend on the crates by path.</p>
 <pre><span class="file">Cargo.toml</span><code>[dependencies]

@@ -419,6 +419,31 @@ describe("F255 3D volume presentation", () => {
     expect(returned).toBe(1);
     expect(replies).toEqual([refused]);
   });
+
+  it("restores the drawn Depth when a newer input was queued before that draw was accepted", () => {
+    const camera = { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 };
+    const vp = {
+      cell: 0, mprMode: "ray", mprGeneration: 3, mprSendSeq: 0, mprResidency: 7,
+      mprRayControls: { ...camera, depth: 0.25 }, mprShownSnap: null, mprPlaneDirty: false,
+    };
+    const replies: Array<(reply: unknown) => void> = [];
+    const p = page(["volumeSendRay", "volumeRayReply", "volumeRefusalRestore", "volumeRayControls"], {
+      volumeNextId: 1, volumeViewportSeries: () => 1,
+      volumeSend: (_message: unknown, _transfer: unknown, reply: (value: unknown) => void) => replies.push(reply),
+      volumeLayout: vi.fn(), syncStage: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+      volumeRefuseSentence: vi.fn(),
+    });
+
+    p.call("volumeSendRay", vp);
+    vp.mprRayControls = { ...camera, depth: 0.75 };
+    vp.mprPlaneDirty = true;
+    replies[0]!({ ...camera, ok: true, kind: "rayFacts", residencyId: 7, residentBricks: 1, totalBricks: 1 });
+
+    vp.mprPlaneDirty = false;
+    p.call("volumeSendRay", vp);
+    replies[1]!({ ok: false, name: "ray-capacity", residencyId: 7 });
+    expect(vp.mprRayControls).toEqual({ ...camera, depth: 0.25 });
+  });
 });
 
 describe("F120 ray level readout", () => {
@@ -1924,12 +1949,13 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "volumeClearRemoteCohorts", "volumeRemoteCohorts", "mprCell", "clearCursor", "cursorPending", "cursorState",
+      ["volumeTrap", "volumeRayControls", "volumeClearRemoteCohorts", "volumeRemoteCohorts", "mprCell", "clearCursor", "cursorPending", "cursorState",
         "volumeCursorQueued", "cursorFlight",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         volumeWorker: { terminate: () => undefined } as unknown,
         volumeSpawn: 2,
+        drag: null,
         viewports: [] as Array<Record<string, unknown>>,
         volumeSentence: () => undefined,
         volumePrepareCell: () => { prepared += 1; },
@@ -1955,7 +1981,13 @@ describe("F203 slice D page halves", () => {
       },
     };
     const stack = { mprMode: null, dom: { mprWrap: null, fault: { hidden: true, textContent: "" } } };
-    (p.context.viewports as Array<unknown>).push(shown, hidden, stack);
+    const camera = { azimuthDeg: 10, elevationDeg: 5, panXmm: 0, panYmm: 0, zoom: 2 };
+    const ray = {
+      mprMode: "ray", mprRayFacts: camera, mprRayControls: { ...camera, depth: 0.75 },
+      mprShownSnap: { mode: "ray", controls: { ...camera, depth: 0.25 } },
+      dom: { mprWrap: { hidden: false }, fault: { hidden: true, textContent: "" } },
+    };
+    (p.context.viewports as Array<unknown>).push(shown, hidden, stack, ray);
     p.call("volumeTrap");
     expect(prepared).toBe(0);
     expect(p.context.volumeWorker).toBeNull();
@@ -1970,6 +2002,7 @@ describe("F203 slice D page halves", () => {
     expect(shown.dom.mprWrap.hidden).toBe(true);
     expect(hidden.dom.fault.hidden).toBe(false);
     expect(stack.dom.fault.textContent).toBe("");
+    expect(ray.mprRayControls).toEqual({ ...camera, depth: 0.25 });
     // N2, slice 5 review pass 1: the trap's reset clears the drawn-slab
     // state the stack return clears, the same two writes the MPR exit
     // makes, on every MPR cell the trap touches.

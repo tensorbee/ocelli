@@ -383,11 +383,11 @@ describe("rendered Secondary Capture", () => {
       Columns: 3,
       StudyDate: "20240229",
       StudyTime: "071423.51",
-      SourceImageSequence: [{
+      SourceImageSequence: {
         ReferencedSOPClassUID: rendered.sources[0]?.sopClass,
         ReferencedSOPInstanceUID: rendered.sources[0]?.instance,
-        ReferencedFrameNumber: 3,
-      }],
+        ReferencedFrameNumber: [3],
+      },
     });
     expect(dataset.ImageOrientationPatient).toBeUndefined();
     expect(dataset.WindowCenter).toBeUndefined();
@@ -418,8 +418,8 @@ describe("rendered Secondary Capture", () => {
       { ReferencedSOPInstanceUID: source.instance, ReferencedFrameNumber: [3, 5] },
       { ReferencedSOPInstanceUID: "2.25.8903" },
     ]);
-    expect(dataset.PatientID).toBe("");
-    expect(dataset.PatientOrientation).toBe("");
+    expect(dataset.PatientID).toBeNull();
+    expect(dataset.PatientOrientation).toEqual([]);
   });
 
   it("refuses invalid provenance, identity or raster before encoding", () => {

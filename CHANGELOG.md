@@ -21,6 +21,10 @@ against a fresh render. See `docs/RELEASE.md`.
 - Magnified monochrome stack views reuse the compact sample lookup
   when several display pixels show the same source pixel.
 
+- Updated compatible locked dependencies for build and test tools. The
+  packaged document reader and writer remain independent of `dcmjs`
+  and `adm-zip`.
+
 ### Linux preview
 
 - A folder viewer built with the VA-API development libraries can use

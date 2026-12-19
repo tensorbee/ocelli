@@ -1,4 +1,4 @@
-/** The dcmjs 0.52.2 surface this package calls. The package ships no types. */
+/** The dcmjs surface used by the independent document tests. */
 declare module "dcmjs" {
   interface DicomDict {
     meta: unknown;

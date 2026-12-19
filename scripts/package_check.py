@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import nullcontext
 import gzip
 import hashlib
 import json
@@ -50,6 +51,7 @@ import tomllib
 from pathlib import Path
 
 import advisory_check
+import audit_locks
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ["core", "react", "wasm"]
@@ -1175,9 +1177,28 @@ def registry_publish_problems(name: str, version: str, work: Path) -> list[str]:
     return []
 
 
+def packaging_tree() -> str:
+    """Name the staged tree whose worktree will supply the retained packages."""
+    source = run(["git", "diff", "--quiet", "--"], ROOT)
+    untracked = run(["git", "ls-files", "--others", "--exclude-standard", "-z"], ROOT)
+    if source.returncode or untracked.returncode or untracked.stdout:
+        raise ValueError("consumer evidence requires working sources matching the staged tree")
+    return audit_locks.staged_tree(ROOT)
+
+
+def write_consumer_evidence(work: Path, tree: str) -> None:
+    if packaging_tree() != tree:
+        raise ValueError("staged tree changed during npm packaging proof")
+    receipt = audit_locks.consumer_identity(work / "consumer", tree)
+    with (work / "consumer-evidence.json").open("x", encoding="utf-8") as output:
+        output.write(json.dumps(receipt, indent=2) + "\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-publish-dry-run", action="store_true")
+    parser.add_argument("--consumer-evidence", type=Path,
+                        help="retain the verified tarballs and consumer proof in an empty directory")
     args = parser.parse_args()
 
     # Before the build and before node_modules is needed, so a policy drift
@@ -1197,6 +1218,18 @@ def main() -> int:
 
     version = workspace_version()
     problems: list[str] = []
+    tree = None
+    retained = None
+    if args.consumer_evidence is not None:
+        try:
+            retained = args.consumer_evidence.resolve()
+            retained.mkdir(parents=True, exist_ok=True)
+            if any(retained.iterdir()):
+                raise ValueError("consumer evidence directory must be new or empty")
+            tree = packaging_tree()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"FAIL: npm consumer evidence: {error}")
+            return 1
 
     build = run(["npm", "run", "build"], ROOT)
     if build.returncode != 0:
@@ -1204,7 +1237,8 @@ def main() -> int:
         print(build.stdout.strip() or build.stderr.strip())
         return 1
 
-    with tempfile.TemporaryDirectory() as temporary:
+    workspace = tempfile.TemporaryDirectory() if retained is None else nullcontext(retained)
+    with workspace as temporary:
         work = Path(temporary)
         tarballs = []
         for name in PACKAGES:
@@ -1232,6 +1266,13 @@ def main() -> int:
         if not args.no_publish_dry_run and not problems:
             for name in PACKAGES:
                 problems += registry_publish_problems(name, version, work)
+
+        if tree is not None and not problems:
+            try:
+                write_consumer_evidence(work, tree)
+            except (OSError, ValueError, TypeError, KeyError, EOFError,
+                    subprocess.SubprocessError, tarfile.TarError) as error:
+                problems.append(f"npm consumer evidence could not be recorded: {error}")
 
     if problems:
         print("FAIL: npm packaging")

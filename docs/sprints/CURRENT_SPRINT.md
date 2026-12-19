@@ -12,7 +12,7 @@ and replace Ocelli's dcmjs document paths.
 | F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | done |
 | F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w | done |
 | F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | carried |
-| F-329 | E19.19 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | pending |
+| F-329 | E19.19 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | done |
 | F-330 | E19.20 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | done |
 
 ## What this sprint is
