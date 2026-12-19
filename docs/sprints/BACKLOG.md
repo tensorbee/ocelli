@@ -498,6 +498,8 @@ viewer. Every Phase 1.5 sprint from S52 moved two sprints later.
 | F-320 | E38.88 | S53 | Use the registered VIDEO_SOURCE_OPTION_KEYS in loadVideo so the option completeness check guards the same keys the entry point accepts | TS | 1w | F-241 | done |
 | F-321 | E38.89 | S53 | Refuse close-preflight when native video is unavailable and the sprint changed native video code, with a clear reason naming the missing equipped evidence | Build | 1w | F-310 | done |
 | F-331 | E38.90 | S54.2 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w | F-262 | done |
+| F-332 | E38.91 | S55 | Put File timing and Custom FPS in the folder viewer Playback ribbon | TS | 1w | F-331 | pending |
+| F-333 | E38.92 | S55 | Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies | TS | 1w | F-124, F-331 | pending |
 | F-311 | E4.16 | S54 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | F-310 | pending |
 | F-312 | E4.17 | S54.1 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w | F-310 | pending |
 
