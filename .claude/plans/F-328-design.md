@@ -11,7 +11,9 @@
 
 > Three roles: the main thread, N decode workers each with its own WebAssembly instance, and one render worker owning the GPUDevice and every OffscreenCanvas.
 
-Decode workers stay off the GPU. The render worker consumes decoded frames.
+> Decode workers never touch the GPU
+
+> the render worker never decodes.
 
 [HLD §26](../../docs/hld/23-performance-rules.md)
 
@@ -126,6 +128,33 @@ Capture matching evidence for the real browser boundary and installed
 consumer before the feature gate. Keep the qualified default benchmarks
 separate from opt-in measurements.
 
+- Use the equipped Mac and its existing approved Chrome 159.0.8154.108.
+  The previously approved local input directory contains PT, CT and MR.
+  Capture only aggregate observations and keep inputs, frame identifiers
+  and images out of Git and logs.
+- Compare two isolated exports of target commit `7715244e`. Build the
+  baseline with its recorded patch and original package versions. Build
+  the candidate with its existing PT opt-in and the installed Core and
+  Wasm tarballs. In the isolated candidate only, replace the patch step
+  with staging the installed Wasm assets. Inspect installed resolution
+  and integrity before starting either comparison. Use a separate packed
+  React consumer to exercise the React props and hook.
+- Drive the real target masking and two-pane Assurance routes at DPR 1
+  and 2 over the same approved inputs and matched display state. Record
+  actual frame completions and visible loading, plus target mask geometry
+  at fit, pan and zoom. Use CT and MR as unchanged controls. Keep the
+  nearest default on the established release-mode stack cine, memory
+  and overlay benchmark workloads. Record a Mac baseline before editing
+  the stack path, then run the same workload on the final candidate.
+
+Keep the accepted frame marker boolean on the worker wire. A malformed
+marker or a stale frame refuses before touching the sampler or viewport.
+Cache-only accepts retain the marker with the existing content key. Only
+a valid cold or resident presentation can select the sampler. Update
+mode and raster configuration mirrors after their respective Wasm calls
+succeed. Emit the frame and CSS transform reply only after publication.
+Exercise a refused prefetch and a refused resize with a valid retry.
+
 ## Boundary and tier
 
 - wasm-bindgen stays in ocelli-wasm.
@@ -163,7 +192,6 @@ the CSS-resolution behavior and the supported installed-consumer path.
 
 ## Open questions
 
-The operator scheduled this work on the Mac after Windows-only S54.1. AC4 requires
-an equipped workstation with approved anonymised PT, CT and MR inputs
-and the matched target checkout. Use the approved Mac inputs and approved Chrome for the comparison,
-including the two-pane Assurance route. Keep the inputs local.
+None. The operator deferred S54.1 and opened S54.2 on the Mac. The
+approved inputs and pinned patch are available. Integrated measurements
+remain open until executed.
