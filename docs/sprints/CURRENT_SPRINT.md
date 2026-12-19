@@ -3,7 +3,7 @@
 **Milestones**: M23, stack cine performance follow-up. M21, showcase usability.
 **Branch**: `sprint/s54.2`
 **Opened**: 2026-12-19
-**Goal**: Move the target app's opt-in PET smoothing into Ocelli verify playback and mask alignment, and organise the showcase tools.
+**Goal**: Move the target app's opt-in PET smoothing into Ocelli, verify playback and mask alignment, and organise the showcase tools.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|

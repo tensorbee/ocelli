@@ -9846,8 +9846,10 @@ codec maintainer owns triage before using a previously archived test graph.
 `petInterpolation: "linear"`. Each accepted monochrome PT frame carries
 its own sampler selection. The worker samples it at up to CSS
 resolution and publishes the same CSS-coordinate map. Other frames
-use nearest sampling at the configured device pixel ratio. Failed
-publication retains the last usable presentation.
+use nearest sampling at the configured device pixel ratio. A successful
+rollback restores the previous frame. On presentation loss, the public
+frame identity and CSS-coordinate map remain unavailable until a frame
+is successfully presented.
 
 **HLD sections implemented.** Sections 24, 26 and 27.2.
 **Deviations.** D-36 continues to govern the packaged stack workers.
