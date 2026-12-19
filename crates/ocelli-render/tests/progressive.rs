@@ -334,6 +334,7 @@ fn unpack_u8(copied: &[u8], extent: [u32; 3]) -> Vec<u8> {
 fn read_u8(
     context: &ocelli_render::GpuContext,
     texture: &wgpu::Texture,
+    origin: [u32; 3],
     extent: [u32; 3],
 ) -> Vec<u8> {
     let [width, height, depth] = extent;
@@ -357,7 +358,11 @@ fn read_u8(
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
+            origin: wgpu::Origin3d {
+                x: origin[0],
+                y: origin[1],
+                z: origin[2],
+            },
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
@@ -404,22 +409,17 @@ fn read_resident(
 ) -> Vec<u8> {
     assert_eq!(graph.brick_extent(key), Some(extent));
     assert!(graph.brick_texture(key).is_some());
+    let Some((origin, cell_extent)) = graph.brick_atlas_cell(key) else {
+        return Vec::new();
+    };
+    assert_eq!(cell_extent, extent);
     let Some(texture) = graph.brick_texture(key) else {
         return Vec::new();
     };
     assert_eq!(texture.dimension(), wgpu::TextureDimension::D3);
     assert_eq!(texture.format(), format);
-    let [width, height, depth] = extent;
-    assert_eq!(
-        texture.size(),
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: depth,
-        }
-    );
     assert!(texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
-    read_u8(context, texture, extent)
+    read_u8(context, texture, origin, extent)
 }
 
 #[test]

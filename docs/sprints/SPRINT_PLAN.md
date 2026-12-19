@@ -755,7 +755,7 @@ _S46 to S55, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S54, 34 stories, 129 engineer-weeks._
+_S47 to S54.1, 34 stories, 129 engineer-weeks._
 
 #### Sprint S47
 
@@ -890,9 +890,9 @@ _S52 to S53, 22 stories, 29 engineer-weeks._
 
 ### M23, Stack cine performance follow-up
 
-Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines.
+Qualify two linked stack views at 30 fps on equipped Linux and compare the migration target's two engines. Upstream PET smoothing and remediate known dependency vulnerabilities.
 
-_S53.1 to S53.1, 5 stories, 8 engineer-weeks._
+_S53.1 to S54.2, 8 stories, 17 engineer-weeks._
 
 #### Sprint S53.1
 
@@ -908,14 +908,31 @@ _S53.1 to S53.1, 5 stories, 8 engineer-weeks._
 
 #### Sprint S54
 
-**Goal**: Adaptive per-LOD sample count with opacity correction, Residency budget, prefetch and eviction policy, Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host, Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host.
+**Goal**: Adaptive per-LOD sample count with opacity correction, Residency budget, prefetch and eviction policy, Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host, Audit and remediate known dependency vulnerabilities across Rust, npm and Python, Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w |
 | F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w |
 | F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w |
+| F-329 | E19.19 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w |
+| F-330 | E19.20 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w |
+
+#### Sprint S54.1
+
+**Goal**: Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host.
+
+| F-ID | Epic ref | Story | Layer | Est |
+|------|----------|-------|-------|-----|
 | F-312 | E4.17 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w |
+
+#### Sprint S54.2
+
+**Goal**: Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment.
+
+| F-ID | Epic ref | Story | Layer | Est |
+|------|----------|-------|-------|-----|
+| F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w |
 
 #### Sprint S55
 

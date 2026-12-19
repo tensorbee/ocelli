@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { browserIdentity } from "./chrome-identity.mjs";
 import { resolveNativeVideo } from "./native-video-capability.mjs";
+import { workflowAssetRoutes } from "./workflow-product.mjs";
 
 const script = "examples/folder-viewer/tests/browser/video.mjs";
 const args = ["--native-scrubber"];
@@ -36,12 +37,9 @@ function verifiedRequest(request, chromeVersion) {
   for (const key of ["nodeSha256", "scriptSha256"]) assert.match(request[key], sha);
   const { productIdentity, artifactDigest, assets } = request.product;
   const routes = Object.entries(assets).sort(([left], [right]) => left.localeCompare(right, "en"));
-  assert.equal(routes.length, 37, "native preflight needs the equipped common routes");
-  assert(routes.every(([route, digest]) => route.startsWith("/") && sha.test(digest)));
-  for (const route of ["/", "/more", "/use", "/lib/ocelli-core/video.worker.js",
-    "/lib/ocelli-video/ocelli_wasm.js", "/lib/ocelli-video/ocelli_wasm_bg.wasm"]) {
-    assert.match(assets[route], sha, `missing native preflight route ${route}`);
-  }
+  assert.deepEqual(routes.map(([route]) => route), workflowAssetRoutes("equipped-native"),
+    "native preflight needs the equipped common routes");
+  assert(routes.every(([, digest]) => sha.test(digest)));
   const { binarySha256 } = productIdentity;
   assert.match(binarySha256, sha);
   assert.deepEqual(productIdentity, { schema: "f262-named-product-v1", tree: request.tree, binarySha256,
@@ -75,7 +73,7 @@ async function inspect(request, chromeVersion) {
   const { repo, tree, viewer, corpus } = request;
   const capability = resolveNativeVideo(viewer);
   assert.equal(capability.state, "available",
-    `the equipped native preflight requires an available native video backend, the viewer reports none on ${capability.host}`);
+    `the equipped native preflight requires an available native video backend, the viewer reports ${capability.backend} on ${capability.host}`);
   const importer = relative => import(pathToFileURL(join(repo, relative)).href);
   const manifest = join(repo, fixedManifest);
   const [{ bindWorkflowProduct }, { verifyVideoScrubberInputs }] = await Promise.all([

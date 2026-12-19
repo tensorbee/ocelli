@@ -37,5 +37,17 @@
   "devDependencies": {
     "esbuild": "0.28.2",
     "playwright": "1.62.1"
+  },
+  "overrides": {
+    "dcmjs@0.52.0": {
+      "adm-zip": "0.6.1"
+    },
+    "@kitware/vtk.js@36.4.1": {
+      "fflate": "0.7.5",
+      "shelljs": "0.10.0"
+    },
+    "@cornerstonejs/dicom-image-loader@5.8.2": {
+      "uuid": "11.1.1"
+    }
   }
 }

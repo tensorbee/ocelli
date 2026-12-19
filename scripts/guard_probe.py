@@ -317,6 +317,12 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
                   "export function ocelli_version() {\n}\n")
         box.write("ci/wasm-volume-size.json",
                   '{"bytes": 1000, "tolerance": 0.05}\n')
+        # F-330. The document module is checked by the same run, so the
+        # healthy control carries it too. The tracked record is the real
+        # measured one, and a 1000 byte module is under both its raw and
+        # gzip ceilings, so the control fails only for the probe's reason.
+        box.write("crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
     elif key == ("python3 scripts/pin_and_size_check.py "
                  "--accept-decode-size --cause a probe cause"):
         # AC11. The accept path's control is a LEGITIMATE accept: the

@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import dcmjs from "dcmjs";
 
 import type { ContentItem } from "./sr.js";
-import { readTid1500, writeTid1500, type TidSource } from "./tid1500.js";
+import { DOCUMENT_INPUT_MAX_BYTES } from "./document-codec.js";
+import { readTid1500, readTid1500Groups, writeTid1500, type TidSource } from "./tid1500.js";
 
 const concept: ContentItem["concept"] = {
   scheme: "SCT",
@@ -62,6 +63,52 @@ function latin1(bytes: Uint8Array): string {
   return new TextDecoder("latin1").decode(bytes);
 }
 
+const CHARSET_HEADER = [0x08, 0x00, 0x05, 0x00, 0x43, 0x53];
+
+/** The file with its Specific Character Set element taken out. */
+function withoutCharacterSet(bytes: Uint8Array): Uint8Array {
+  let at = -1;
+  for (let index = 132; index <= bytes.length - CHARSET_HEADER.length; index += 1) {
+    if (CHARSET_HEADER.every((byte, offset) => bytes[index + offset] === byte)) {
+      at = index;
+      break;
+    }
+  }
+  if (at < 0) {
+    throw new Error("expected a character set");
+  }
+  const length = (bytes[at + 6] ?? 0) | ((bytes[at + 7] ?? 0) << 8);
+  const out = new Uint8Array(bytes.length - 8 - length);
+  out.set(bytes.subarray(0, at), 0);
+  out.set(bytes.subarray(at + 8 + length), at);
+  return out;
+}
+
+/** The file meta naming another writer's Implementation Class UID. */
+function withImplementationClass(bytes: Uint8Array, uid: string): Uint8Array {
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  const dict = dcmjs.data.DicomMessage.readFile(copy);
+  const meta = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.meta);
+  meta.ImplementationClassUID = uid;
+  const next = new dcmjs.data.DicomDict(dcmjs.data.DicomMetaDictionary.denaturalizeDataset(meta));
+  next.dict = dict.dict;
+  const view = next.write();
+  return view instanceof Uint8Array ? view : new Uint8Array(view);
+}
+
+/** A NUM whose concept meaning holds a two-byte and a three-byte character. */
+function lesionItem(): ContentItem & { valueType: "NUM" } {
+  return {
+    relationship: null,
+    valueType: "NUM",
+    concept: { scheme: "SCT", value: "410668003", meaning: "Lésion 肺" },
+    number: 12.5,
+    unit: "µg",
+    children: [],
+  };
+}
+
 describe("TID 1500", () => {
   it("reads 12.5 mm back with the same concept", () => {
     const root = numItem(12.5, true);
@@ -98,10 +145,25 @@ describe("TID 1500", () => {
     new Uint8Array(copy).set(bytes);
     const dict = dcmjs.data.DicomMessage.readFile(copy);
     const dataset = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.dict);
-    const template = dataset.ContentTemplateSequence;
-    const identifier = Array.isArray(template) ? template[0]?.TemplateIdentifier : undefined;
-    expect(identifier).toBe("1500");
+    expect(dataset.ContentTemplateSequence).toMatchObject({ TemplateIdentifier: "1500" });
     expect(dataset.SOPClassUID).toBe("1.2.840.10008.5.1.4.1.1.88.34");
+  });
+
+  it("writes the required root Value Type the legacy writer omitted", () => {
+    // PS3.3 C.17.2 makes Value Type (0040,A040) Type 1 at the document root.
+    // dcmjs 0.52.2 omitted it; F-330 writes it, and dcmjs still reads the
+    // bytes. This is the one deliberate writer semantic difference.
+    const bytes = writeTid1500([numItem(2, true)], source);
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const copy = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(copy).set(bytes);
+    const dict = dcmjs.data.DicomMessage.readFile(copy);
+    const dataset = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.dict);
+    expect(dataset.ValueType).toBe("CONTAINER");
+    expect(readTid1500(bytes)).toHaveLength(1);
   });
 
   it("returns nothing for a refused tree, a root with no NUM, and an empty source", () => {
@@ -134,6 +196,22 @@ describe("TID 1500", () => {
     expect(writeTid1500([two], source)).toBeNull();
   });
 
+  it("returns nothing for a null or undefined list instead of throwing", () => {
+    expect(writeTid1500(null as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500(undefined as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500({} as unknown as ContentItem[], source)).toBeNull();
+  });
+
+  it("returns nothing for a detached buffer or view", () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(readTid1500(buffer)).toBeNull();
+    const view = new Uint8Array(new ArrayBuffer(8));
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(readTid1500(view)).toBeNull();
+    expect(readTid1500(-1 as unknown as ArrayBuffer)).toBeNull();
+  });
+
   it("reads template 1499 as nothing", () => {
     const bytes = writeTid1500([numItem(3, true)], source);
     expect(bytes).not.toBeNull();
@@ -145,15 +223,25 @@ describe("TID 1500", () => {
     const dict = dcmjs.data.DicomMessage.readFile(copy);
     const dataset = dcmjs.data.DicomMetaDictionary.naturalizeDataset(dict.dict);
     const template = dataset.ContentTemplateSequence;
-    if (!Array.isArray(template) || template[0] === undefined) {
+    if (template === null || typeof template !== "object" || !("TemplateIdentifier" in template)) {
       throw new Error("expected a template");
     }
-    template[0].TemplateIdentifier = "1499";
+    template.TemplateIdentifier = "1499";
     const rewritten = new dcmjs.data.DicomDict(dict.meta);
     rewritten.dict = dcmjs.data.DicomMetaDictionary.denaturalizeDataset(dataset);
     const produced = rewritten.write();
     const view = produced instanceof Uint8Array ? produced : new Uint8Array(produced);
+    const verification = new ArrayBuffer(view.byteLength);
+    new Uint8Array(verification).set(view);
+    const mutated = dcmjs.data.DicomMessage.readFile(verification);
+    expect(dcmjs.data.DicomMetaDictionary.naturalizeDataset(mutated.dict).ContentTemplateSequence)
+      .toMatchObject({ TemplateIdentifier: "1499" });
     expect(readTid1500(view)).toBeNull();
+  });
+
+  it("refuses a document above the input bound before it crosses to Wasm", () => {
+    const oversized = new Uint8Array(DOCUMENT_INPUT_MAX_BYTES + 1);
+    expect(readTid1500(oversized)).toBeNull();
   });
 
   it("reads two measurements in caller order", () => {
@@ -216,5 +304,93 @@ describe("TID 1500", () => {
     expect(bytes).not.toBeNull();
     const loaded = readTid1500(bytes ?? new Uint8Array());
     expect(loaded).toHaveLength(1);
+  });
+
+  it("declares ISO_IR 192 for a non-ASCII basic report and both readers take it", () => {
+    // PS3.3 C.12.1.1.2: ISO_IR 192 is UTF-8 for every string of the data set,
+    // sequence items included. "é" is C3 A9 and "肺" is E8 82 BA.
+    const root = lesionItem();
+    const bytes = writeTid1500([root], source);
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    expect(latin1(bytes).includes("ISO_IR 192")).toBe(true);
+    const loaded = readTid1500(bytes);
+    expect(loaded?.[0]?.concept).toEqual(root.concept);
+    const item = loaded?.[0];
+    if (item === undefined || item.valueType !== "NUM") {
+      throw new Error("expected a numeric root");
+    }
+    expect(item.unit).toBe("µg");
+    const groups = readTid1500Groups(bytes);
+    expect(groups?.unread).toBe(0);
+    const group = groups?.groups[0];
+    const child = group?.children[0];
+    if (child === undefined || child.valueType !== "NUM") {
+      throw new Error("expected the group's NUM");
+    }
+    expect(child.concept).toEqual(root.concept);
+    expect(child.unit).toBe("µg");
+  });
+
+  it("keeps ASCII basic output without a declared set", () => {
+    // The legacy acceptance lane compares the shape of an ASCII report, so
+    // the writer adds the element only when a value needs it.
+    const bytes = writeTid1500([numItem(12.5, true)], source);
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    expect(latin1(bytes).includes("ISO_IR 192")).toBe(false);
+    const loaded = readTid1500(bytes);
+    const item = loaded?.[0];
+    if (item === undefined || item.valueType !== "NUM") {
+      throw new Error("expected a numeric root");
+    }
+    expect(item.unit).toBe("mm");
+    expect(readTid1500Groups(bytes)?.unread).toBe(0);
+  });
+
+  it("reads an old Ocelli basic report whose UTF-8 had no declared set", () => {
+    // Every basic report this package wrote before the writer named a set
+    // holds UTF-8, and its file meta still names Ocelli.
+    const root = lesionItem();
+    const bytes = writeTid1500([root], source);
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const legacy = withoutCharacterSet(bytes);
+    const loaded = readTid1500(legacy);
+    expect(loaded?.[0]?.concept).toEqual(root.concept);
+    const item = loaded?.[0];
+    if (item === undefined || item.valueType !== "NUM") {
+      throw new Error("expected a numeric root");
+    }
+    expect(item.unit).toBe("µg");
+    const groups = readTid1500Groups(legacy);
+    expect(groups?.unread).toBe(0);
+    const child = groups?.groups[0]?.children[0];
+    if (child === undefined || child.valueType !== "NUM") {
+      throw new Error("expected the group's NUM");
+    }
+    expect(child.concept).toEqual(root.concept);
+  });
+
+  it("does not read an undeclared set from another writer as UTF-8", () => {
+    // Without Ocelli's Implementation Class UID the file is not identifiable
+    // as this package's own output, so the grouped reader keeps the default
+    // repertoire and counts the group unread rather than showing it wrong.
+    const bytes = writeTid1500([lesionItem()], source);
+    expect(bytes).not.toBeNull();
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const foreign = withoutCharacterSet(withImplementationClass(bytes, "1.2.826.0.1.3680043.8.498.1"));
+    expect(readTid1500(foreign)?.[0]?.concept.meaning).not.toBe("Lésion 肺");
+    const groups = readTid1500Groups(foreign);
+    expect(groups?.unread).toBe(1);
+    expect(groups?.groups).toEqual([]);
   });
 });

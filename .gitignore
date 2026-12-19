@@ -29,6 +29,7 @@ crates/ocelli-wasm/pkg/
 crates/ocelli-wasm/pkg-decode/
 crates/ocelli-wasm/pkg-checks/
 crates/ocelli-wasm/pkg-waveform/
+crates/ocelli-wasm/pkg-document/
 # F-203. The volume worker's pack, built by bin/ocelli.sh wasm-volume.
 crates/ocelli-wasm/pkg-volume/
 crates/ocelli-wasm/target/
@@ -36,6 +37,12 @@ crates/ocelli-wasm/target/
 # Node
 node_modules/
 dist/
+packages/core/src/generated/
+# F-330. The packed Core embeds the document module, so its compiled
+# dependency notices are staged from the repository root at prepack time,
+# the same way @ocelli/wasm stages its own.
+packages/core/THIRD_PARTY_LICENSES
+packages/core/THIRD_PARTY_NOTICES
 *.tsbuildinfo
 .vite/
 

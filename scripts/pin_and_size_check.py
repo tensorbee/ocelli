@@ -95,6 +95,12 @@ BUDGET = ROOT / "ci" / "wasm-size-budget.json"
 PKG = ROOT / "crates" / "ocelli-wasm" / "pkg"
 DECODE_BUDGET = ROOT / "ci" / "wasm-decode-size.json"
 DECODE_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-decode"
+# F-330. The document module is embedded in @ocelli/core, not shipped as a
+# separate asset, so its size record is separate from the render and decode
+# budgets. It is measured raw and gzip at the same level and tolerance, and
+# the package gate also proves the packed Core embeds exactly these bytes.
+DOCUMENT_BUDGET = ROOT / "ci" / "wasm-document-size.json"
+DOCUMENT_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-document"
 # F-203. The volume worker's pack and its record, beside the decode ones.
 # The record is written only by --accept-volume after
 # `bin/ocelli.sh wasm-volume` has built pkg-volume, and is never edited
@@ -147,11 +153,13 @@ RITK_INVENTORY_SHA256 = "066d80ffd6b74bd9410df63f1d694c209431be8e3efde37b7c427f7
 # comment-only audit whose corrections landed in four jpeg_ls files. On
 # 2026-11-24 the F-270 patch's hunks were rustfmt-formatted, which moved the
 # digests of eight jpeg_2000 files and of this record beside them.
-RITK_PROVENANCE_SHA256 = "0d94d97e1120d050a028a64ae0029148438bea78a9a1703b727fa041e4afa5c3"
-# Every published source file this repository has patched, with the exact
+RITK_PROVENANCE_SHA256 = "e60085c60964f7b87f4c1877ac2f8a594bcd0c2e75e97766cc2308b5d644ace7"
+# Every published file this repository has patched, with the exact
 # bytes of the reviewed patch. Anything else must stay byte-identical to the
 # archive.
 RITK_PATCHED_HASHES = {
+    # F-329. The separately locked library test graph.
+    "Cargo.lock": "23580746df7e9da90b3ac83a6f6dd6088d34574881077a947401a57b195f9be9",
     # F-239 and D-31. The colour decode: three-component LRCP packet walking,
     # the inverse component transform before the level shift, and the exports.
     "src/jpeg_2000/image.rs": "56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6",
@@ -425,14 +433,16 @@ OPENJPH_ADDITIONS = {
     *OPENJPH_NOTICE_FILES,
 }
 # The reviewed patch record, hashed like its ritk counterpart.
-OPENJPH_PROVENANCE_SHA256 = "8619d0c0d8710d7b5562c844dba2eab1a99f2ff27999d5e8f204b8b8d6433d8b"
-# The published files D-31's patch changes, with the exact bytes of the
-# reviewed patch. The decode path runs the codestream's own inverse colour
-# transform before the DC level shift and its clamp, which the published
+OPENJPH_PROVENANCE_SHA256 = "2cb9fdee8f10c87d3941cdf18a439088381244b2ec535f4d7f903e14b49b67bd"
+# The published files changed by reviewed patches, held to their exact bytes.
+# The decode path runs the codestream's own inverse colour transform before
+# the DC level shift and its clamp, which the published
 # package never does, and the inverse coefficients are pinned to Annex G
 # equation G-6's literals. Every other published file must stay
 # byte-identical.
 OPENJPH_PATCHED_HASHES = {
+    # F-329. The separately locked library test graph.
+    "Cargo.lock": "24d6b7c843b7bada4880f94e6977475b5a724c2e356185c2282f83f7642a4e7b",
     "src/transform/colour.rs": "8d13e0db444ac9b9049b70dc5a65fe42b69568a3aeb717156fe12f7234cda829",
     "src/codestream/tile.rs": "551f0f6f174c38e663bbff2f68573e602e7a7eff64b8195d64290e9853b59b0a",
     "src/codestream/tile_comp.rs": "0585e14229f26b83c16fb8e1c7ab1aefb1edef42bdea0f31299cd01cd98c469c",
@@ -819,6 +829,106 @@ def check_decode_exports(pkg: Path) -> list[str]:
         if name in text:
             problems.append(f"decode bindings still name {name}")
     return problems
+
+
+def check_document_size() -> list[str]:
+    """The F-330 document module, measured raw and gzip.
+
+    The module is embedded in the packed Core, so this record is separate
+    from the render and decode budgets. A missing record is a failure, not
+    an invitation to write one. The ceilings are the recorded figures times
+    1 + TOLERANCE, the same rule the other module records use.
+    """
+    module = wasm_module(DOCUMENT_PKG)
+    if module is None:
+        return [f"no .wasm found under {DOCUMENT_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-document` first."]
+    if not DOCUMENT_BUDGET.exists():
+        return ["ci/wasm-document-size.json is absent. Record the measured "
+                "document module. Do not invent the byte count."]
+    recorded = json.loads(DOCUMENT_BUDGET.read_text())
+    baseline = recorded["bytes"]
+    tolerance = recorded["tolerance"]
+    if tolerance != TOLERANCE:
+        return [f"document size tolerance is {tolerance}, not {TOLERANCE}."]
+    size = module.stat().st_size
+    ceiling = int(baseline * (1 + tolerance))
+    print(f"  document wasm size {size:,} bytes, baseline {baseline:,}, "
+          f"ceiling {ceiling:,}")
+    problems: list[str] = []
+    if size > ceiling:
+        problems.append(
+            f"document wasm module is {size:,} bytes, over the "
+            f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the document module with --accept-document-size "
+            f"and record why in the design plan. The render and decode "
+            f"budgets are different records.")
+    gzip_recorded = recorded.get("gzip_bytes")
+    gzip_recorded_level = recorded.get("gzip_level")
+    if gzip_recorded is None:
+        problems.append(
+            "document size record carries no gzip figure. The gate applies "
+            "a gzip ceiling beside the raw one, and an unmeasured figure "
+            "is never invented. Re-record the measured document module "
+            "with --accept-document-size.")
+    elif gzip_recorded_level != GZIP_LEVEL:
+        problems.append(
+            f"document size record's gzip level is {gzip_recorded_level}, "
+            f"not {GZIP_LEVEL}. A figure measured below level "
+            f"{GZIP_LEVEL} overstates the ceiling it licenses. Re-record "
+            f"the measured document module with --accept-document-size.")
+    else:
+        built_gzip = gzip_size(module)
+        gzip_ceiling = int(gzip_recorded * (1 + tolerance))
+        print(f"  document wasm gzip {built_gzip:,} bytes at level "
+              f"{GZIP_LEVEL}, recorded {gzip_recorded:,}, ceiling "
+              f"{gzip_ceiling:,}")
+        if built_gzip > gzip_ceiling:
+            problems.append(
+                f"document wasm module is {built_gzip:,} bytes gzip at "
+                f"level {GZIP_LEVEL}, over the {gzip_ceiling:,} byte "
+                f"gzip ceiling ({tolerance:.0%} above the "
+                f"{gzip_recorded:,} byte recorded figure). Either reduce "
+                f"it or re-baseline the document module with "
+                f"--accept-document-size and record why.")
+    return problems
+
+
+def accept_document_size(cause: str) -> list[str]:
+    """Write ci/wasm-document-size.json from the built document module.
+
+    The only writer of the record. It measures raw and gzip at the gate's
+    compression level, records the cause, and leaves every other budget
+    untouched. The package gate separately proves the packed Core embeds
+    these exact bytes.
+    """
+    module = wasm_module(DOCUMENT_PKG)
+    if module is None:
+        return [f"no .wasm found under {DOCUMENT_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-document` first."]
+    data = module.read_bytes()
+    record = {
+        "bytes": len(data),
+        "gzip_bytes": len(gzip.compress(data, GZIP_LEVEL)),
+        "gzip_level": GZIP_LEVEL,
+        "tolerance": TOLERANCE,
+        "artifact_sha256": hashlib.sha256(data).hexdigest(),
+        "note": (
+            "Recorded measurement, not a guess. Re-baselined with "
+            "--accept-document-size and --cause. The document module is "
+            "embedded in @ocelli/core, so this record is separate from the "
+            "render, decode, video, mpeg2 and volume budgets. Measured on "
+            "Linux x86_64 at the tree this record was written from, "
+            "wasm-pack 0.15.0, rustc 1.97.1, wasm-opt 125, with "
+            "--no-default-features --features document-worker."),
+        "cause": cause,
+    }
+    DOCUMENT_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    DOCUMENT_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  document size recorded at {record['bytes']:,} bytes raw, "
+          f"{record['gzip_bytes']:,} bytes gzip at level {GZIP_LEVEL}")
+    return []
 
 
 def check_decode_size() -> list[str]:
@@ -1454,8 +1564,9 @@ def check_size(accept: bool) -> list[str]:
         # The first baseline and the render re-baseline both still judge the
         # decode, video, mpeg2 and volume modules against their own
         # unedited records, N4.
-        return (check_decode_size() + check_video_size()
-                + check_mpeg2_size() + check_volume_size())
+        return (check_decode_size() + check_document_size()
+                + check_video_size() + check_mpeg2_size()
+                + check_volume_size())
 
     baseline = json.loads(BUDGET.read_text())["bytes"]
     ceiling = int(baseline * (1 + TOLERANCE))
@@ -1470,6 +1581,7 @@ def check_size(accept: bool) -> list[str]:
             f"re-baseline with --accept-size and record why.")
     if not accept:
         problems.extend(check_decode_size())
+        problems.extend(check_document_size())
         problems.extend(check_video_size())
         problems.extend(check_mpeg2_size())
         problems.extend(check_volume_size())
@@ -1801,8 +1913,8 @@ def check_openjph_vendor(
     """Prove the exact published package and its workspace wiring.
 
     Deviation D-22 with the D-31 patch recorded beside it: every published
-    file must match the archive byte for byte except the two patched source
-    files, which are held to their own reviewed digests. The additions this
+    file must match the archive byte for byte except the patched source
+    files and standalone test lock, which have their own reviewed digests. The additions this
     repository writes are the inventory, the patch provenance and the
     licence notice.
     """
@@ -1862,7 +1974,7 @@ def check_openjph_vendor(
         if path.is_file() and file_sha256(path) != digest:
             problems.append(
                 f"openjph-core {name} has undeclared changes beyond the "
-                "exact D-31 colour-transform patch")
+                "exact D-31 colour-transform or F-329 test-lock patch")
 
     try:
         root = tomllib.loads(workspace.read_text())
@@ -1987,8 +2099,15 @@ def main(argv: list[str] | None = None) -> int:
              "ci/wasm-decode-size.json and nothing else. Requires "
              "--cause. The render budget is never touched.")
     parser.add_argument(
+        "--accept-document-size", action="store_true",
+        help="re-baseline the document module from pkg-document, measuring "
+             "raw and gzip at compression level 9 and writing "
+             "ci/wasm-document-size.json and nothing else. Requires "
+             "--cause. The render and decode budgets are never touched.")
+    parser.add_argument(
         "--cause", action="store",
-        help="the recorded cause of a --accept-decode-size re-baseline")
+        help="the recorded cause of a --accept-decode-size or "
+             "--accept-document-size re-baseline")
     parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
@@ -1997,10 +2116,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # AC11. The accept records the cause beside the measurement, so a
     # cause-less accept is refused before anything is scanned or written.
-    if args.accept_decode_size and not args.cause:
+    if (args.accept_decode_size or args.accept_document_size) and not args.cause:
         print("FAIL: pin or size gate")
-        print("  --accept-decode-size requires --cause: the accept records "
-              "the cause of the re-baseline beside the measurement.")
+        print("  --accept-decode-size and --accept-document-size require "
+              "--cause: the accept records the cause of the re-baseline "
+              "beside the measurement.")
         return 1
 
     if args.scan_wasm_paths:
@@ -2032,7 +2152,8 @@ def main(argv: list[str] | None = None) -> int:
     # accept joins them: it is F-242's module and the pass 3 D2 shape.
     path_problems: list[str] | None = None
     if (args.accept_video or args.accept_mpeg2 or args.accept_volume
-            or args.with_size or args.accept_size or args.accept_decode_size):
+            or args.with_size or args.accept_size or args.accept_decode_size
+            or args.accept_document_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
     export_problems: list[str] | None = None
@@ -2054,6 +2175,8 @@ def main(argv: list[str] | None = None) -> int:
         problems += accept_volume_budget()
     if args.accept_decode_size and not path_problems:
         problems += accept_decode_size(args.cause)
+    if args.accept_document_size and not path_problems:
+        problems += accept_document_size(args.cause)
     if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)

@@ -2,7 +2,7 @@
   "schema": "ocelli-native-video-hosts-v1",
   "hosts": {
     "darwin": "videotoolbox",
-    "linux": "none",
+    "linux": "vaapi",
     "win32": "none"
   }
 }

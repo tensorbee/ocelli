@@ -371,6 +371,18 @@ was a misnumbering in
 F-X013's answer file: E2.6 is F-014, the quirk-capture workflow, and the HTJ2K
 production story is E4.5, F-027.
 
+### Standalone vendor test locks
+
+F-329 updates the two standalone `Cargo.lock` files used by
+`bin/ocelli.sh gate vendor-tests`. OpenJPH now selects serde_json 1.0.157
+and crossbeam-epoch 0.9.20. Ritk now selects serde_json 1.0.157 and
+rustix 1.1.6 and replaces the yanked Serde and pin-project-lite selections.
+The archived lock digests and package inventories stay
+pinned to the unmodified published archives. The pins gate independently
+checks the exact updated lock and provenance bytes for each copy. The
+existing source and manifest patches retain their own digests. These lock
+updates affect standalone library tests. The product uses the root lock.
+
 ### openjph-core 0.1.0, the unsafe audit
 
 The published package is 46 Rust files. Counted with

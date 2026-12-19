@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/lib/viewer-theme.css">
 <title>Ocelli</title>
-<script type="importmap">{"imports":{"@ocelli/core":"/lib/ocelli-core/index.js","dcmjs":"/lib/dcmjs.js"}}</script>
+<script type="importmap">{"imports":{"@ocelli/core":"/lib/ocelli-core/index.js"}}</script>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%22-6 -6 112 112%22 fill=%22%23e6e6e6%22%3E %3Cg transform=%22translate(50 50)%22%3E%3Cpath d=%22M-46.64762 -18 A50 50 0 0 1 46.64762 -18 L20.12461 -18 A27 27 0 0 0 -20.12461 -18 Z%22/%3E%3Cpath d=%22M-46.64762 -18 A50 50 0 0 1 46.64762 -18 L20.12461 -18 A27 27 0 0 0 -20.12461 -18 Z%22 transform=%22scale(1 -1)%22/%3E%3Cpath d=%22M48.28043 -13 A50 50 0 0 1 48.28043 13 L23.66432 13 A27 27 0 0 0 23.66432 -13 Z%22/%3E%3Cpath d=%22M48.28043 -13 A50 50 0 0 1 48.28043 13 L23.66432 13 A27 27 0 0 0 23.66432 -13 Z%22 transform=%22scale(-1 1)%22/%3E%3C/g%3E %3C/svg%3E">
 <style>
   :root {
@@ -1296,6 +1296,10 @@
         </select></viewer-select>
       </label>
       <span class="mpr-slab-readout" hidden></span>
+      <label class="mpr-ray-depth-field" hidden>Depth
+        <input class="mpr-ray-depth" data-ray-depth type="range" min="0" max="1" step="0.01" value="0.5" aria-label="3D depth position">
+        <span class="mpr-ray-depth-readout" role="status"></span>
+      </label>
       <button class="mpr-ray-reset" type="button" hidden>Reset view</button>
       <span class="mpr-ray-progress" role="status" hidden></span>
       <span class="mpr-ray-lod" role="status" hidden></span>
@@ -1757,7 +1761,6 @@ const AUTO_NOTE = "This file stores no window, so it is drawn at the automatic w
 const WINDOW_HINT = "Drag with the W/L tool, or over a region with the region window tool, to set your own window. Reset returns to the first usable window in the file, or to the automatic window when it stores none.";
 const NO_WINDOW = "This image has no window to set.";
 const LIBRARY_MISSING = "The region window needs the library build. Run npm run build -w @ocelli/core in the repository, then start the viewer again.";
-const DCMJS_MISSING = "The region window needs dcmjs, which the library imports. Run npm ci in the repository, then start the viewer again.";
 const ONE_VALUE = "This region holds one value, so it gives no window.";
 // F-215. Saving and reading marks import `/mark-documents.mjs`, which imports
 // the library through the import map. Nothing takes its place when it fails.
@@ -2490,6 +2493,7 @@ function videoFailureText(error) {
     "video-demux": "The video stream or its sample table is unusable.",
     "video-colour": "The video colour declaration is unsupported.",
     "video-busy": "The local process cannot admit this video frame right now.",
+    "video-platform-output": "The platform video decoder refused this frame.",
     "video-gone": "This video source is no longer held by the local process.",
     "video-worker-start-failed": "The video worker could not start. Check that the video module build is available."
   };
@@ -12333,13 +12337,7 @@ function loadLibrary() {
 // The region window reads unavailable. Nothing takes its place.
 async function libraryMissing() {
   const button = document.getElementById("tool-wlregion");
-  // The local process answers `library` for whichever listed file is not on
-  // disk. When the built modules are there, the missing part is dcmjs.
-  let built = false;
-  try {
-    built = (await fetch("/lib/ocelli-core/index.js", { method: "GET" })).ok;
-  } catch {}
-  SENTENCE["tool-wlregion"] = built ? DCMJS_MISSING : LIBRARY_MISSING;
+  SENTENCE["tool-wlregion"] = LIBRARY_MISSING;
   button.setAttribute("aria-disabled", "true");
   button.classList.add("dim");
   showSentence();
@@ -16937,8 +16935,11 @@ function typingTarget(event) {
   // one fell through to the shortcuts: the digits chose window rows, an
   // arrow stepped the still index, "-" zoomed and Backspace deleted a
   // selected mark while the reader edited the angle.
+  // The Depth slider owns its arrows, Home and End. Keep this explicit
+  // so other range inputs retain their existing shortcut behavior.
   return type === "text" || type === "search" || type === "number" ||
-    Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position"));
+    Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position") ||
+      node.hasAttribute?.("data-ray-depth"));
 }
 
 function togglePlay() {
@@ -18728,6 +18729,9 @@ function ensureViewport(cell) {
       mprBlendSelect: node.querySelector(".mpr-blend-select"),
       mprSlabReadout: node.querySelector(".mpr-slab-readout"),
       mprRayReset: node.querySelector(".mpr-ray-reset"),
+      mprRayDepthField: node.querySelector(".mpr-ray-depth-field"),
+      mprRayDepth: node.querySelector("input.mpr-ray-depth"),
+      mprRayDepthReadout: node.querySelector(".mpr-ray-depth-readout"),
       mprSolidMode: node.querySelector('.mpr-select option[value="solid"]'),
       mprRayProgress: node.querySelector(".mpr-ray-progress"),
       mprRayLod: node.querySelector(".mpr-ray-lod"),
@@ -18771,6 +18775,15 @@ function ensureViewport(cell) {
     // plane with the angles the inputs name.
     vp.dom.mprSelect.addEventListener("change", () => volumeSetMode(vp, vp.dom.mprSelect.value));
     vp.dom.mprRayReset.addEventListener("click", () => volumeSetRayControls(vp, volumeRayFit()));
+    // F-122. The dedicated Depth slider. A range input is keyboard reachable,
+    // and its value is the band position the ray request carries. Reset
+    // restores the full volume, which the slider's readout names.
+    vp.dom.mprRayDepth.addEventListener("input", () => {
+      volumeSetRayControls(vp, { depth: vp.dom.mprRayDepth.valueAsNumber });
+    });
+    vp.dom.mprRayDepth.addEventListener("change", () => {
+      volumeSetRayControls(vp, { depth: vp.dom.mprRayDepth.valueAsNumber });
+    });
     vp.dom.fusionOverlay.addEventListener("change", () => {
       const value = vp.dom.fusionOverlay.value;
       if (value.startsWith("series:")) volumeFusionEnter(vp, null, value.slice(7));
@@ -20908,7 +20921,9 @@ function volumeRefusalRestore(vp) {
     vp.mprFacts = null;
     vp.mprShownStamp = null;
     vp.mprRayFacts = snap.ray;
-    vp.mprRayControls = volumeRayControls(snap.ray);
+    // F-122. The reply carries the camera but not the Depth band, so the
+    // accepted band comes back from the controls the drawn picture stored.
+    vp.mprRayControls = volumeRayControls({ ...snap.ray, depth: snap.controls?.depth });
     vp.rotation = 0;
     volumeLayout(vp);
     syncStage(vp);
@@ -22576,20 +22591,33 @@ function volumeLayout(vp) {
 }
 
 function volumeRayFit() {
-  return { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 };
+  // F-122. NaN is the full volume, which the reset view renders.
+  return { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1, depth: Number.NaN };
 }
 
 function volumeLostPointerCapture(event) {
   if (drag?.volumeRay && drag.id === event.pointerId) drag = null;
 }
 
-function volumeRayControls({ azimuthDeg, elevationDeg, panXmm, panYmm, zoom }) {
-  return { azimuthDeg, elevationDeg, panXmm, panYmm, zoom };
+function volumeRayControls({ azimuthDeg, elevationDeg, panXmm, panYmm, zoom, depth }) {
+  return { azimuthDeg, elevationDeg, panXmm, panYmm, zoom, depth };
+}
+
+function volumeSyncDepthControl(vp) {
+  const input = vp?.dom?.mprRayDepth;
+  const readout = vp?.dom?.mprRayDepthReadout;
+  if (!input || !readout) return;
+  const depth = vp.mprRayControls?.depth;
+  const full = !Number.isFinite(depth);
+  if (full) input.value = "0.5";
+  else input.value = String(depth);
+  readout.textContent = full ? "Full volume" : `${Math.round(depth * 100)}%`;
 }
 
 function volumeSetRayControls(vp, controls) {
   if (vp.mprMode !== "ray" && vp.mprMode !== "solid") return;
   vp.mprRayControls = { ...(vp.mprRayControls || volumeRayFit()), ...controls };
+  volumeSyncDepthControl(vp);
   vp.mprPlaneDirty = true;
   if (!vp.mprResidency && vp.mprSpawn !== volumeSpawn) volumePrepareCell(vp);
   volumeSchedule();
@@ -22756,18 +22784,20 @@ function volumeRayAppearanceAction(vp, target) {
 function volumeSendRay(vp) {
   const generation = vp.mprGeneration;
   const seq = ++vp.mprSendSeq;
+  const controls = vp.mprRayControls || volumeRayFit();
   volumeSend({
     kind: "ray", id: volumeNextId++, generation, viewport: vp.cell,
-    series: volumeViewportSeries(vp), ...(vp.mprRayControls || volumeRayFit()),
-  }, null, (reply) => volumeRayReply(vp, generation, seq, reply));
+    series: volumeViewportSeries(vp), ...controls,
+  }, null, (reply) => volumeRayReply(vp, generation, seq, reply, controls));
 }
 
-// F-120. A first 3D entry whose view reaches more level 0 bricks than the
-// device can bind retries at twice the zoom, up to this zoom, so a large
-// volume opens at the first of zoom 2, 4 and 8 that the device can draw.
+// F-120. A first 3D entry whose view reaches more bricks of the selected
+// level than the device can bind retries at twice the zoom, up to this zoom,
+// so a large volume opens at the first of zoom 2, 4 and 8 that the device can
+// draw.
 const VOLUME_RAY_CAPACITY_ZOOM = 8;
 
-function volumeRayReply(vp, generation, seq, reply) {
+function volumeRayReply(vp, generation, seq, reply, controls) {
   if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
   const capacityZoom = vp.mprCapacityZoom || 0;
   vp.mprCapacityZoom = 0;
@@ -22805,7 +22835,7 @@ function volumeRayReply(vp, generation, seq, reply) {
   }
   const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
-  vp.mprShownSnap = { mode: "ray", ray: reply, rotation: 0 };
+  vp.mprShownSnap = { mode: "ray", ray: reply, controls, rotation: 0 };
   vp.mprShownStamp = null;
   vp.mprFacts = null;
   vp.mprDrawnStamp = null;
@@ -22862,7 +22892,8 @@ function volumeSendSolid(vp, kind, fields) {
 function volumeSendPlane(vp) {
   if (vp.mprMode === "ray") { volumeSendRay(vp); return; }
   if (vp.mprMode === "solid") {
-    volumeSendSolid(vp, "solid-camera", vp.mprRayControls || volumeRayFit());
+    const { azimuthDeg, elevationDeg, panXmm, panYmm, zoom } = vp.mprRayControls || volumeRayFit();
+    volumeSendSolid(vp, "solid-camera", { azimuthDeg, elevationDeg, panXmm, panYmm, zoom });
     return;
   }
   const fields = volumePlaneFields(vp);
@@ -23273,6 +23304,9 @@ function syncVolumeBar(vp) {
   if (dom.mprBar.dataset.mode !== mode) dom.mprBar.dataset.mode = mode;
   const ray = mode === "ray";
   if (dom.mprRayReset) dom.mprRayReset.hidden = !ray && mode !== "solid";
+  if (dom.mprRayDepthField) dom.mprRayDepthField.hidden = !ray;
+  if (dom.mprRayDepthReadout) dom.mprRayDepthReadout.hidden = !ray;
+  if (ray) volumeSyncDepthControl(vp);
   if (dom.mprRayAppearance) {
     const hidden = !volumeRayAppearanceShown(vp);
     if (dom.mprRayAppearance.hidden !== hidden) dom.mprRayAppearance.hidden = hidden;
@@ -23440,7 +23474,9 @@ function volumeTrap() {
     vp.mprResidency = 0;
     vp.mprConstructPending = null;
     vp.mprFacts = null;
-    if (vp.mprRayFacts) vp.mprRayControls = volumeRayControls(vp.mprRayFacts);
+    if (vp.mprRayFacts) {
+      vp.mprRayControls = volumeRayControls({ ...vp.mprRayFacts, depth: vp.mprShownSnap?.controls?.depth });
+    }
     vp.mprRayFacts = null;
     vp.mprRayAppearance = null;
     vp.mprRayAppearanceFlight = null;
@@ -23512,7 +23548,7 @@ function volumeRayLodText(facts) {
     return `Level selection unavailable: ${VOLUME_RAY_LOD_UNAVAILABLE[lod.state] ?? lod.state}`;
   }
   return `Level ${lod.level} selected, ${lod.visibleBricks} of ${lod.totalBricks} bricks in view. ` +
-    `Drawing level 0, ${facts.residentBricks} of ${facts.totalBricks} bricks bound.`;
+    `Drawing level ${lod.level}, ${facts.residentBricks} of ${facts.totalBricks} bricks bound.`;
 }
 
 function volumeRayLodChip(facts) {
@@ -23526,10 +23562,18 @@ function volumeRefuseSentence(reply, held = false) {
   const name = reply && reply.name ? reply.name : "";
   if (name === "ray-capacity" && reply.lod?.state === "available") {
     const outcome = held
-      ? "More level 0 bricks are in view than the GPU can bind, so the previous 3D view stays."
-      : `Even at zoom ${VOLUME_RAY_CAPACITY_ZOOM}, more level 0 bricks are in view than the GPU can bind.`;
+      ? `More level ${reply.lod.level} bricks are in view than the GPU can bind, so the previous 3D view stays.`
+      : `Even at zoom ${VOLUME_RAY_CAPACITY_ZOOM}, more level ${reply.lod.level} bricks are in view than the GPU can bind.`;
     volumeSentence(`The volume route refused: ray-capacity. ${outcome} ` +
-      `Level ${reply.lod.level} is selected for this view and is not drawn yet.`);
+      `Level ${reply.lod.level} is selected for this view and cannot be drawn.`);
+    return;
+  }
+  if (name === "ray-pressure") {
+    const outcome = held
+      ? "The GPU residency budget cannot admit the whole visible set, so the previous 3D view stays."
+      : "The GPU residency budget cannot admit the whole visible set for this view.";
+    volumeSentence(`The volume route refused: ray-pressure. ${outcome} ` +
+      "Move the Depth control or zoom in to reduce the visible set.");
     return;
   }
   volumeSentence(name ? "The volume route refused: " + name + "." : "The volume route refused the request.");

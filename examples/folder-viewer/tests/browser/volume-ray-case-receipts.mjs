@@ -56,8 +56,11 @@ export function verifyRayWitness(view) {
     // still complete, and the fitted and reset frames see both.
     assert.ok(positive(raw.totalBricks) && raw.totalBricks <= 2 &&
       raw.residentBricks === raw.totalBricks, "incomplete settled ray bricks");
-    assert.equal(raw.brickUploads, fitted.raw.brickUploads);
+    assert.ok(raw.brickUploads >= fitted.raw.brickUploads, "brick uploads went backwards");
   }
+  // F-122. The reset may upload a coarse-level cell the gestures did not
+  // make resident. It never drops a resident cell, so the count cannot fall.
+  assert.ok(reset.raw.brickUploads >= zoomed.raw.brickUploads, "reset dropped a resident cell");
   assert.ok(fitted.raw.totalBricks === 2 && reset.raw.totalBricks === 2, "fitted view lost a brick");
   assert.deepEqual(cameraState(fitted.raw), fit);
   assert.deepEqual(cameraState(reset.raw), fit);

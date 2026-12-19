@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325, F-121, F-122
+**Last updated:** 2026-12-18
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -252,49 +252,71 @@ uniform on one policy. The function touches no GPU. F-X003 does
 not make this graph draw. `CpuRaster` is a separate scalar path. It is not a
 software device and it does not call `RenderGraph::new`.
 
-**Bricks upload at true extent.** `upload_brick` copies one `Brick` into a
-`TextureDimension::D3` texture. The format is `R8Uint` for `U8`, `R16Uint`
-for `U16`, `R16Sint` for `I16`, and `R32Float` for `F32`. `Unorm` is not a
-candidate. A format other than that mapping is `FormatUnavailable`, and no
-second format is tried. Tier C returns `Unavailable` before a format is named
-and before a texture is created, and the host brick is given back. An axis of
-0 is `EmptyExtent`. An axis longer than `max_texture_dimension_3d`, or a row
-whose byte count does not fit in `u32`, is `ExtentUnavailable`. The pinned
-tier B floor for that limit is 256. A brick edge of 128 fits. A longer volume
-axis is more bricks. `bytes_per_row` is the brick width times the sample
-width. The texture extent is the brick extent. An edge brick is not padded
-to a cube. The accepted buffer length is the voxel count times the sample
+**Bricks upload into a padded atlas cell.** F-122. `upload_brick` copies
+one `Brick` into one 3D atlas per sample format, not into a texture per key.
+The format is `R8Uint` for `U8`, `R16Uint` for `U16`, `R16Sint` for `I16`,
+and `R32Float` for `F32`. `Unorm` is not a candidate. A format other than
+that mapping is `FormatUnavailable`, and no second format is tried. Tier C
+returns `Unavailable` before a format is named and before a texture is
+created, and the host brick is given back. An axis of 0 is `EmptyExtent`. An
+axis longer than `max_texture_dimension_3d`, or a row whose byte count does
+not fit in `u32`, is `ExtentUnavailable`. The pinned tier B floor for that
+limit is 256. A brick edge of 128 fits. A longer volume axis is more bricks.
+`bytes_per_row` is the brick width times the sample width. The cell is
+padded to the format's fixed edge, 128 for `U8` and 64 for the wider
+samples. The true extent is written at the cell origin and the rest of the
+cell is zero. The accepted buffer length is the voxel count times the sample
 width. Any other length is `WrongLength` and returns before `create_texture`.
+`ocelli-cache::Residency` charges the padded cell against the graph's byte
+budget, 268,435,456 bytes by default, and admits it before any write. A cell
+that does not fit is `Residency` and the host brick is given back.
+
+**Atlas growth replays from the stamps.** A bank starts empty and grows to
+the doubled packed cell grid under the budget, not to the smallest pack that
+holds the new demand, so the spare cells are the capacity a speculative
+lookahead spends without a second growth. Each growth charges the new
+capacity and leaves the old capacity retiring until queue safety. The graph
+creates the new texture, replays every committed cell of that format from
+`brick_stamps` at its stored cell index, and retargets every ray bound to
+that format at the new texture with the new cell grid. The cell indices and
+the indirection entries do not change, so a bound row keeps sampling the
+same bricks across a growth. A resident key that is uploaded again keeps its
+cell index and takes the new bytes in place, so a bound row reads them
+without another bind. The upload marks that row data-dirty for the next
+tick.
 
 **`brick_uploads` counts brick uploads, not window changes.** A successful
-upload increments it by one and replaces any texture already held for that
+upload increments it by one and replaces the cell already held for that
 `BrickKey`. `set_voi` writes the thirty-two uniform bytes and does not
 increment `brick_uploads`, `uploads`, or `lut_uploads`. `install_recovered`
-drops the brick textures and their stamps and does not increment the counter.
-`volume_brick_textures` counts a volume's textures, bound or not. The
-volume worker binds only the level 0 bricks a camera's ray hull meets.
-After every row of a frame has finished, `settle_volume_ray_bricks`
-releases the textures no row binds when the volume holds more textures than
-`volume_ray_brick_slots` or when no row binds any texture of the volume.
-Nothing is released while the frame's rows are still committing or
-refusing. Removing a ray row outside a frame, as leaving 3D does, releases
-every texture no row binds. There is no byte-budget eviction. Drawing the
-level F-120 selects, the indirection texture and prefetch are HLD section
-30 and are not built. The host brick is not inserted into `BrickCache` after
-a successful copy.
+drops the atlases, the cell records and the stamps and does not increment
+the counter. `volume_brick_textures` counts a volume's resident cells, bound
+or not. The volume worker binds only the bricks of the level F-120 selects
+that the camera's ray hull meets, or the hull's intersection with the F-122
+Depth band. F-121 draws that level. After every row of a frame has
+finished, `settle_volume_ray_bricks` releases the cells no row binds when no
+row binds the volume, and otherwise evicts the least-recently-used unpinned
+cells of a full bank. Nothing is released while the frame's rows are still
+committing or refusing, and a retired cell's slot becomes reusable only at
+that settle, after queue safety. Removing a ray row outside a frame, as
+leaving 3D does, releases every cell no row binds. `release_speculative_volume`
+drops a direction reversal's lookahead cells. The host brick is not inserted
+into `BrickCache` after a successful copy.
 
 **Progressive upload is a ready brick.** `RenderGraph::sync_volume` walks
 `Volume::ready_bricks` and calls `upload_brick` when the level-0 bytes
 differ from the stamp. The stamp is those bytes. It is written only after
 the upload returns. A repeated sync of equal bytes does not increment
-`brick_uploads`. A brick the list omits gets no texture and no zeros.
-`install_recovered` drops the stamps with the textures, so the next sync
-uploads ready bricks again. An upload that replaces a texture a volume ray
-is bound to drops that ray and marks the viewport data-dirty. The next tick
-is `Unavailable` until `bind_volume_ray` builds views of the new texture.
+`brick_uploads`. A brick the list omits gets no cell and no zeros.
+`install_recovered` drops the stamps with the atlases, so the next sync
+uploads ready bricks again. An upload that replaces a cell a volume ray is
+bound to keeps the cell index, so the ray reads the new bytes without a
+rebind. A format change drops that ray and marks the viewport data-dirty.
 Tier C returns `BrickUploadError::Unavailable`
 before a cut and before a stamp write. A grid product that does not fit in
-`u32` is `ProgressError::Grid`. Coarser levels are not uploaded.
+`u32` is `ProgressError::Grid`. `sync_volume` uploads level 0 only. The ray worker
+uploads a coarser level's brick through `cut_level_brick` when it draws that
+level.
 `ProgressReport` returns `present_count` and `dims[2]`. `sync_volume` takes
 the same `&ResolvedAdapter` `upload_brick` already requires.
 
@@ -312,12 +334,19 @@ a solid mesh.
 
 **The composite volume ray compiles beside the stack.** The key is
 `VolumeRaycast`, composite, and the tier. Tier A and tier B share the
-fragment logic and `VOI_WGSL`. Two variants specialize the brick declarations
-at initialization. Unsigned bricks use `texture_3d<u32>` and signed `R16Sint`
-bricks use `texture_3d<i32>`. The texture sample converts to `f32` before
-the folded modality table. Both variants keep a `texture_2d<u32>` fixed-axis
-residency binding after the brick slots. Its width is fixed at the first bind
-from the longest volume axis.
+fragment logic and `VOI_WGSL`. F-122. Two variants specialize the atlas
+declaration at initialization. Unsigned samples use `texture_3d<u32>` and
+signed `R16Sint` samples use `texture_3d<i32>`. The texture sample converts
+to `f32` before the folded modality table. Group 1 holds three bindings: the
+format atlas at 0, the level's `R32Uint` indirection table at 1, and the
+`texture_2d<u32>` fixed-axis residency row at 2. A brick coordinate maps
+through the indirection table to an atlas cell plus one, and a zero entry is
+an absent brick. The atlas cell origin plus the local voxel is the sample.
+The indirection grid is one texel per brick of the level grid, and a grid
+past the device `max_texture_dimension_3d` is `IndirectionLimit` before
+allocation. The residency row's width is fixed at the first bind
+from the longest volume axis and survives a dropped binding, so an atlas
+growth does not reset it.
 A later bind that needs a longer axis is `CapacityExhausted` and the previous
 binding stays. A width above the device `max_texture_dimension_2d` is
 `RayUnavailable` before the texture is created and the previous binding stays.
@@ -343,13 +372,16 @@ and does not upload a brick. A non-finite weight, or a weight outside 0 to 1,
 is refused and the previous weights stay. The normal is the central difference
 of modality values in millimetres, as the reference renderer takes it, F-297.
 A neighbour a clip plane removes reads modality 0, the reference's rule under
-any clip plane. A neighbour in another bound brick is read from that brick,
-an index past a volume face clamps to the face, as the reference renderer's
-clamp-to-edge texture does, and a neighbour in a brick that is not bound reads
-the centre's value. With diffuse above 0 that happens only while the
-progressive prefix is incomplete. At diffuse 0 the binding leaves margin
-bricks out and the neighbour cannot change the shade. Spacing is the last
-three words of the 48-byte ray header. The fixed-axis light keeps its decreasing-index direction.
+any clip plane. A neighbour in another bound brick is read through the same
+indirection table, an index past a volume face clamps to the face, as the
+reference renderer's clamp-to-edge texture does, and a neighbour in a brick
+that is not bound reads the centre's value. With diffuse above 0 that happens
+only while the progressive prefix is incomplete. At diffuse 0 the binding
+leaves margin bricks out and the neighbour cannot change the shade. The ray
+uniform is 96 bytes: the axis, dimensions, steps, brick edge, the atlas cell
+grid, the indirection extent, three spacings, the level-zero opacity
+reference step and the F-122 Depth band. The fixed-axis light keeps its
+decreasing-index direction.
 Camera light points toward the eye in the volume's physical basis. Shade
 is ambient when the gradient length is 0.
 Otherwise it is `ambient + diffuse * abs(dot(n, light))`, two-sided as the
@@ -367,15 +399,64 @@ stays. Length zero means every component is zero. A square that underflows
 does not refuse a component that narrowed to a non-zero value. Zero planes leaves the measured ray unchanged. The uniform is created
 at bind. `set_clip_planes` writes it and does not upload a brick.
 
-**Every brick in the caller set is bound, or none of this call is.** Room is
-the sampled-texture limit minus two: the residency texture and the folded
-modality table each take a binding, so the compiled slot count is
-`sampled - 2` minned with the bind-group room and with F-316's
-`RAY_BRICK_SLOT_CAP`, 512. A
-limit of zero, a ready count of zero, or a count above that room returns
-`SampledTextureLimit`. A count above the compiled slot count returns the same
-error before any texture for that call is created. The ray does not draw a
-subset. The caller slice is not compared with `Volume::ready_bricks`.
+**Every ready brick in the caller set is resident, or none of this call is.**
+The ray samples four bindings: the atlas, the indirection table, the
+residency row and the folded modality table. A sampled-texture limit below
+four, a bind-group limit below three, or a ready count of zero returns
+`SampledTextureLimit`. A ready brick that is not resident, or an indirection
+charge that does not fit the budget, returns `ResourcePressure` and keeps the
+previous binding. The ready count is no longer bounded by the former direct
+slot count: a set larger than it is admitted when the atlas cell budget and
+the device limits admit it. The ray does not draw a subset. The caller slice
+is not compared with `Volume::ready_bricks`.
+
+**The residency row reserves the finest level the worker can draw.** The
+first bind fixes the row width at `max(dims, residency_capacity)`, capped at
+the device `max_texture_dimension_2d`. F-121's worker supplies level 0's
+longest axis, so a coarse first bind leaves room for a finer level at the
+same viewport. The fixed width is kept on the slot when a binding is dropped,
+so an atlas growth or a format change does not let a coarse rebind shrink it.
+A later bind whose requested axis or step count exceeds that capacity
+returns `CapacityExhausted` before any upload and keeps the previous binding.
+A single-level source supplies zero, which keeps the `max(dims)` rule.
+
+**The indirection charge is per row.** One `R32Uint` texel per brick of the
+level grid is charged against the same byte budget, keyed by viewport. A
+rebind releases the previous row's charge before taking the new one. A row
+removal releases it. The bank capacity the worker plans against deducts the
+row's indirection bytes without charging them, so an upload admitted at that
+capacity always leaves room for the table.
+
+**F-121 and F-122's worker reserve request scratch at row registration.** The
+per-request flag vector takes level 0's step count, the finest grid, and the
+descriptor vector takes the admitted atlas cell capacity, so no selected
+level's steps and no view's visible count exceeds them. A coarse-to-finer
+zoom refills both without growing either. A successful upload reads a
+resident size class and writes the padded cell, and a speculative upload uses
+only capacity the mandatory union left.
+
+**One admission pins its whole mandatory set.** The worker pins every
+resident candidate before the first upload of a bind and pins each newly
+uploaded candidate as it lands, so a pressure eviction during a later upload
+cannot take an upcoming member of the same bind. The pins go when the bind is
+accepted or refused, and the bind itself pins the accepted keys before it
+unpins the previous binding's, so an old peer keeps its cell and handle
+through the swap. The hit and miss counters move once, at the accepted bind,
+not at the upload that committed a cell, and an accepted bind promotes a
+speculative cell it samples to mandatory.
+
+**The Depth band clips the same interval the worker selected.** The source
+carries an optional Depth position in 0 to 1, or nothing for the full
+volume. The band width is one third of the volume's projected depth along
+the camera forward axis. The worker intersects its view hull with that slab
+and the shader clips the clipped ray interval to the same two patient
+millimetre bounds. A camera change with an accepted position rewrites the
+band in the same 96-byte uniform. The reset view writes the full volume. A
+signed Depth step shifts the band along camera forward until the fastest
+selected-level index component advances one brick edge. A direction
+reversal, orbit, reset or level change drops that row's stale speculative
+keys before mandatory admission. A peer's speculative keys remain eligible
+for reuse under the shared budget.
 
 **Tier C returns `TierCUnavailable`.** `RenderGraph::new`,
 `volume_ray_admission`, `set_opacity`, `set_shade` and `set_clip_planes` refuse CPU before an image exists.
@@ -387,14 +468,24 @@ for a volume viewport. The ray pass does not accept `set_view`.
 
 `VolumeRayCamera::fit` constructs the patient-space orthographic camera
 against the device pixel extent and the volume's physical dimensions.
-`set_volume_ray_camera` writes a 96-byte uniform after verifying that the
-camera matches the bound volume and target. An equal update writes nothing
-and leaves the row clean. A prospective extent can be checked before
-reconfiguring the surface. A ray intersects voxel-centred bounds and walks
-the positive-length intervals, advancing all axes tied at a crossing.
-For opacity `a`, chord length `d` in millimetres and minimum voxel spacing
-`s`, the ray uses `1 - pow(1 - a, d / s)` and preserves the exact zero and
-one endpoints. Fixed-axis callers keep the per-voxel integral.
+`VolumeRayCamera::at_level` re-expresses that camera in a drawn level's
+index space by inverting F-119's half-voxel map, so its patient centre,
+device pixel size, view box and ray diameter are unchanged. The bound
+source carries that level's dimensions, spacing and voxel-zero patient
+origin, and `set_volume_ray_camera` writes a 96-byte uniform after verifying
+that the camera matches the bound level and target. An equal update writes
+nothing and leaves the row clean. A prospective extent can be checked
+before reconfiguring the surface. A ray intersects voxel-centred bounds and
+walks the positive-length intervals, advancing all axes tied at a crossing.
+The camera path clips the whole ray once against the six plane half-spaces,
+then each segment contributes its intersection with the kept interval, so a
+plane through a voxel centre keeps half that voxel's chord. A zero-width
+intersection adds nothing even at full opacity. For opacity `a`, chord
+length `d` in millimetres and the level-zero minimum spacing `ds_ref`, the
+ray uses `1 - pow(1 - a, d / ds_ref)` and preserves the exact zero and one
+endpoints. The drawn level's own spacing drives the gradient differentials
+only. Fixed-axis callers keep the per-voxel integral and their centre clip
+test.
 
 The worker checks the complete candidate's brick count against the graph's
 actual compiled slots before staging. At most one new ready brick enters

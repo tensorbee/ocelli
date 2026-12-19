@@ -42,8 +42,14 @@ pub(super) fn plan_binding(
     advance: bool,
     slots: u32,
 ) -> Result<BindingPlan, VolumeRefusal> {
-    if visible == 0 || visible > slots {
+    if visible == 0 {
         return Err(VolumeRefusal::RayCapacity);
+    }
+    if visible > slots {
+        // F-122. The admitted atlas cell capacity is the byte budget's bound,
+        // so a complete set above it is resource pressure, not the old slot
+        // cap. The previous complete image stays.
+        return Err(VolumeRefusal::RayPressure);
     }
     let resident = match held {
         None => 1,
@@ -87,6 +93,19 @@ pub(super) enum LodReadout {
     },
     /// No level was selected, and why.
     Unavailable(LodUnavailable),
+}
+
+/// F-121. The level the ray draws for this readout.
+///
+/// An available readout draws the level it selected. An unavailable one
+/// draws level 0, which is the pre-F-121 binding and the progressive-volume
+/// fallback: `generate_pyramid` refuses an incomplete volume, so a volume
+/// without coarse levels never reaches an available readout.
+pub(super) fn binding_level(readout: LodReadout) -> u32 {
+    match readout {
+        LodReadout::Available { level, .. } => level,
+        LodReadout::Unavailable(_) => 0,
+    }
 }
 
 impl LodReadout {
@@ -230,9 +249,55 @@ impl super::VolumeWorker {
     }
 }
 
+/// F-122. Translate along camera depth until the fastest moving level axis
+/// advances one brick. Each projection divided by that axis's spacing is a
+/// rate in voxels per patient millimetre. Scaling the world direction by a
+/// single distance keeps the displaced hull on the camera axis.
+pub(super) fn prefetch_shift(
+    forward: [f64; 3],
+    direction_per_mm: [f64; 3],
+    edge: u32,
+    direction: i8,
+) -> Option<[f64; 3]> {
+    let fastest = direction_per_mm
+        .into_iter()
+        .map(f64::abs)
+        .fold(0.0, f64::max);
+    if !fastest.is_finite() || fastest <= 0.0 {
+        return None;
+    }
+    let distance = f64::from(edge) / fastest * f64::from(direction);
+    distance
+        .is_finite()
+        .then(|| forward.map(|axis| axis * distance))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anisotropic_oblique_lookahead_follows_camera_forward() -> Result<(), &'static str> {
+        // PS3.3 C.7.6.2.1.1. With a unit forward along 45 degrees in X/Z,
+        // the X and Z movements in world mm must match. X spacing is 1 mm,
+        // so that axis reaches a 64-voxel brick first at (64, 0, 64) mm.
+        // Z spacing is 3 mm, so Z has then advanced 64/3 voxels.
+        let diagonal = core::f64::consts::FRAC_1_SQRT_2;
+        let forward = [diagonal, 0.0, diagonal];
+        let direction_per_mm = [diagonal, 0.0, diagonal / 3.0];
+        for direction in [1, -1] {
+            let step = 64.0 * f64::from(direction);
+            let shift = prefetch_shift(forward, direction_per_mm, 64, direction)
+                .ok_or("the validated camera must produce a lookahead")?;
+            for (got, expected) in shift.into_iter().zip([step, 0.0, step]) {
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "{got} instead of {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     const SLOTS: u32 = 14;
 
@@ -253,11 +318,11 @@ mod tests {
 
     #[test]
     fn capacity_is_the_visible_count_not_the_grid() {
-        // A 320-brick grid with 14 visible binds, 15 visible refuses.
+        // A 320-brick grid with 14 visible binds, 15 visible is pressure.
         assert!(plan_binding(14, None, false, SLOTS).is_ok());
         assert_eq!(
             plan_binding(15, None, false, SLOTS),
-            Err(VolumeRefusal::RayCapacity)
+            Err(VolumeRefusal::RayPressure)
         );
         assert_eq!(
             plan_binding(0, None, false, SLOTS),
@@ -290,6 +355,24 @@ mod tests {
         assert_eq!(
             plan_binding(2, held(3, 9), true, SLOTS).map(|plan| plan.resident),
             Ok(2)
+        );
+    }
+
+    #[test]
+    fn an_available_readout_draws_its_level_and_an_unavailable_one_level_zero() {
+        let available = LodReadout::Available {
+            level: 2,
+            visible: 3,
+            total: 4,
+        };
+        assert_eq!(binding_level(available), 2);
+        assert_eq!(
+            binding_level(LodReadout::Unavailable(LodUnavailable::Refused)),
+            0
+        );
+        assert_eq!(
+            binding_level(LodReadout::Unavailable(LodUnavailable::Budget)),
+            0
         );
     }
 

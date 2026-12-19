@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122
+**Last updated:** 2026-12-18
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. The
@@ -38,7 +38,7 @@ of any of them.
 | Folder viewer Fusion | F-254 in the folder viewer and private volume worker | One acquired or named MPR cell with a pair of monochrome volumes that share a nonempty Frame of Reference UID. Local and DICOMweb sources can supply either side. Tiers A and B require a preserving float sample format and an `Rgba16Float` window target. Tier C refuses before sampling. Registration and a CPU substitute are unavailable |
 | `RenderGraph::show_fusion` | F-056 in `ocelli-render` | Two volumes that share a frame of reference. Tier A and tier B draw them when a preserving float sample format and the `Rgba16Float` window target can be bound. Otherwise the bind returns `FusionError::Unavailable` and writes no CPU image. Tier C returns `FusionError::TierCUnavailable` before a sample is read and writes no CPU image |
 | Volume ray `VOLUME_3D` | F-X005 in `ocelli-render` | Tier A and tier B run the existing fragment ray. Tier C returns `TierCUnavailable` from `volume_ray_admission` before a sample is read and writes no colour buffer. There is no CPU ray |
-| Orthographic volume camera | F-255 in `ocelli-render` and the volume worker | Tier A uses a WebGPU cell surface. Tier B uses the WebGL2 worker surface with its own texture-slot and target limits. The worker checks the complete ready set before staging a ray row. Tier C reports `tier-c-unavailable` before allocating any ray bricks and keeps the previous display. |
+| Orthographic volume camera | F-255 in `ocelli-render` and the volume worker | Tier A uses a WebGPU cell surface. Tier B uses the WebGL2 worker surface with its own atlas and target limits. Both tiers select a level, account for atlas residency under the graph budget and prefetch along the Depth control's axis. The worker checks the complete ready set before staging a ray row. Tier C reports `tier-c-unavailable` before allocating any ray bricks and keeps the previous display. |
 | 3D appearance | F-256 in the folder viewer and volume worker | A committed 3D cell on tier A or B offers Flat or Ramp opacity, Grayscale or RGB Stops, ambient and diffuse shade, and up to six patient-space clips. A refused change keeps the last accepted appearance. Tier C keeps its previous view and leaves these controls unavailable. |
 | CPU MPR `present_cpu_plane` | F-X004 in `ocelli-render` | Tier C copies `Volume::reslice` and `Volume::reslice_oblique` samples into `CpuRaster`. Under `Background::Refuse` an absent sample or a raster refusal writes nothing. Under `Background::Mask` the absent texels enter the raster as the placeholder value and the background is applied after `raster_into` from the raster's own source-to-device mapping, so each mapped absent texel draws display byte 0 under any window and under invert. Tier A and tier B stay on `present_plane`, whose `Background::Refuse` keeps the F-X004 refusal. A linear stack mode is refused before the plane is read and is not drawn as nearest. Selecting linear after a nearest orthographic upload is refused, the mode stays nearest, and the lane is not written. There is no second interpolant and no CPU ray. A missing SIMD measurement is not a passed timing row |
 | Showcase MPR slabs | F-253 in `ocelli-volume`, `ocelli-render` and the folder viewer | Tiers A and B draw MIP, MinIP and average through the GPU volume worker. Tier C reports the slab unavailable and keeps the current plane. Thickness zero uses the ordinary MPR plane on every tier. |
@@ -342,7 +342,10 @@ F-241 uses the same CPU colour conversion on every tier. The browser
 library relies on WebCodecs for H.264 and HEVC, with playback depending
 on the codec and readable output formats the browser exposes. The macOS
 folder viewer uses VideoToolbox hardware for eligible local sources,
-including the observed Main 10 inputs. Unsupported native formats use
+including the observed Main 10 inputs, and the Linux folder viewer uses
+direct VA-API VLD for eligible local sources, with an ordinary Linux build
+reporting `none` when the libva development files are absent. Unsupported
+native formats use
 the portable worker route when it can supply the required planes. F-242
 provides MPEG-2 through a Rust decoder. S50 still needs to verify
 Main 10 frame identity in the browser library. The measured browser colour divergence
@@ -465,9 +468,12 @@ manifest. Both equipped profiles require the complete set of physical GPU
 cases, the approved Chrome stable identity for their platform and the
 approved corpus for the MPEG-2 Scrubber input. The release viewer's
 `--native-video-capability` line, checked against
-`native-video-hosts.json`, picks the profile (F-310, D-38). The
-`equipped-native` profile, today the macOS one, also requires a separate
-native AVC and Main 8 HEVC Scrubber receipt and runs 60 commands. The
+`native-video-hosts.json`, picks the profile (F-310, D-38). The host table
+names `videotoolbox` for Darwin, `vaapi` for Linux and `none` for Windows,
+and an equipped Linux host refuses a viewer reporting `none`. The
+`equipped-native` profile runs 60 commands on macOS and Linux and requires
+a separate native AVC and Main 8 HEVC Scrubber receipt. F-311 still needs
+Linux receipts for the two original 64 by 64 HEVC streams. The
 `equipped` profile runs the 59 portable commands and seals
 `video/native-scrubber` and its four cases as unavailable by name, so the
 native workflows read as unavailable on that host rather than pending.

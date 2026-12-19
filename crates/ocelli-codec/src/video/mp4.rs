@@ -364,7 +364,7 @@ fn config_nal<'a>(
 }
 
 /// The parameter sets a platform video decoder accepts as separate NAL units.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn parameter_sets(record: &[u8], codec: VideoCodec) -> Result<Vec<&[u8]>, VideoError> {
     let mut sets = Vec::new();
     let mut add = |unit| {

@@ -277,7 +277,7 @@ fn the_slab_the_ray_and_the_stack_store_through_the_shared_helper() {
     let slab = slab_module();
     assert_eq!(slab.matches("fn unorm8_store(").count(), 1);
     assert!(slab.contains("return unorm8_store(vec3<f32>(value), 1.0);"));
-    let ray = volume_ray_module(2);
+    let ray = volume_ray_module();
     assert_eq!(ray.matches("fn unorm8_store(").count(), 1);
     assert!(ray.contains("return unorm8_store(traced.rgb, traced.a);"));
     assert!(ray.contains("unorm8_window(display, voi.ymin, voi.ymax)"));

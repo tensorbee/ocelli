@@ -81,7 +81,7 @@ GATES=(
   "skills|no|Codex and OpenCode adapters match canonical sources and marked examples run"
   "lint|no|eslint, including the cached-wasm-view ban (HLD 17.2)"
   "types|no|tsc --build across the TypeScript workspaces"
-  "wasm|no|wasm-pack build, the decode split, the video, mpeg2 and volume modules and their wasm32 lints, and the size budget (E1.2, F-110, F-241, F-242, F-203)"
+  "wasm|no|wasm-pack build, the decode split, the document, video, mpeg2 and volume modules and their wasm32 lints, and the size budget (E1.2, F-110, F-330, F-241, F-242, F-203)"
   "native|no|the cross-target build proof and per-target features (E1.7, HLD 4)"
   "device|no|only ocelli-render creates a GPU device (E1.8, HLD 31)"
   "packages|no|npm tarball contents, exports, a consumer install (E1.3), and the viewer build with the wasm pkg absent and with a stand-in pkg"
@@ -192,6 +192,7 @@ viewer_browser_prepare() {
   "$0" wasm-decode &&
   "$0" wasm-checks &&
   "$0" wasm-waveform &&
+  "$0" wasm-document &&
   "$0" wasm-volume &&
   npm run build --workspace @ocelli/core &&
   # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
@@ -407,7 +408,7 @@ run_gate() {
     # contract sat in tests no gate ran.
     #
     # `--offline` and `--locked` keep the build off the network and leave each
-    # published Cargo.lock byte-identical, which the sha256 in the story's
+    # reviewed Cargo.lock byte-identical, which the sha256 in the story's
     # evidence and the pins gate both prove. The fetch ahead of each test is
     # the dependency supply, and it is in the arm because the workspace's own
     # Cargo.lock does not carry everything the two crates' tests compile:
@@ -576,6 +577,7 @@ run_gate() {
                    tools/bench/tests/comparison_video_reference_bundle_test.mjs \
                    tools/bench/tests/export_active_window_check_test.mjs \
                    tools/bench/tests/stack_trial_test.mjs \
+                   tools/bench/tests/build_stack_trial_test.mjs \
                    tools/bench/tests/stack_view_runners_test.mjs ;;
     provenance)  python3 scripts/source_provenance_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -623,6 +625,7 @@ run_gate() {
                  "$0" wasm-decode &&
                  "$0" wasm-checks &&
                  "$0" wasm-waveform &&
+                 "$0" wasm-document &&
                  "$0" wasm-video &&
                  "$0" wasm-mpeg2 &&
                  "$0" wasm-volume &&
@@ -645,6 +648,11 @@ run_gate() {
                    -- -D warnings &&
                  cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features waveform-worker --no-deps \
+                   -- -D warnings &&
+                 # F-330. The document module ships its own build, so the
+                 # gate lints it the same way. It names no web-sys binding.
+                 cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features document-worker --no-deps \
                    -- -D warnings &&
                  python3 scripts/pin_and_size_check.py --with-size &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -764,13 +772,17 @@ run_gate() {
                  python3 -B -m unittest discover -s scripts/tests \
                    -p test_viewer_build_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
-                   -p test_unreachable_injections.py ;;
+                   -p test_unreachable_injections.py &&
+                 python3 -B -m unittest discover -s scripts/tests \
+                   -p test_package_check_evidence.py ;;
     # F-218. The audit asks the registry. A new high advisory turns this red
     # without a tree change, and a missing report fails closed. There is no
     # skip for an absent node_modules, because the audit reads the lock.
     advisories)  python3 scripts/advisory_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
-                   -p test_advisory_check.py ;;
+                   -p test_advisory_check.py &&
+                 python3 -B -m unittest discover -s scripts/tests \
+                   -p test_audit_locks.py ;;
     # Needs no corpus, so it is IN the floor. The runner fails on a skipped
     # test rather than on the exit status, because the suites exit 0 under an
     # interpreter with no pydicom while reporting a skip, and this project's
@@ -1087,6 +1099,19 @@ case "$command" in
     wasm_remap_config || exit 1
     wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-waveform -- \
       --no-default-features --features waveform-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-document)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    # F-330. The document module is the document codec and the bounded Part 10
+    # reader alone. No default features, so render-worker stays off and this
+    # artefact links neither wgpu nor the codec. Release, same profile.
+    wasm_remap_config || exit 1
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-document -- \
+      --no-default-features --features document-worker --config "$WASM_REMAP"
     ;;
 
   wasm-video)

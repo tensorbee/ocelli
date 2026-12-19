@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 export const nativeVideoRecordSchema = "ocelli-native-video-record-v1";
 const reportSchema = "ocelli-native-video-capability-v1";
 const hostsSchema = "ocelli-native-video-hosts-v1";
-const backends = new Set(["videotoolbox", "none"]);
+const backends = new Set(["videotoolbox", "vaapi", "none"]);
 // The equipped-native command and its four approved cases, the ones a host
 // without the backend does not run. standing-capture.py's NATIVE and
 // NATIVE_NAMES name the same five strings.
@@ -46,7 +46,8 @@ export function parseNativeVideoReport(text) {
 // The one place the observed backend meets the host table. Both directions
 // refuse: a host that declares none must not report a backend, and a host
 // that declares one must report it registered and primed, so a Mac whose
-// build lost VideoToolbox refuses rather than quietly running `equipped`.
+// build lost VideoToolbox or a Linux build without libva refuses rather than
+// quietly running `equipped`.
 export function decideNativeVideo({ host, report, table }) {
   const hosts = verifyNativeVideoHosts(table);
   if (!Object.hasOwn(hosts, host)) throw new Error(`no native video declaration for host ${host}`);

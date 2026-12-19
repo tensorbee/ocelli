@@ -254,7 +254,7 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
     let bricks: Vec<_> = keys
         .iter()
         .map(|key| VolumeBrick {
-            key,
+            key: *key,
             coord: key.brick,
         })
         .collect();
@@ -272,6 +272,9 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
             spacing_mm: [1.0, 1.0, 1.0],
             origin_mm: [0.0, 0.0, 0.0],
             direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            residency_capacity: 0,
+            depth_mm: None,
+            opacity_reference_step_mm: 1.0,
         },
     )?;
     let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0, 0.0], 1.0)?;
@@ -433,7 +436,7 @@ fn x_seam_pixel(
     let bricks: Vec<_> = keys
         .iter()
         .map(|key| VolumeBrick {
-            key,
+            key: *key,
             coord: key.brick,
         })
         .collect();
@@ -451,6 +454,9 @@ fn x_seam_pixel(
             spacing_mm: [1.0, 1.0, 1.0],
             origin_mm: [0.0, 0.0, 0.0],
             direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            residency_capacity: 0,
+            depth_mm: None,
+            opacity_reference_step_mm: 1.0,
         },
     )?;
     graph.set_volume_ray_camera(&context, row, camera)?;
@@ -520,7 +526,7 @@ impl RampRig {
         let bricks: Vec<_> = keys
             .iter()
             .map(|key| VolumeBrick {
-                key,
+                key: *key,
                 coord: key.brick,
             })
             .collect();
@@ -538,6 +544,9 @@ impl RampRig {
                 spacing_mm: [1.0, 1.0, 1.0],
                 origin_mm: [0.0, 0.0, 0.0],
                 direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                residency_capacity: 0,
+                depth_mm: None,
+                opacity_reference_step_mm: 1.0,
             },
         )?;
         let camera = VolumeRayCamera::fit(&volume, [1, 1], 0.0, 0.0, [0.0, 0.0], 1.0)?;

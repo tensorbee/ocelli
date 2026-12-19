@@ -20,6 +20,7 @@ pub(crate) enum NativeDecodeError {
     Invalid,
 }
 
+#[cfg(target_os = "macos")]
 fn status(value: i32) -> Result<(), NativeDecodeError> {
     match value {
         0 => Ok(()),
@@ -27,6 +28,22 @@ fn status(value: i32) -> Result<(), NativeDecodeError> {
         -12904 | -12913 => Err(NativeDecodeError::Busy),
         // VTErrors.h: decoder does not support the requested data format.
         -12910 => Err(NativeDecodeError::Unavailable),
+        _ => Err(NativeDecodeError::Invalid),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn status(value: i32) -> Result<(), NativeDecodeError> {
+    match value {
+        0 => Ok(()),
+        // VA_SHIM_BUSY and VA_SHIM_ALLOC: the reference pool or an allocation
+        // is exhausted. The submitted session is retired for a fresh retry.
+        -3 | -4 => Err(NativeDecodeError::Busy),
+        // VA_SHIM_UNSUPPORTED and VA_SHIM_DEVICE: the driver, device or
+        // profile is not usable. The portable producer takes over before
+        // publication, or a fresh session is opened on the next request.
+        -1 | -5 => Err(NativeDecodeError::Unavailable),
+        // VA_SHIM_BAD_DATA and VA_SHIM_STALE.
         _ => Err(NativeDecodeError::Invalid),
     }
 }
@@ -186,6 +203,18 @@ mod tests {
     static SUBMISSIONS: AtomicUsize = AtomicUsize::new(0);
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
 
+    // The platform's own "decoder not available now" status. The adapter maps
+    // it to Busy, and a submission that already reached the device becomes
+    // SubmitBusy.
+    #[cfg(target_os = "macos")]
+    const BUSY_STATUS: i32 = -12913;
+    #[cfg(target_os = "linux")]
+    const BUSY_STATUS: i32 = -3;
+    #[cfg(target_os = "macos")]
+    const UNSUPPORTED_STATUS: i32 = -12910;
+    #[cfg(target_os = "linux")]
+    const UNSUPPORTED_STATUS: i32 = -1;
+
     static TEST_ADAPTER: NativeVideoAdapter = NativeVideoAdapter {
         open: test_open,
         submit: test_submit,
@@ -202,7 +231,7 @@ mod tests {
         SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
         if packet.len == 2 {
             return NativeVideoOutput {
-                status: -12913,
+                status: BUSY_STATUS,
                 surface: 0,
                 time,
                 allocated: 0,
@@ -233,7 +262,7 @@ mod tests {
 
     extern "C" fn test_open(_: NativeVideoConfig, _: VideoParameterSets) -> NativeVideoOpened {
         NativeVideoOpened {
-            status: -12910,
+            status: UNSUPPORTED_STATUS,
             session: 0,
             surface_bound: 0,
         }
@@ -295,6 +324,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn normal_entry_registers_the_macos_adapter() {
         assert!(
@@ -310,6 +340,38 @@ mod tests {
         assert!(matches!(
             NativeVideoSession::open(config, &[]),
             Err(NativeDecodeError::Unavailable)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn va_statuses_map_to_named_refusals() {
+        assert_eq!(status(0), Ok(()));
+        assert_eq!(status(-1), Err(NativeDecodeError::Unavailable));
+        assert_eq!(status(-2), Err(NativeDecodeError::Invalid));
+        assert_eq!(status(-3), Err(NativeDecodeError::Busy));
+        assert_eq!(status(-4), Err(NativeDecodeError::Busy));
+        assert_eq!(status(-5), Err(NativeDecodeError::Unavailable));
+        assert_eq!(status(-6), Err(NativeDecodeError::Invalid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the Linux VA-API device and driver"]
+    fn the_qualified_linux_build_registers_the_vaapi_adapter() {
+        assert!(
+            NATIVE_VIDEO_ADAPTER.get().is_some(),
+            "the qualified Linux build must link and run the VA registration constructor"
+        );
+        let config = NativeVideoConfig {
+            codec: 0,
+            chroma_depth: 8,
+            full_range: 0,
+            nal_length_size: 4,
+        };
+        assert!(matches!(
+            NativeVideoSession::open(config, &[]),
+            Err(NativeDecodeError::Invalid)
         ));
     }
 }

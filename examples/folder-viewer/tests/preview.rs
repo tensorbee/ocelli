@@ -567,7 +567,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     // AC17. The region window imports `windowRegion` from the built library
     // through the import map, and says so when the build is missing.
     if !page.contains(
-        "<script type=\"importmap\">{\"imports\":{\"@ocelli/core\":\"/lib/ocelli-core/index.js\",\"dcmjs\":\"/lib/dcmjs.js\"}}</script>",
+        "<script type=\"importmap\">{\"imports\":{\"@ocelli/core\":\"/lib/ocelli-core/index.js\"}}</script>",
     ) {
         return Err("the page has no import map for the library".to_owned());
     }
@@ -579,8 +579,8 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     if !page.contains("\"The region window needs the library build. Run npm run build -w @ocelli/core in the repository, then start the viewer again.\"") {
         return Err("the page lacks the library sentence".to_owned());
     }
-    if !page.contains("\"The region window needs dcmjs, which the library imports. Run npm ci in the repository, then start the viewer again.\"") {
-        return Err("the page does not name dcmjs when it is what is missing".to_owned());
+    if page.contains("dcmjs") {
+        return Err("the page still names the retired dcmjs provider".to_owned());
     }
     // The region and the per-frame windows are asked for by file id with
     // no body, so a frame change never posts the file again.
@@ -1296,14 +1296,13 @@ fn every_storage_access_is_guarded() -> Result<(), String> {
 
 #[test]
 fn the_page_never_names_loglevel() -> Result<(), String> {
-    // F-205 review pass 1, D3. The one foreign key on the page's origin is
-    // `loglevel`, written by dcmjs's own module top level when the library
-    // loads. It is not the page's store, so the page text never names it,
-    // and the browser suite's sweeps hold the value and the pre-library
-    // state of that key.
+    // F-205 review pass 1, D3. A retired provider wrote a foreign `loglevel`
+    // key at import. It is not the page's store, so the page text never
+    // names it, and the browser suite's sweeps hold the origin's keys.
+    // F-330 removed that provider, so the sweep now allows no foreign key.
     let page = served_page("/")?;
     if page.contains("loglevel") {
-        return Err("the page names loglevel, which is dcmjs's key and not the page's".to_owned());
+        return Err("the page names loglevel, which is not the page's key".to_owned());
     }
     Ok(())
 }
@@ -1384,7 +1383,7 @@ fn more_says_what_the_page_keeps() -> Result<(), String> {
         &more,
         &[
             "The image page keeps five choices in this browser, the mouse profile, the play rate, whether each of the two side columns is hidden and a default window preset.",
-            "The browser also holds the library's log level setting, which dcmjs writes when the page loads the library, and nothing else.",
+            "Nothing else is kept in this browser.",
             "and any other choice the browser did not keep or could not use is named in a line under the image, never applied quietly. A profile change the browser did not keep is named in the MOUSE section. Per-key tool bindings and hanging layouts remain, and there is still no preferences module in the crates or packages.",
             "<li><a href=\"#preferences\">Preferences</a><span class=\"mark\">partial</span></li>",
             "Configurable APIs. Persistence belongs to the host",
@@ -9869,10 +9868,18 @@ fn the_pages_carry_their_own_policy() -> Result<(), String> {
     // CSP3 6.7.3.3 hashes element source. Each response must describe its
     // own literal, including the import map, without widening the policy.
     let mut policies = Vec::new();
-    for (paths, page) in [
-        (["/", "/index.html"], include_str!("../src/page.html")),
-        (["/use", "/use.html"], include_str!("../src/use.html")),
-        (["/more", "/more.html"], include_str!("../src/more.html")),
+    for (paths, page, allow_wasm) in [
+        (["/", "/index.html"], include_str!("../src/page.html"), true),
+        (
+            ["/use", "/use.html"],
+            include_str!("../src/use.html"),
+            false,
+        ),
+        (
+            ["/more", "/more.html"],
+            include_str!("../src/more.html"),
+            false,
+        ),
     ] {
         assert!(!page.contains('\r'), "page source has a carriage return");
         assert!(
@@ -9895,14 +9902,25 @@ fn the_pages_carry_their_own_policy() -> Result<(), String> {
                 "{path}"
             );
             assert!(policy.contains("'sha256-"), "{path} has no inline hashes");
+            if allow_wasm {
+                assert!(
+                    policy.contains("'wasm-unsafe-eval'"),
+                    "{path} does not allow the document codec's Wasm compile"
+                );
+            }
             for forbidden in [
                 "'unsafe-inline'",
                 "'unsafe-eval'",
-                "'wasm-unsafe-eval'",
                 "blob:",
                 "'unsafe-hashes'",
             ] {
                 assert!(!policy.contains(forbidden), "{path} allows {forbidden}");
+            }
+            if !allow_wasm {
+                assert!(
+                    !policy.contains("'wasm-unsafe-eval'"),
+                    "{path} allows 'wasm-unsafe-eval' on a help page"
+                );
             }
             pair.push(policy.to_owned());
         }

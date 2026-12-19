@@ -229,10 +229,10 @@ host can produce its own corpus, GPU, browser and comparison evidence and
 finish the same verification and closure workflow. See the
 [developer setup](../docs/DEVELOPER_SETUP.md) for local prerequisites.
 
-Use the capability rules below for platform-native work. F-311 owns Linux
-H.264 and HEVC and the equipped proof for that backend. Until it lands,
-changes that require native video evidence still need a backend-equipped
-host. F-312 owns the Windows native backend and Windows verification port.
+Use the capability rules below for platform-native work. The Linux VA-API
+preview is available for supported H.264 and HEVC streams. F-311 still
+requires equipped Linux playback of both original 64 by 64 HEVC clips.
+F-312 owns the Windows native backend and Windows verification port.
 
 ### Equipped viewer verification
 
@@ -249,11 +249,13 @@ and checks its answer against
 `examples/folder-viewer/tests/browser/native-video-hosts.json`. No
 environment variable can add a backend. The answer picks the profile:
 
-- `equipped-native` where the host has the backend, today macOS with
-  VideoToolbox. It runs 60 commands, the last being the native Scrubber.
-- `equipped` where the host declares none, today Linux. It runs the 59
-  portable commands with every equipped binding, and seals the native
-  Scrubber as unavailable by name.
+- `equipped-native` for macOS with VideoToolbox and Linux with VA-API. It
+  runs 60 commands, including the native Scrubber. On Linux, install the
+  libva development files before building and use a driver that can decode
+  the native test streams.
+- `equipped` is the profile for an eligible host whose table entry declares
+  `none`. It runs the 59 portable commands with every equipped binding and
+  seals the native Scrubber as unavailable by name.
 
 A host whose viewer disagrees with the table in either direction is
 refused, so a Mac whose build lost VideoToolbox cannot quietly run the

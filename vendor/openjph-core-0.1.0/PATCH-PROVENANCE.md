@@ -67,3 +67,16 @@ The encoder path is unchanged. `openjph-core` 0.1.0's encoder applies no
 forward colour transform, which the F-239 fixtures rely on to push
 already-transformed components through it, and which leaves the encoded
 bytes of every monochrome row exactly what the published package wrote.
+
+## F-329, Standalone vendor test lock
+
+`bin/ocelli.sh gate vendor-tests` uses this standalone lock for the
+library tests. The published archive and its inventory retain the original
+`Cargo.lock` digest `5613681a2be735dd7cc1fc4a7d73ff2b52df38bb8b93db733936731452a4a89b`. The test lock now has SHA-256
+`24d6b7c843b7bada4880f94e6977475b5a724c2e356185c2282f83f7642a4e7b`, checked against an independent pin in
+`scripts/pin_and_size_check.py`.
+
+Serde JSON 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+RUSTSEC-2026-0659 in the standalone test dependency graph. Crossbeam epoch 0.9.20 fixes RUSTSEC-2026-0204.
+The two targeted lock selections do not change published source or Cargo
+manifests. The workspace product graph is resolved by the root lock.

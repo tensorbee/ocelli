@@ -27,6 +27,8 @@ export function isSettledPriorQuery(witness) {
 export async function observeServedAssets(origin, assets, request = fetch) {
   const required = ["/decode-worker.js", "/render-worker.js", "/volume-worker.js", "/lib/ocelli-core/index.js",
     "/lib/ocelli-core/dicomweb-viewer.js",
+    "/lib/ocelli-core/document-codec.js",
+    "/lib/ocelli-core/generated/document-wasm.js",
     "/lib/ocelli-wasm/ocelli_wasm.js", "/lib/ocelli-wasm/ocelli_wasm_bg.wasm",
     "/lib/ocelli-wasm-decode/ocelli_wasm.js", "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
     "/lib/ocelli-volume/ocelli_wasm.js", "/lib/ocelli-volume/ocelli_wasm_bg.wasm",

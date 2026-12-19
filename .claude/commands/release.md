@@ -73,6 +73,13 @@ Refuse before any tag or push if one fails:
     `packages` gate runs it with `--allow-pending`, so a migration guide
     still carrying a `pending` placeholder passes every development profile.
     This run refuses one, so an unfilled guide cannot ship (F-306).
+13. Run the [full dependency audit](../../docs/lld/guards.md#full-dependency-audit-evidence)
+    from this HEAD with a retained package-check receipt. Keep the
+    completed report and the disposition of any findings for final
+    approval. An incomplete collection fails preflight. Record active
+    graph vulnerabilities, maintenance notices and archived findings
+    with their consuming paths. Apply the existing published-runtime
+    advisory policy before requesting approval.
 
 ## Final approval
 

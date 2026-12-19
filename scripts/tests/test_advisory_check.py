@@ -390,8 +390,11 @@ class Runner(unittest.TestCase):
         }), encoding="utf-8")
         with patch.dict(os.environ, {"PATH": str(directory)}):
             code, output = run_main(["npm", "--report", str(report)])
-        self.assertEqual(code, 1)
-        self.assertIn("no longer reports", output)
+        # The real advisories file holds no row since F-330 removed the
+        # runtime dcmjs graph. A stub PATH has no npm, so a report that was
+        # not read would fail with "did not produce a report".
+        self.assertEqual(code, 0)
+        self.assertIn("OK: advisory check, no exception", output)
         self.assertNotIn("did not produce a report", output)
 
     def test_unparseable_report_text_is_refused(self) -> None:
@@ -403,10 +406,13 @@ class Runner(unittest.TestCase):
         self.assertIn("did not produce a report", output)
 
     def test_the_recorded_exception_section_passes(self) -> None:
+        # F-330 moved dcmjs to a development dependency, so the published
+        # closure no longer reaches adm-zip and the recorded exception is
+        # gone. The gate still reads the real file and passes.
         code, output = run_main(["exceptions"])
         self.assertEqual(code, 0, output)
-        self.assertIn("adm-zip@0.5.17", output)
-        self.assertIn("OK:", output)
+        self.assertIn("OK: advisory check, no exception", output)
+        self.assertNotIn("adm-zip@0.5.17", output)
 
 
 class ConsumerProof(unittest.TestCase):
@@ -505,31 +511,42 @@ class ConsumerProof(unittest.TestCase):
                 self.assertTrue(all(
                     "names an unreachable package" in item for item in problems))
 
-    def test_a_trace_without_the_dcmjs_entry_is_refused(self) -> None:
-        only_cjs = P.trace_entry_problems([
-            "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.js"])
-        self.assertEqual(only_cjs, [
-            "the resolve trace does not record dcmjs/build/dcmjs.es.js"])
-        only_es = P.trace_entry_problems([
-            "file:///tmp/c/node_modules/dcmjs/build/dcmjs.es.js"])
-        self.assertEqual(only_es, [
-            "the resolve trace does not record dcmjs/build/dcmjs.js"])
-        self.assertEqual(P.trace_entry_problems([]), [
-            "the resolve trace does not record dcmjs/build/dcmjs.es.js",
-            "the resolve trace does not record dcmjs/build/dcmjs.js",
-        ])
-        self.assertEqual(P.trace_entry_problems([
-            "file:///tmp/c/node_modules/dcmjs/build/dcmjs.es.js",
-            "file:///tmp/c/node_modules/dcmjs/build/dcmjs.js",
+    def test_a_trace_that_reaches_a_retired_package_is_refused(self) -> None:
+        self.assertEqual(P.forbidden_trace_problems([
+            "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.es.js"]), [
+            "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.es.js "
+            "reaches the retired runtime dependency dcmjs"])
+        self.assertEqual(P.forbidden_trace_problems([
+            "file:///tmp/c/node_modules/adm-zip/adm-zip.js"]), [
+            "file:///tmp/c/node_modules/adm-zip/adm-zip.js "
+            "reaches the retired runtime dependency adm-zip"])
+        self.assertEqual(P.forbidden_trace_problems([
+            "file:///tmp/c/node_modules/other.js",
         ]), [])
 
-    def test_the_smoke_script_requires_dcmjs_and_the_hook_registers(self) -> None:
+    def test_the_smoke_script_calls_every_document_operation(self) -> None:
         self.assertEqual(
             P.smoke_wiring_problems(P.SMOKE_SCRIPT, P.TRACE_REGISTER), [])
-        self.assertIn('createRequire(import.meta.url)("dcmjs")', P.SMOKE_SCRIPT)
+        for call in (
+            "writeTid1500(",
+            "readTid1500(",
+            "writeTid1500Groups(",
+            "readTid1500Groups(",
+            "writeKeyObject(",
+            "readKeyObject(",
+            "writeKeyObjects(",
+            "readKeyObjects(",
+            "writeSecondaryCapture(",
+            "readSecondaryCapture(",
+            "writeRenderedSecondaryCapture(",
+        ):
+            self.assertIn(call, P.SMOKE_SCRIPT)
+        self.assertNotIn('createRequire(import.meta.url)("dcmjs")',
+                         P.SMOKE_SCRIPT)
         self.assertIn("registerHooks(", P.TRACE_REGISTER)
         missing = P.smoke_wiring_problems("import 'x'\n", P.TRACE_REGISTER)
-        self.assertTrue(any("does not require dcmjs" in item for item in missing))
+        self.assertTrue(
+            any("does not call writeTid1500" in item for item in missing))
         plain = P.smoke_wiring_problems(
             P.SMOKE_SCRIPT, 'import { register } from "node:module";\n')
         self.assertTrue(
@@ -548,7 +565,6 @@ class ConsumerProof(unittest.TestCase):
             "file:///tmp/c/node_modules/other.js\n", encoding="utf-8")
         problems = P.unreachable_problems(consumer, [row()])
         text = "\n".join(problems)
-        self.assertIn("does not record dcmjs/build/dcmjs.es.js", text)
         self.assertIn("names an unreachable package", text)
         self.assertNotIn("the consumer resolves", text)
 

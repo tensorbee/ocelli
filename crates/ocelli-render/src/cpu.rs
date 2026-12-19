@@ -3039,6 +3039,11 @@ fn preset_key(sample: &Stored) -> Option<usize> {
 /// A resolved entry is a copy. An entry whose generation is not the live one,
 /// and a sample the table cannot key, go through [`rgba_of_preset`], which
 /// keeps the chain's own refusals.
+///
+/// Inlined because the magnified settled row loop reads it once per source
+/// sample and fills that sample's run, so an out-of-line call there costs more
+/// than the key and the entry copy it performs.
+#[inline]
 fn shaded_cached(
     table: &mut [PresetEntry; PRESET_ENTRIES],
     lut: &ColourLut,
@@ -3248,14 +3253,38 @@ fn expand_mono_rows(
                             }
                         } else {
                             for (dest, &word) in segment.chunks_exact_mut(repeat).zip(source) {
-                                dest.fill(shaded_cached(
-                                    table,
-                                    lut,
-                                    chain,
-                                    ramp,
-                                    generation,
-                                    &Stored(f32::from(word)),
-                                )?);
+                                // The repeat-one arm's key, written out here
+                                // too: every compact word keys directly, so a
+                                // magnified compact tile pays no float bias,
+                                // subtraction or bit comparison per sample.
+                                // The generation miss and the (unreachable)
+                                // table miss keep the repeat-one arm's own
+                                // calls, so the bytes cannot move.
+                                let index = usize::from(word) + PRESET_KEY_OFFSET;
+                                let rgba = if let Some(entry) = table.get(index) {
+                                    if entry.generation == generation {
+                                        entry.rgba
+                                    } else {
+                                        resolve_entry(
+                                            table,
+                                            lut,
+                                            chain,
+                                            ramp,
+                                            generation,
+                                            index,
+                                            &Stored(f32::from(word)),
+                                        )?
+                                    }
+                                } else {
+                                    rgba_of_preset(
+                                        lut,
+                                        chain,
+                                        std::slice::from_ref(&Stored(f32::from(word))),
+                                        0,
+                                        ramp,
+                                    )?
+                                };
+                                dest.fill(rgba);
                             }
                         }
                     }
@@ -5591,6 +5620,95 @@ mod preset_key_identity {
                 let pixel = (2 * y + dy) * canvas + 2 * x + dx;
                 let start = pixel.saturating_mul(4);
                 let actual = compact_out.get(start..start.saturating_add(4));
+                assert_eq!(actual, Some(&expected[..]), "u16 {word} at ({dx}, {dy})");
+            }
+        }
+    }
+
+    /// The compact arm at an exact 4x magnification through two presentations,
+    /// F-325. The first draw fills the preset table at the compact keys under
+    /// one chain, and the second draw's changed presentation advances the
+    /// table generation, so every source sample of the repeat-greater-than-one
+    /// compact tile takes the generation-miss branch and resolves again. Each
+    /// texel's four by four block is compared with [`rgba_of_preset`] under the
+    /// second chain. A tile that dropped the generation test would serve the
+    /// first chain's bytes, so that defect is visible here, and the exact 4x
+    /// magnification is a repeat length the 2x test does not reach.
+    #[test]
+    fn compact_draw_at_an_exact_quadruple_resolves_a_new_generation() {
+        const SIDE: u32 = 128;
+        const CANVAS: u32 = 4 * SIDE;
+        let mut view = View::new();
+        view.fit(f64::from(CANVAS), f64::from(CANVAS), SIDE, SIDE);
+        let first = windowed(Colormap::Grey, VoiFunction::Linear);
+        let second = inverted();
+        let tables = preset_tables();
+        assert!(tables.is_ok());
+        let Ok((grey, _)) = tables else {
+            unreachable!("the preset tables are available");
+        };
+        let chain = second.chain();
+        let ramp = crate::colour::linear_byte_ramp(chain);
+
+        let words: Vec<u16> = (0..SIDE * SIDE)
+            .map(|value| u16::try_from(value).unwrap_or(0))
+            .collect();
+        let canvas = usize::try_from(CANVAS).unwrap_or(0);
+        let bytes = canvas.saturating_mul(canvas).saturating_mul(4);
+
+        let built = CpuRaster::open(f64::from(CANVAS), f64::from(CANVAS), 1.0);
+        assert!(built.is_ok());
+        let Ok(mut raster) = built else {
+            unreachable!("the canvas is finite and positive");
+        };
+        assert!(raster.reserve_source(SIDE, SIDE).is_ok());
+        let target = raster.device();
+        assert_eq!(target, [CANVAS, CANVAS]);
+        let mut out = vec![0_u8; bytes];
+
+        // The first draw resolves every compact key under the first chain.
+        // The second draw names the same keys with a new generation, so every
+        // repeat run must resolve instead of copying the stale entry.
+        for presentation in [&first, &second] {
+            raster.invalidate();
+            let drawn = raster.raster_mono_into(
+                &view,
+                presentation,
+                MonoSource::Compact(&words),
+                RasterGrid {
+                    source: [SIDE, SIDE],
+                    target,
+                },
+                RasterQuality::Settled {
+                    generation: raster.generation(),
+                },
+                &mut out,
+            );
+            assert!(drawn.is_ok_and(|result| result.wrote));
+        }
+
+        let side = usize::try_from(SIDE).unwrap_or(0);
+        for (index, &word) in words.iter().enumerate() {
+            let sample = Stored(f32::from(word));
+            let expected = rgba_of_preset(&grey, chain, std::slice::from_ref(&sample), 0, ramp);
+            assert!(expected.is_ok());
+            let Ok(expected) = expected else {
+                unreachable!("the chain accepts the sample");
+            };
+            let (x, y) = (index % side, index / side);
+            for (dx, dy) in [
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (3, 0),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (3, 3),
+            ] {
+                let pixel = (4 * y + dy) * canvas + 4 * x + dx;
+                let start = pixel.saturating_mul(4);
+                let actual = out.get(start..start.saturating_add(4));
                 assert_eq!(actual, Some(&expected[..]), "u16 {word} at ({dx}, {dy})");
             }
         }

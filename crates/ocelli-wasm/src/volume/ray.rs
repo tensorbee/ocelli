@@ -17,15 +17,17 @@ use crate::canvas::{
 };
 use crate::surface_state::{MovePlan, SurfaceRow};
 
-use super::lod::{BindingPlan, LodReadout, LodUnavailable, plan_binding};
+use super::lod::{
+    BindingPlan, LodReadout, LodUnavailable, binding_level, plan_binding, prefetch_shift,
+};
 use super::ray_appearance::RayAppearance;
 use super::{
-    CAPACITY, LutChain, Residency, VolumeRefusal, VolumeWorker, chain_of, glue, graph_refusal,
-    tick_presented, with_worker,
+    CAPACITY, LutChain, RayScratch, Residency, VolumeRefusal, VolumeWorker, chain_of, glue,
+    graph_refusal, tick_presented, with_worker,
 };
 
-const REQUEST_BYTES: usize = 48;
-const REPLY_BYTES: usize = 108;
+const REQUEST_BYTES: usize = 64;
+const REPLY_BYTES: usize = 180;
 /// F-120. The level readout's four words start here in every ray reply.
 const LOD_AT: usize = 92;
 const APPEARANCE_REQUEST_BYTES: usize = 304;
@@ -35,10 +37,35 @@ const APPEARANCE_REPLY_BYTES: usize = 360;
 pub(super) struct AppliedRay {
     request: [f64; 5],
     camera: VolumeRayCamera,
+    /// F-121. The level the held binding draws, so a refused camera change
+    /// restores that level's keys and camera.
+    level: u32,
+    /// F-122. The accepted Depth position, so a refused request restores the
+    /// held band and a later request measures direction against it.
+    depth: Option<f64>,
+    /// F-122. The last valid signed Depth direction, carried through a pan or
+    /// zoom so a later step against it still counts as a reversal. Zero when
+    /// the Depth control has not stepped or an invalidation cleared it.
+    direction: i8,
     resident: u32,
     total: u32,
     brick_uploads: u64,
     submissions: u64,
+    /// F-122. The graph's own-resource trace at the accepted draw: the
+    /// configured budget, the current charge and the highest charge seen.
+    budget_bytes: u64,
+    used_bytes: u64,
+    peak_bytes: u64,
+    /// F-122. Reused committed cells and cells that needed a fresh cell.
+    hits: u64,
+    misses: u64,
+    /// F-122. Speculative cells admitted and released by lookahead.
+    speculative_admissions: u64,
+    speculative_releases: u64,
+    /// F-122. Lookahead keys the signed Depth direction selected.
+    prefetch_candidates: u64,
+    /// F-122. Speculative cells an accepted bind promoted to mandatory.
+    speculative_promotions: u64,
 }
 
 impl AppliedRay {
@@ -66,7 +93,30 @@ impl AppliedRay {
         record.set_float64_endian(at + 68, self.camera.millimetres_per_pixel, true);
         write_counter(record, at + 76, self.brick_uploads);
         write_counter(record, at + 84, self.submissions);
+        // F-122. Bytes 108 to 148 carry the own-resource trace and the
+        // residency hit and miss counters, beside the F-120 level readout.
+        write_counter(record, at + 108, self.budget_bytes);
+        write_counter(record, at + 116, self.used_bytes);
+        write_counter(record, at + 124, self.peak_bytes);
+        write_counter(record, at + 132, self.hits);
+        write_counter(record, at + 140, self.misses);
+        write_counter(record, at + 148, self.speculative_admissions);
+        write_counter(record, at + 156, self.speculative_releases);
+        write_counter(record, at + 164, self.prefetch_candidates);
+        write_counter(record, at + 172, self.speculative_promotions);
     }
+}
+
+/// F-122. Whether two fitted cameras share an orientation. Orbit changes
+/// the patient axes, so a tolerance compares them without a float equality.
+fn axes_match(left: [[f64; 3]; 3], right: [[f64; 3]; 3]) -> bool {
+    left.iter()
+        .zip(right)
+        .all(|(first, second)| first.iter().zip(second).all(|(a, b)| (a - b).abs() <= 1e-9))
+}
+
+fn counter_from(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn write_counter(record: &DataView, at: usize, value: u64) {
@@ -82,9 +132,18 @@ struct RayCandidate {
     row: ViewportId,
     request: [f64; 5],
     camera: VolumeRayCamera,
+    /// F-121. The level this candidate draws.
+    level: u32,
+    /// F-122. The Depth position this candidate draws.
+    depth: Option<f64>,
+    /// F-122. The direction a later step is measured against, kept across a
+    /// pan or zoom that left the Depth unchanged.
+    direction: i8,
     previous: Option<AppliedRay>,
     resident: u32,
     total: u32,
+    /// F-122. Lookahead keys the signed Depth direction selected.
+    prefetch_candidates: u64,
     /// The candidate bound a key set different from the held binding's.
     rebound: bool,
     /// The selection footprint both bindings were computed with, F-296.
@@ -126,12 +185,25 @@ pub fn volume_draw_rays(requests: &DataView, replies: &DataView, count: usize) -
             let viewport = requests.get_uint32_endian(at + 4, true);
             let request =
                 core::array::from_fn(|lane| requests.get_float64_endian(at + 8 + lane * 8, true));
+            // F-122. The Depth position rides byte 48. A non-finite or
+            // out-of-range value, which the full-volume reset writes as NaN,
+            // means the whole volume.
+            let depth = requests.get_float64_endian(at + 48, true);
+            let depth = if depth.is_finite() && (0.0..=1.0).contains(&depth) {
+                Some(depth)
+            } else {
+                None
+            };
+            // F-122. The focused prefetch control at byte 56. Every ordinary
+            // request leaves it 1, so lookahead runs by default.
+            let prefetch = requests.get_uint32_endian(at + 56, true) != 0;
             let unique = usize::try_from(viewport)
                 .ok()
                 .and_then(|index| seen.get_mut(index))
                 .is_some_and(|slot| !core::mem::replace(slot, true));
             let (candidate, lod) = if unique {
-                let candidate = worker.prepare_ray(handle, viewport, request, true);
+                let candidate =
+                    worker.prepare_ray(handle, viewport, request, depth, true, prefetch);
                 (candidate, worker.ray_lod)
             } else {
                 (
@@ -303,16 +375,37 @@ impl VolumeWorker {
         if rebind {
             let [next, _, _] = &mut self.ray_keys;
             let staged = (|| {
-                visible_keys(residency, &held.camera, footprint, next)?;
+                visible_keys(
+                    residency,
+                    &held.camera,
+                    held.level,
+                    footprint,
+                    held.depth,
+                    next,
+                )?;
                 let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
-                let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
-                    Ok(graph.volume_ray_brick_slots())
+                let (geometry, _, _) = level_geometry(&residency.volume, held.level)?;
+                let edge = residency
+                    .volume
+                    .brick_grid_at(held.level)
+                    .map_err(VolumeRefusal::Volume)?
+                    .edge;
+                let sample = ocelli_cache::BrickSample::from(residency.volume.voxel);
+                let slots = with_volume_graph(viewport, |graph, ctx, _adapter, _id| {
+                    Ok(graph.volume_ray_cell_capacity(ctx, sample, geometry.dims, edge))
                 })?;
                 let fitted = plan_binding(visible, Some(held_plan), false, slots)?;
                 next.truncate(
                     usize::try_from(fitted.resident).map_err(|_| VolumeRefusal::RayCapacity)?,
                 );
-                stage_ready_bricks(viewport, residency, next)?;
+                stage_ready_bricks(
+                    viewport,
+                    residency,
+                    held.level,
+                    next,
+                    held.depth,
+                    &mut self.ray_scratch,
+                )?;
                 Ok(fitted)
             })();
             match staged {
@@ -356,6 +449,7 @@ impl VolumeWorker {
                         true,
                         previous.footprint(),
                         &mut self.ray_keys,
+                        &mut self.ray_scratch,
                     );
                 }
                 if (staged || rebind) && !glue::device_lost() {
@@ -401,7 +495,9 @@ impl VolumeWorker {
         handle: u32,
         viewport: u32,
         controls: [f64; 5],
+        depth: Option<f64>,
         advance_bricks: bool,
+        prefetch: bool,
     ) -> Result<RayCandidate, VolumeRefusal> {
         self.ray_lod = LodReadout::Unavailable(LodUnavailable::View);
         let camera = self.fit_ray_camera(handle, viewport, controls)?;
@@ -426,14 +522,23 @@ impl VolumeWorker {
             .and_then(Option::as_ref)
             .map_or(Footprint::Cells, |cell| cell.ray_appearance.footprint());
         let [_, _, level_keys] = &mut keys;
-        self.ray_lod =
-            self.level_readout(u64::from(handle), &camera.view_box(), footprint, level_keys);
+        let view = match depth {
+            Some(position) => camera
+                .depth_view_box(position)
+                .unwrap_or_else(|| camera.view_box()),
+            None => camera.view_box(),
+        };
+        self.ray_lod = self.level_readout(u64::from(handle), &view, footprint, level_keys);
+        let level = binding_level(self.ray_lod);
         let staged = self.stage_prepared_ray(
             handle,
             viewport,
             controls,
             camera,
+            level,
+            depth,
             advance_bricks,
+            prefetch,
             &mut keys,
         );
         self.ray_keys = keys;
@@ -485,13 +590,20 @@ impl VolumeWorker {
         .map_err(|_| VolumeRefusal::RayCamera)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "F-120 and F-121 add the worker's selection buffers and level beside the request, camera and progressive flag"
+    )]
     fn stage_prepared_ray(
         &mut self,
         handle: u32,
         viewport: u32,
         controls: [f64; 5],
         camera: VolumeRayCamera,
+        level: u32,
+        depth: Option<f64>,
         advance_bricks: bool,
+        prefetch: bool,
         keys: &mut [Vec<BrickKey>; 3],
     ) -> Result<RayCandidate, VolumeRefusal> {
         let index = self.cell_index(viewport)?;
@@ -512,6 +624,33 @@ impl VolumeWorker {
             let window = cell.window.as_ref().ok_or(VolumeRefusal::Window)?;
             let chain = chain_of(&residency.modality, residency.photometric, window)?;
             open_row(viewport, residency, &chain)?;
+            // F-121 and F-122. Pre-size the per-request scratch at row
+            // registration: level 0's step count and the admitted atlas cell
+            // capacity. A coarse-to-finer zoom then refills both vectors
+            // without growing them on the request path.
+            let (geometry, _, _) = level_geometry(&residency.volume, 0)?;
+            let edge = residency
+                .volume
+                .brick_grid_at(0)
+                .map_err(VolumeRefusal::Volume)?
+                .edge;
+            let sample = ocelli_cache::BrickSample::from(residency.volume.voxel);
+            let slots = with_volume_graph(viewport, |graph, ctx, _adapter, _id| {
+                Ok(graph.volume_ray_cell_capacity(ctx, sample, geometry.dims, edge))
+            })?;
+            let (steps, bricks) = residency
+                .volume
+                .ray_scratch_capacities(slots)
+                .map_err(VolumeRefusal::Volume)?;
+            self.ray_scratch
+                .flags
+                .reserve(steps.saturating_sub(self.ray_scratch.flags.len()));
+            self.ray_scratch
+                .bricks
+                .reserve(bricks.saturating_sub(self.ray_scratch.bricks.len()));
+            self.ray_scratch
+                .pinned
+                .reserve(bricks.saturating_sub(self.ray_scratch.pinned.len()));
         }
         let footprint = cell.ray_appearance.footprint();
         let prepared = stage_ray(
@@ -520,10 +659,14 @@ impl VolumeWorker {
             residency,
             request,
             camera,
+            level,
+            depth,
             previous,
             advance_bricks,
+            prefetch,
             footprint,
             keys,
+            &mut self.ray_scratch,
         )
         .and_then(|mut candidate| {
             if previous.is_none() {
@@ -561,6 +704,9 @@ impl VolumeWorker {
                 Ok(applied)
             }
             Err(refusal) => {
+                if ray.prefetch_candidates != 0 {
+                    release_speculative(ray.viewport);
+                }
                 if let Some(restore) = ray.movement.refusal_restores() {
                     let _ = volume_move_surface_to(ray.viewport, restore);
                 }
@@ -571,6 +717,7 @@ impl VolumeWorker {
                         .find(|residency| residency.id == u64::from(ray.handle))
                     {
                         let mut keys = core::mem::take(&mut self.ray_keys);
+                        let mut scratch = core::mem::take(&mut self.ray_scratch);
                         restore_binding(
                             ray.viewport,
                             residency,
@@ -578,8 +725,10 @@ impl VolumeWorker {
                             ray.rebound,
                             ray.footprint,
                             &mut keys,
+                            &mut scratch,
                         );
                         self.ray_keys = keys;
+                        self.ray_scratch = scratch;
                     }
                 } else {
                     let _ = volume_drop_ray_row_in_frame(ray.viewport);
@@ -619,6 +768,19 @@ impl VolumeWorker {
             zoom,
         )
         .map_err(|_| VolumeRefusal::RayCamera)?;
+        // F-121. The held binding's geometry is the drawn level's, so the
+        // preflight camera has to be expressed in that level's index space.
+        let level = self
+            .cell_index(viewport)
+            .ok()
+            .and_then(|index| self.cells.get(index))
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.ray)
+            .map_or(0, |ray| ray.level);
+        let (geometry, origin_mm, _) = level_geometry(&residency.volume, level)?;
+        let camera = camera
+            .at_level(geometry.dims, geometry.spacing, origin_mm)
+            .ok_or(VolumeRefusal::RayCamera)?;
         with_volume_named_row(viewport, SurfaceRow::Ray, |graph, _ctx, _adapter, row| {
             if graph.volume_ray_camera_fits(row, &camera, target) {
                 Ok(())
@@ -634,7 +796,15 @@ impl VolumeWorker {
         handle: u32,
         request: [f64; 5],
     ) -> Result<(), VolumeRefusal> {
-        let finished = self.reshow_ray_once(viewport, handle, request);
+        // F-122. A resize or recovery re-show keeps the held Depth band, so
+        // the redraw selects the same bricks the held frame sampled.
+        let depth = self
+            .cells
+            .get(self.cell_index(viewport)?)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.ray.as_ref())
+            .and_then(|ray| ray.depth);
+        let finished = self.reshow_ray_once(viewport, handle, request, depth);
         // Settle on every outcome, including a refused prepare that dropped
         // a row after uploading, so recovery leaves no texture without an
         // owner. Review pass 4, D1.
@@ -647,8 +817,9 @@ impl VolumeWorker {
         viewport: u32,
         handle: u32,
         request: [f64; 5],
+        depth: Option<f64>,
     ) -> Result<(), VolumeRefusal> {
-        let candidate = self.prepare_ray(handle, viewport, request, false)?;
+        let candidate = self.prepare_ray(handle, viewport, request, depth, false, false)?;
         let mut frame = [Some(FrameRay {
             handle,
             viewport,
@@ -748,8 +919,17 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
     volume_register_ray_row(viewport, VolumeId(residency.id), pass, route)
 }
 
-/// F-120. The level 0 bricks the camera's ray hull meets, in brick index
-/// order, intersected with the ready bricks.
+/// F-120 and F-121. The `level` bricks the camera's ray hull meets, in
+/// brick index order, intersected with the ready bricks.
+///
+/// The view box is in patient millimetres, so it is the same physical view
+/// at every level. `select_bricks` maps the coarse cells through
+/// `level_voxel_to_level0` and adds the level's own gradient margin, so a
+/// coarse key never carries level-zero dimensions.
+///
+/// A progressive volume keeps level 0: `generate_pyramid` refuses an
+/// incomplete volume, so `binding_level` returns 0 for an unavailable
+/// readout and the level-zero ready list stays the one intersected.
 ///
 /// An empty selection is a camera that sees none of the volume. It binds
 /// the first ready brick instead, which no ray reaches, so the row stays
@@ -757,20 +937,22 @@ fn open_row(viewport: u32, residency: &Residency, chain: &LutChain) -> Result<()
 fn visible_keys(
     residency: &Residency,
     camera: &VolumeRayCamera,
+    level: u32,
     footprint: Footprint,
+    depth: Option<f64>,
     keys: &mut Vec<BrickKey>,
 ) -> Result<(), VolumeRefusal> {
     let volume = &residency.volume;
+    let view = match depth {
+        Some(position) => camera
+            .depth_view_box(position)
+            .ok_or(VolumeRefusal::RayCamera)?,
+        None => camera.view_box(),
+    };
     volume
-        .select_bricks(
-            &camera.view_box(),
-            0,
-            footprint,
-            VolumeId(residency.id),
-            keys,
-        )
+        .select_bricks(&view, level, footprint, VolumeId(residency.id), keys)
         .map_err(|_| VolumeRefusal::RayCamera)?;
-    if !volume.is_complete() {
+    if level == 0 && !volume.is_complete() {
         let ready = volume.ready_bricks();
         keys.retain(|key| ready.contains(&key.brick));
     }
@@ -790,63 +972,159 @@ fn visible_keys(
         };
         keys.push(BrickKey {
             volume: VolumeId(residency.id),
-            level: 0,
+            level,
             brick: first,
         });
     }
     Ok(())
 }
 
-/// Upload any missing texture of `keys` and bind exactly those bricks.
+/// F-121. A level's dimensions, spacing, patient origin and level-zero
+/// minimum spacing, from the registered level geometry.
+fn level_geometry(
+    volume: &ocelli_volume::Volume,
+    level: u32,
+) -> Result<(ocelli_volume::Level, [f64; 3], f32), VolumeRefusal> {
+    let stored = *volume.level(level).map_err(VolumeRefusal::Volume)?;
+    let origin_index = volume
+        .level_voxel_to_level0(level, [0.0, 0.0, 0.0])
+        .map_err(VolumeRefusal::Volume)?;
+    let origin = volume.voxel_world(origin_index);
+    let reference = volume
+        .level(0)
+        .map_err(VolumeRefusal::Volume)?
+        .spacing
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    Ok((
+        stored,
+        [origin.x, origin.y, origin.z],
+        f32_from_f64(reference),
+    ))
+}
+
+/// Upload any missing texture of `keys` and bind exactly those bricks at
+/// `level`, with that level's geometry and the level-zero opacity reference.
 fn stage_ready_bricks(
     viewport: u32,
     residency: &Residency,
+    level: u32,
     keys: &[BrickKey],
+    depth: Option<f64>,
+    scratch: &mut RayScratch,
 ) -> Result<(), VolumeRefusal> {
     let volume = &residency.volume;
+    let (geometry, origin_mm, reference) = level_geometry(volume, level)?;
+    let full = volume.level(0).map_err(VolumeRefusal::Volume)?;
+    let residency_capacity = full.dims.iter().copied().max().unwrap_or(0);
+    let requested = geometry.dims.iter().copied().max().unwrap_or(0);
+    let steps = geometry.dims[2];
+    let expected =
+        ocelli_cache::AtlasFormat::of_sample(ocelli_cache::BrickSample::from(volume.voxel));
     with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, id| {
+        graph
+            .volume_ray_capacity_fits(ctx, id, requested, steps, residency_capacity)
+            .map_err(graph_refusal)?;
+        // F-122. Pin every reusable candidate for the whole admission before
+        // the first upload. A pressure trial then cannot evict an upcoming
+        // mandatory member, and an old peer keeps its own pin and handle.
+        scratch.pinned.clear();
+        let mut hits = 0_u64;
+        let mut misses = 0_u64;
         for key in keys {
-            if graph.brick_texture(key).is_none() {
-                let brick = volume
-                    .cut_ready_brick(key.brick)
-                    .map_err(VolumeRefusal::Volume)?;
-                graph
-                    .upload_brick(ctx, adapter, *key, brick)
-                    .map_err(|(_, error)| graph_refusal(error))?;
+            if graph.residency_format(key) == Some(expected) {
+                hits = hits.saturating_add(1);
+                if graph.pin_ray_key(key) {
+                    scratch.pinned.push(*key);
+                }
+            } else {
+                misses = misses.saturating_add(1);
             }
         }
-        let bricks: Vec<_> = keys
-            .iter()
-            .map(|key| VolumeBrick {
-                key,
-                coord: key.brick,
-            })
-            .collect();
-        let flags =
-            vec![0; usize::try_from(volume.dims[2]).map_err(|_| VolumeRefusal::RayCapacity)?];
-        graph
-            .bind_volume_ray(
-                ctx,
-                adapter,
-                id,
-                VolumeRaySource {
-                    bricks: &bricks,
-                    edge: volume.brick_grid().edge,
-                    dims: volume.dims,
-                    flags: &flags,
-                    sampled_limit: sampled_texture_limit(adapter),
-                    spacing_mm: volume.spacing.map(f32_from_f64),
-                    origin_mm: [volume.origin.x, volume.origin.y, volume.origin.z],
-                    direction: volume.direction.to_cols_array_2d(),
-                },
-            )
-            .map_err(graph_refusal)
+        for key in keys {
+            if graph.residency_format(key) == Some(expected) {
+                continue;
+            }
+            // A miss cuts into a released replay stamp, so the hot path
+            // allocates only when the pool is empty. The upload moves that
+            // buffer into the graph's stamps.
+            let samples = graph.take_stamp_buffer();
+            let brick = match volume.cut_level_brick_into(level, key.brick, samples) {
+                Ok(brick) => brick,
+                Err(error) => {
+                    for held in &scratch.pinned {
+                        graph.unpin_ray_key(held);
+                    }
+                    scratch.pinned.clear();
+                    return Err(VolumeRefusal::Volume(error));
+                }
+            };
+            match graph.upload_brick(ctx, adapter, *key, brick) {
+                Ok(()) => {
+                    if graph.pin_ray_key(key) {
+                        scratch.pinned.push(*key);
+                    }
+                }
+                Err((brick, error)) => {
+                    for held in &scratch.pinned {
+                        graph.unpin_ray_key(held);
+                    }
+                    scratch.pinned.clear();
+                    graph.recycle_stamp_buffer(brick.samples);
+                    return Err(graph_refusal(error));
+                }
+            }
+        }
+        scratch.bricks.clear();
+        scratch.bricks.extend(keys.iter().map(|key| VolumeBrick {
+            key: *key,
+            coord: key.brick,
+        }));
+        let flag_steps = usize::try_from(steps).map_err(|_| VolumeRefusal::RayCapacity)?;
+        scratch.flags.clear();
+        scratch.flags.resize(flag_steps, 0);
+        let bound = graph.bind_volume_ray(
+            ctx,
+            adapter,
+            id,
+            VolumeRaySource {
+                bricks: scratch.bricks.as_slice(),
+                edge: volume
+                    .brick_grid_at(level)
+                    .map_err(VolumeRefusal::Volume)?
+                    .edge,
+                dims: geometry.dims,
+                flags: scratch.flags.as_slice(),
+                sampled_limit: sampled_texture_limit(adapter),
+                spacing_mm: geometry.spacing.map(f32_from_f64),
+                origin_mm,
+                direction: volume.direction.to_cols_array_2d(),
+                opacity_reference_step_mm: reference,
+                residency_capacity,
+                depth_mm: depth,
+            },
+        );
+        // The bind pinned the accepted keys itself, so the admission pins go
+        // whether it accepted or refused.
+        for held in &scratch.pinned {
+            graph.unpin_ray_key(held);
+        }
+        scratch.pinned.clear();
+        bound.map_err(|error| match error {
+            GraphError::ResourcePressure | GraphError::IndirectionLimit => {
+                VolumeRefusal::RayPressure
+            }
+            error => graph_refusal(error),
+        })?;
+        graph.note_ray_bind(keys, hits, misses);
+        Ok(())
     })
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "F-120 adds the worker's selection buffers beside the held ray, camera and progressive flag"
+    reason = "F-120, F-121 and F-122 add the worker's selection buffers, level and depth beside the held ray, camera and progressive flag"
 )]
 fn stage_ray(
     handle: u32,
@@ -854,16 +1132,30 @@ fn stage_ray(
     residency: &Residency,
     request: [f64; 5],
     camera: VolumeRayCamera,
+    level: u32,
+    depth: Option<f64>,
     previous: Option<AppliedRay>,
     advance_bricks: bool,
+    prefetch: bool,
     footprint: Footprint,
     keys: &mut [Vec<BrickKey>; 3],
+    scratch: &mut RayScratch,
 ) -> Result<RayCandidate, VolumeRefusal> {
-    let [next, held_keys, _] = keys;
-    let slots = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
-        Ok(graph.volume_ray_brick_slots())
+    let [next, held_keys, lookahead] = keys;
+    let volume = &residency.volume;
+    let (geometry, origin_mm, _) = level_geometry(volume, level)?;
+    let camera = camera
+        .at_level(geometry.dims, geometry.spacing, origin_mm)
+        .ok_or(VolumeRefusal::RayCamera)?;
+    let edge = volume
+        .brick_grid_at(level)
+        .map_err(VolumeRefusal::Volume)?
+        .edge;
+    let sample = ocelli_cache::BrickSample::from(volume.voxel);
+    let slots = with_volume_graph(viewport, |graph, ctx, _adapter, _id| {
+        Ok(graph.volume_ray_cell_capacity(ctx, sample, geometry.dims, edge))
     })?;
-    visible_keys(residency, &camera, footprint, next)?;
+    visible_keys(residency, &camera, level, footprint, depth, next)?;
     let visible = u32::try_from(next.len()).map_err(|_| VolumeRefusal::RayCapacity)?;
     let held = previous.map(|held| BindingPlan {
         resident: held.resident,
@@ -871,18 +1163,75 @@ fn stage_ray(
     });
     let BindingPlan { resident, total } = plan_binding(visible, held, advance_bricks, slots)?;
     next.truncate(usize::try_from(resident).map_err(|_| VolumeRefusal::RayCapacity)?);
+    // F-122. A step exists only while the Depth control moves. Entering a band
+    // from the full volume is a forward or backward step against the centre,
+    // but a reset to the full volume is not a reversal: it invalidates the old
+    // direction and releases its lookahead.
+    let step = match (depth, previous.and_then(|held| held.depth)) {
+        (Some(now), Some(before)) if now > before + 1e-9 => 1i8,
+        (Some(now), Some(before)) if now + 1e-9 < before => -1i8,
+        (Some(now), None) if now > 0.5 + 1e-9 => 1i8,
+        (Some(now), None) if now + 1e-9 < 0.5 => -1i8,
+        _ => 0i8,
+    };
+    // Orbit, reset and a level change invalidate the held direction. Pan and
+    // zoom keep the camera axes, so they carry a lookahead established by the
+    // Depth control alone. Source replacement drops the old residency and its
+    // speculative cells through the ordinary release path.
+    let orbit =
+        previous.is_some_and(|held| !axes_match(held.camera.patient_axes, camera.patient_axes));
+    let level_change = previous.is_some_and(|held| held.level != level);
+    let reset = depth.is_none() && previous.is_some_and(|held| held.depth.is_some());
+    let invalidated = orbit || level_change || reset;
+    // F-122. The direction a later step is measured against. A step replaces
+    // it, a pan or zoom leaves it alone, and an invalidation clears it with
+    // the speculative cells it releases.
+    let direction = if invalidated {
+        0
+    } else if step != 0 {
+        step
+    } else {
+        previous.map_or(0, |held| held.direction)
+    };
     let rebound = match previous {
         None => true,
         Some(held) => {
-            visible_keys(residency, &held.camera, footprint, held_keys)?;
+            visible_keys(
+                residency,
+                &held.camera,
+                held.level,
+                footprint,
+                held.depth,
+                held_keys,
+            )?;
             held_keys
                 .truncate(usize::try_from(held.resident).map_err(|_| VolumeRefusal::RayCapacity)?);
-            held_keys != next
+            held_keys != next || held.depth != depth
         }
     };
+    let mut prefetch_candidates = 0_u64;
+    // F-122. A reversal, orbit, reset or level change retires the stale
+    // lookahead before the mandatory admission, so its cells are free for the
+    // demand that follows. This runs even when the visible keys did not
+    // change, because an orbit can keep the same set. A pan or zoom keeps the
+    // carried direction, so it leaves the lookahead in place.
+    let reversal =
+        step != 0 && previous.is_some_and(|held| held.direction != 0 && held.direction != step);
+    if invalidated || reversal {
+        release_speculative(viewport);
+    }
     if rebound {
         // A failed staging keeps its uploads until the frame's sweep.
-        stage_ready_bricks(viewport, residency, next)?;
+        stage_ready_bricks(viewport, residency, level, next, depth, scratch)?;
+        // After the mandatory union is complete, spend only the remaining
+        // admitted capacity on one adjacent brick-width of lookahead in the
+        // signed Depth direction. An unchanged Depth starts no speculation.
+        if prefetch && step != 0 && !invalidated {
+            prefetch_keys(
+                residency, &camera, level, footprint, depth, step, edge, next, lookahead,
+            )?;
+            prefetch_candidates = u64::try_from(lookahead.len()).unwrap_or(u64::MAX);
+        }
     }
     let movement = volume_move_surface_to(viewport, SurfaceRow::Ray)?;
     let prepared = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _adapter, row| {
@@ -898,9 +1247,13 @@ fn stage_ray(
             row,
             request,
             camera,
+            level,
+            depth,
+            direction,
             previous,
             resident,
             total,
+            prefetch_candidates,
             rebound,
             footprint,
             movement,
@@ -912,10 +1265,112 @@ fn stage_ray(
             let _ = volume_move_surface_to(viewport, restore);
         }
         if let Some(held) = previous {
-            restore_binding(viewport, residency, held, rebound, footprint, keys);
+            restore_binding(viewport, residency, held, rebound, footprint, keys, scratch);
         }
+    } else if prefetch_candidates != 0 {
+        upload_prefetch(viewport, residency, level, lookahead, slots, resident);
     }
     prepared
+}
+
+/// F-122. The keys one brick-width ahead of the mandatory hull in the signed
+/// Depth direction, restricted to the selected level's ready bricks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lookahead reads the residency, camera, level, footprint, band, direction, edge and both output buffers"
+)]
+fn prefetch_keys(
+    residency: &Residency,
+    camera: &VolumeRayCamera,
+    level: u32,
+    footprint: Footprint,
+    depth: Option<f64>,
+    direction: i8,
+    edge: u32,
+    mandatory: &[BrickKey],
+    out: &mut Vec<BrickKey>,
+) -> Result<(), VolumeRefusal> {
+    out.clear();
+    let Some(position) = depth else {
+        return Ok(());
+    };
+    let Some(view) = camera.depth_view_box(position) else {
+        return Ok(());
+    };
+    let volume = &residency.volume;
+    let Some(shift) = prefetch_shift(
+        camera.patient_axes[2],
+        camera.direction_per_mm,
+        edge,
+        direction,
+    ) else {
+        return Ok(());
+    };
+    let centre = view.centre;
+    let shifted = ocelli_volume::ViewBox {
+        centre: ocelli_core::Pt::<ocelli_core::World>::new(
+            centre.x + shift[0],
+            centre.y + shift[1],
+            centre.z + shift[2],
+        ),
+        axes: view.axes,
+        half_extent_mm: view.half_extent_mm,
+        millimetres_per_pixel: view.millimetres_per_pixel,
+    };
+    volume
+        .select_bricks(&shifted, level, footprint, VolumeId(residency.id), out)
+        .map_err(|_| VolumeRefusal::RayCamera)?;
+    out.retain(|key| !mandatory.contains(key));
+    if level == 0 && !volume.is_complete() {
+        let ready = volume.ready_bricks();
+        out.retain(|key| ready.contains(&key.brick));
+    }
+    Ok(())
+}
+
+/// F-122. Upload the lookahead keys as speculative cells, using only the
+/// capacity the mandatory union left. A refusal is ignored: the mandatory
+/// image is already complete.
+fn upload_prefetch(
+    viewport: u32,
+    residency: &Residency,
+    level: u32,
+    keys: &[BrickKey],
+    capacity: u32,
+    resident: u32,
+) {
+    if keys.is_empty() {
+        return;
+    }
+    let volume = &residency.volume;
+    let mut room = capacity.saturating_sub(resident);
+    let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, row| {
+        for key in keys {
+            if graph.reuse_ray_prefetch(row, key) || room == 0 {
+                continue;
+            }
+            let samples = graph.take_stamp_buffer();
+            let Ok(brick) = volume.cut_level_brick_into(level, key.brick, samples) else {
+                continue;
+            };
+            match graph.upload_speculative_brick(ctx, adapter, *key, brick) {
+                Ok(()) => {
+                    graph.reuse_ray_prefetch(row, key);
+                    room = room.saturating_sub(1);
+                }
+                Err((brick, _)) => graph.recycle_stamp_buffer(brick.samples),
+            }
+        }
+        Ok(())
+    });
+}
+
+/// F-122. Release only this row's speculative demand after an invalidation.
+fn release_speculative(viewport: u32) {
+    let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, _ctx, _adapter, row| {
+        graph.release_ray_prefetch(row);
+        Ok(())
+    });
 }
 
 /// F-120 decision 11, run once after every row of a frame has finished.
@@ -946,17 +1401,28 @@ fn restore_binding(
     rebound: bool,
     footprint: Footprint,
     keys: &mut [Vec<BrickKey>; 3],
+    scratch: &mut RayScratch,
 ) {
     if glue::device_lost() {
         return;
     }
     let [_, held_keys, _] = keys;
     if rebound
-        && visible_keys(residency, &held.camera, footprint, held_keys).is_ok()
+        && visible_keys(
+            residency,
+            &held.camera,
+            held.level,
+            footprint,
+            held.depth,
+            held_keys,
+        )
+        .is_ok()
         && let Ok(count) = usize::try_from(held.resident)
     {
         held_keys.truncate(count);
-        let _ = stage_ready_bricks(viewport, residency, held_keys);
+        let _ = stage_ready_bricks(
+            viewport, residency, held.level, held_keys, held.depth, scratch,
+        );
     }
     let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, _adapter, row| {
         graph
@@ -995,10 +1461,22 @@ fn present_frame(frame: &mut [Option<FrameRay>]) {
                 Ok(AppliedRay {
                     request: ray.request,
                     camera,
+                    level: ray.level,
+                    depth: ray.depth,
+                    direction: ray.direction,
                     resident: ray.resident,
                     total: ray.total,
                     brick_uploads: graph.brick_uploads(),
                     submissions: graph.submissions(),
+                    budget_bytes: counter_from(graph.ray_residency_budget()),
+                    used_bytes: counter_from(graph.ray_residency_pressure().used),
+                    peak_bytes: counter_from(graph.ray_residency_stats().peak_used),
+                    hits: graph.ray_residency_stats().hits,
+                    misses: graph.ray_residency_stats().misses,
+                    speculative_admissions: graph.ray_residency_stats().speculative_admissions,
+                    speculative_releases: graph.ray_residency_stats().speculative_releases,
+                    prefetch_candidates: ray.prefetch_candidates,
+                    speculative_promotions: graph.ray_residency_stats().speculative_promotions,
                 })
             })());
         }

@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122
+**Last updated:** 2026-12-18
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -174,13 +174,21 @@ level's own grid, and level 0 still goes through `cut_ready_brick`.
 `Volume::level_voxel_to_level0` maps a level voxel centre to level 0
 coordinates as `(c + 0.5) * D0 / Dk - 0.5` on each axis, and returns its
 input unchanged on an axis whose dimension equals level 0's. A level 1
-voxel 0 sits at level 0 index 0.5. Nothing outside this crate calls these
-yet. The F-120 selector shares the mapping through `level_centre`. An F32 coarser level leaves NaN and both
+voxel 0 sits at level 0 index 0.5. The F-120 selector shares the mapping
+through `level_centre`. The F-121 ray worker calls `cut_level_brick`,
+`brick_grid_at` and `level_voxel_to_level0` for the selected level's bricks,
+grid, spacing and voxel-zero patient origin. An F32 coarser level leaves NaN and both
 infinities out of each mean and divides by the overlap weight of the retained
 finite samples. A box with no retained finite sample is written as the NaN `0x7fc0_0000`,
 and a mean that narrows to negative zero is written as positive zero.
 `level_voxel_to_level0` takes no mean, so a non-finite centre follows IEEE
-arithmetic. Opacity correction is F-121.
+arithmetic. Opacity correction is F-121's ray, described in
+[render-graph.md](render-graph.md#volume-ray).
+`Volume::ray_scratch_capacities` returns level 0's step count and the
+admitted atlas cell capacity, so the F-121 worker reserves both per-request
+scratch vectors once at row registration and a coarse-to-finer zoom
+refills them without growing either. F-122 replaces the former compiled
+slot count with the budget and device bound `Residency::max_cells`.
 
 Spacing on the new entry is level 0 spacing times level 0's dimension
 divided by the child dimension, on each axis. The ratio is baked at append
@@ -202,7 +210,32 @@ level 0 slice set. `Volume::pyramid_bytes` reports what `generate_pyramid`
 would add, from the same level dimensions and stop rule. The volume worker
 measures it once when it builds the residency, generates the pyramid on the
 residency's first ray, inside its residency budget, and reports the
-selected level. Renderers still upload level 0 only.
+selected level. `RenderGraph::sync_volume` uploads level 0 only. The ray
+worker uploads a selected level's bricks through `cut_level_brick` when
+that level is drawn.
+
+### Adaptive level drawing, F-121
+
+The ray draws the level `Volume::select_level` chooses, not level 0. The
+worker feeds that level's brick keys, dimensions, spacing and voxel-zero
+patient origin to `bind_volume_ray`, and re-expresses the level-0 camera in
+that level's index space by inverting the half-voxel map,
+`c = (u + 0.5) * Dk / D0 - 0.5`. The camera's patient centre, device pixel
+size, view box and ray diameter do not move, so level selection stays a pure
+function of the same physical view. The shader's gradient differentials use
+the drawn level's spacing. The composite corrects each segment against
+level 0's minimum spacing, never against the drawn level's own minimum, so
+adjacent levels keep the same apparent opacity. The first ray bind reserves
+the residency row up to level 0's longest axis, capped at the device
+`max_texture_dimension_2d`, so a coarse first draw leaves room for a finer
+level. A later bind above that capacity refuses before uploading. F-122
+replaces the direct slot count with a byte-admitted atlas: each ready brick
+holds a padded cell in its format bank, the level's indirection grid maps a
+brick coordinate to a cell, and the budget admits the complete visible set or
+returns resource pressure while keeping the previous image. A
+progressive volume without generated levels reports its readout as
+unavailable and keeps level 0. An incomplete volume cannot generate a
+pyramid, so no coarse key is bound against level-zero dimensions.
 
 ## View selection
 
@@ -225,6 +258,14 @@ crosses 0. The region maps through `level_centre` and is widened again by
 `F32_GUARD_VOXELS`, a sixteenth of a level 0 voxel, because the shader walks
 the same rays in `f32`. Keys come back in brick index order into a
 caller buffer, which a pre-sized caller never reallocates.
+
+F-122. `VolumeRayCamera::depth_view_box` narrows the same view box to the
+Depth band: the forward half extent becomes half the band width and the
+centre moves along the camera forward axis. The band width is one third of
+the volume's projected depth, and the position maps the first and last band
+that fit inside that projected interval. Brick selection intersects the view
+hull with that slab, and the shader clips the ray interval to the same two
+patient millimetre bounds.
 
 ## Orthographic planes
 
@@ -601,13 +642,18 @@ at the pixel centre. Its parameter stays in patient millimetres after
 the conversion to continuous voxel indices.
 
 The volume worker starts this route from the immutable F-203 residency.
-It binds only the level 0 bricks the camera's ray hull meets and checks
-that count against the adapter's compiled ray slots before uploading. A
-camera that sees none of the volume binds the first ready brick, which no
-ray reaches. The page retries a first entry that exceeds the slots at zoom
-2, 4 and 8. Subsequent requests advance GPU residency,
-and the camera only samples complete bricks that the graph has bound.
-The worker's applied facts report resident and total bricks separately.
+It binds only the level 0 bricks the camera's ray hull meets, or the hull's
+intersection with the F-122 Depth band, and checks that count against the
+admitted atlas cell capacity before uploading. A camera that sees none of
+the volume binds the first ready brick, which no ray reaches. A first entry
+whose complete visible set the budget cannot admit reports resource pressure
+and keeps the previous image, or leaves the cell. Subsequent requests advance
+GPU residency, and the camera only samples complete bricks that the graph
+has bound. A signed Depth step prepares one adjacent brick-width of lookahead
+after the mandatory union, and a reversal, orbit, reset or level change
+releases the stale speculative cells before the next mandatory admission.
+The worker's applied facts report resident and total bricks separately, and
+the hit and miss counters move at the accepted bind rather than at upload.
 
 ## Tiers A, B and C
 

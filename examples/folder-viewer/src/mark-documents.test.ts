@@ -514,10 +514,14 @@ describe("placing loaded documents", () => {
   });
 });
 
-function datasetOf(bytes: Uint8Array): Record<string, unknown> {
+function dictionaryOf(bytes: Uint8Array): unknown {
   const copy = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(copy).set(bytes);
-  return dcmjs.data.DicomMetaDictionary.naturalizeDataset(dcmjs.data.DicomMessage.readFile(copy).dict);
+  return dcmjs.data.DicomMessage.readFile(copy).dict;
+}
+
+function datasetOf(bytes: Uint8Array): Record<string, unknown> {
+  return dcmjs.data.DicomMetaDictionary.naturalizeDataset(dictionaryOf(bytes));
 }
 
 function first(value: unknown): Record<string, unknown> {
@@ -579,7 +583,9 @@ describe("review pass 1", () => {
     expect(datasetOf(onlyBytes(built, "sr")).StudyTime).toBe("101500.25");
     // A value that is not a TM is written empty, Type 2, rather than refused.
     const odd = report([mark("rect", [{ x: 1, y: 1 }, { x: 4, y: 4 }])], image("1.2.3.4.7", { studyTime: "10:15:00" }));
-    expect(datasetOf(onlyBytes(odd, "sr")).StudyTime).toBe("");
+    const dictionary = dictionaryOf(onlyBytes(odd, "sr"));
+    expect(dictionary).toMatchObject({ "00080030": { vr: "TM" } });
+    expect(dcmjs.data.DicomMetaDictionary.naturalizeDataset(dictionary).StudyTime).toBeNull();
   });
 
   it("keeps a foreign Key Object Selection beside Ocelli's even when it is newer", () => {

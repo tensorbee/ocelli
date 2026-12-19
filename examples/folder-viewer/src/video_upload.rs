@@ -95,7 +95,7 @@ impl From<SourceError> for Refusal {
                 matrix: None,
                 reason: Some(structure),
             },
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             SourceError::PlatformOutput => Self {
                 status: 422,
                 code: "video-platform-output",
@@ -523,7 +523,7 @@ pub(crate) fn decode_native(
     let visible = source.table().codec_config().visible_size;
     let columns = usize::try_from(visible.width).map_err(|_| LARGE)?;
     let rows = usize::try_from(visible.height).map_err(|_| LARGE)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(native) = source.platform() {
         let format = if source.bits_stored() == 10 {
             VideoPlaneFormat::I420P10

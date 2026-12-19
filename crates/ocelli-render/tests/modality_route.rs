@@ -567,7 +567,7 @@ fn the_ray_binds_the_declared_container_and_refuses_a_disagreement() {
         level: 0,
         brick: coord,
     };
-    let bricks = [ocelli_render::VolumeBrick { key: &key, coord }];
+    let bricks = [ocelli_render::VolumeBrick { key, coord }];
     let ray_source = || ocelli_render::VolumeRaySource {
         bricks: &bricks,
         edge: volume.brick_grid().edge,
@@ -577,6 +577,9 @@ fn the_ray_binds_the_declared_container_and_refuses_a_disagreement() {
         spacing_mm: [1.0, 1.0, 1.0],
         origin_mm: [0.0, 0.0, 0.0],
         direction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        residency_capacity: 0,
+        depth_mm: None,
+        opacity_reference_step_mm: 1.0,
     };
     // The agreeing declaration binds.
     let (view, _texture) = target(context.device(), 1);
@@ -669,12 +672,25 @@ fn dummy_stack_source(device: &wgpu::Device) -> wgpu::TextureView {
 
 /// The floor guard the bind test relies on, restated so a regression in the
 /// pure half is visible without a device.
+///
+/// F-122. The ray samples one atlas, one indirection table, the residency
+/// row and the folded modality table, four sampled bindings. A ready count
+/// larger than the former direct slots is admitted when those four fit.
 #[test]
-fn the_ray_admission_room_is_the_sampled_limit_minus_two() {
-    assert!(volume_ray_admission(ocelli_render::Tier::A, 14, 16).is_ok());
+fn the_ray_admission_requires_four_bindings_and_one_brick() {
+    assert!(volume_ray_admission(ocelli_render::Tier::A, 100, 16).is_ok());
+    assert!(volume_ray_admission(ocelli_render::Tier::A, 1, 4).is_ok());
     assert!(matches!(
-        volume_ray_admission(ocelli_render::Tier::A, 15, 16),
+        volume_ray_admission(ocelli_render::Tier::A, 1, 3),
         Err(GraphError::SampledTextureLimit)
+    ));
+    assert!(matches!(
+        volume_ray_admission(ocelli_render::Tier::A, 0, 16),
+        Err(GraphError::SampledTextureLimit)
+    ));
+    assert!(matches!(
+        volume_ray_admission(ocelli_render::Tier::Cpu, 1, 16),
+        Err(GraphError::TierCUnavailable)
     ));
 }
 /// **AC13, the ortho flip, pinned.**

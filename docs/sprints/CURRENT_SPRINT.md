@@ -1,82 +1,142 @@
-# Current sprint, S53.1
+# Current sprint, S54
 
-**Milestone**: M23, stack cine performance follow-up.
-**Branch**: `sprint/s53.1`
-**Opened**: 2026-12-13
-**Goal**: Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation.
+**Milestones**: M14, out-of-core volume streaming. M21, native video.
+M23, stack cine and migration follow-up.
+**Branch**: `sprint/s54`
+**Opened**: 2026-12-17
+**Goal**: Improve large-volume rendering, add native video on Linux,
+and replace Ocelli's dcmjs document paths.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-322 | E17.16 | Reach 30 fps in dual-view stack cine at DPR 2 and qualify the packaged and trial renderer measurements on an idle equipped Linux workstation | All | 3w | done |
-| F-323 | E17.17 | A mask or VOI LUT accept attaches only to the cache entry that answers for the displayed content and extent, so a prefetched replacement under the displayed stack key is never relabelled and drawn as the displayed frame, predates S53.1 | Rust | 1w | done |
-| F-324 | E17.18 | A same-content, same-extent re-cache of a resident stack frame keeps the mask and VOI LUT table already accepted for it, so a later resident show never draws that frame unmasked or through the wrong window, predates S53.1 | Rust | 1w | done |
-| F-325 | E17.19 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w | done |
-| F-327 | E19.18 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w | done |
-
-`python3 scripts/sprint_workflow.py status` reports the current workflow state.
-`BACKLOG.md` carries the full story and its dependencies.
-
-## Reproducing the workstation setup
-
-On the Linux workstation, complete this preflight before repeating the
-measurements.
-
-1. Follow the Linux prerequisites in [Developer setup](../DEVELOPER_SETUP.md).
-   Check Git and the repository hooks, the pinned Rust toolchain and WASM
-   target, Clippy, rustfmt, wasm-pack, cargo-deny, Node and npm, Python and
-   uv, and the native tools including FFmpeg and FFprobe. Install anything
-   missing with the documented platform or toolchain installer. Run
-   `uv sync --locked` and `npm ci` at the root, then install the locked
-   dependencies for `tools/oracle` and `tools/bench`.
-2. In a graphical Linux session with a physical GPU, check the approved
-   Chrome stable build and Playwright Chromium. Install missing browser
-   components and system libraries using Developer setup. Use headed Chrome
-   for the stack measurements. Set `OCELLI_F262_EQUIPPED=1` and
-   `OCELLI_F262_CHROME_VERSION` to the approved four-part Chrome version.
-3. Verify the approved local corpus with `bin/ocelli.sh corpus`. If it is
-   missing, populate it as described in Developer setup. Run
-   `bin/ocelli.sh bench --list` and check that the migration app checkout
-   and the approved anonymised comparison inputs are available. Record the
-   OS, CPU, physical GPU and browser version with the setup evidence.
-   Resolve missing prerequisites before collecting the baseline.
+| F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | done |
+| F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w | done |
+| F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | carried |
+| F-329 | E19.19 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | done |
+| F-330 | E19.20 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | done |
 
 ## What this sprint is
 
-F-322 measures the packaged Ocelli stack viewer and the migration app on an
-idle equipped Linux workstation with approved Chrome. It compares the two renderers in the
-migration app under the same conditions and profiles rasterization and pixel
-copy before changing the implementation. The paired measurements cover CT/CT
-and CT/PT with two 512 by 512 CSS pixel viewports at DPR 2.
+F-121 adjusts volume ray sampling with level of detail while preserving
+opacity. F-122 sets the residency budget and governs prefetch and eviction.
+F-311 adds H.264 and HEVC hardware decoding to the private folder viewer
+on the Linux workstation used for S53.1. F-330 ports Ocelli's DICOM document
+readers and writers to Rust/Wasm.
 
 ## What is carried in
 
-S53 closed all five stories and accepted the observed 15 fps per view under
-background load as a limitation of the 0.1.0 release. F-322 takes the
-equipped cine and cache observations from F-301 AC24 and AC25 and the
-migration comparison from F-307 AC7. The earlier open acceptance observations
-remain recorded in this file at tag `s53`.
+F-121 takes the F-120 handoff to pin the opacity reference step to
+level 0's minimum spacing before drawing coarser levels. The verified
+0.1.1 npm release includes the S53.1 cine and cache improvements.
 
 ## Dependency order
 
-F-301 and F-307 are done. F-322 reached 29.9 to 30 fps per packaged view
-and 30 to 30.1 fps in the original migration app with the candidate assets.
-The [measurements](../lld/benchmarks.md) separate the matched 512 by 512
-comparison from native DPR 2. Cornerstone still uses less CPU and memory
-during playback and opens a fresh study faster.
+F-120, F-310 and F-327 are done. Run F-121 before F-122.
+Review the shared native video ABI and the shared GPU and ledger resources during sprint design.
 
 ## The defect class this sprint is exposed to
 
-A cine clock can count requested slices while the viewport presents fewer
-frames, or make a cold-cache run look faster by reusing decoded frames. Count
-frames actually presented by each viewport and keep resident and cold-cache
-measurements distinct. A faster render must preserve the displayed pixels and
-the cache and worker memory bounds.
+A coarser sampling step can change opacity, or eviction can remove a
+brick still needed by an active view. Native video setup and refusal
+must report the actual backend.
 
 ## What done means
 
-Record matched before-and-after median and p95 timings and presented frame
-counts from three runs per case. With the resident and cold-cache workloads
-and their declared prefetch settings, each Ocelli view reaches at least
-29.5 frames per second and at most 33.4 ms p95 show-to-presented latency.
-Preserve pixel parity, verify the existing memory bounds, and retain the
-raw paired observations for the incumbent renderer and Ocelli.
+Keep volume opacity within the defined bounds across adjacent levels
+of detail and keep residency within budget during sustained navigation.
+Record equipped H.264 and HEVC receipts on Linux. Verify legacy reports,
+Key Objects and exact capture pixels through the packed consumer and viewer.
+
+## Carried forward from S54
+
+- **F-311** is carried by operator decision. It needs a Linux decoder
+  that accepts both original 64 by 64 HEVC clips.
+  Keep the Linux preview and its strict native assertions. Repeat MP4
+  and TS playback on suitable Linux hardware before recording acceptance.
+  This follow-up has no assigned sprint. S54.1 stays Windows-only.
+
+- **F-312** moves to the Windows-only S54.1 by operator decision. It requires
+  an equipped Windows host and will start from the shared native ABI that
+  lands in S54.
+
+- **F-328** moves to S54.2 on the Mac after Windows-only S54.1 by operator
+  decision. Use the approved local comparison inputs there.
+
+## Execution host
+
+Implementation resumed from the equipped Linux workstation handoff on
+macOS, using Chrome 159.0.8154.108 as approved by the operator. F-329 stays
+in S54. Linux HEVC qualification remains carried with F-311.
+
+## Linux application review, 2026-12-18
+
+At the Linux handoff, the application checkout included the F-121 and F-330
+integration commits and staged F-122, F-311, F-330 follow-up and CPU raster
+changes. The application tree after the depth and report corrections was
+`bec00cb3f32e791ff5470189816c6361203a2a27`. Checks on Linux covered
+application functionality, compatibility and performance under the scope
+agreed for that handoff. The Linux run state carried F-311 and F-329 and
+issued no combined workflow receipt. The operator subsequently confirmed
+that only F-311 would carry forward. F-329 was completed on the Mac.
+
+Chrome 159.0.8154.112 on the Quadro P400 drew the 100-brick WebGPU
+and 32-brick WebGL2 cases. Peak charged bytes during the larger navigation
+case were 210,240,000 out of 268,435,456. After a pan, reversal released four speculative
+cells on WebGPU and one on WebGL2. In 2,000 navigation steps across
+four budgets, live slots stayed distinct and pinned peers stayed stable.
+The camera now projects depth in the volume coordinate system using
+double precision. Both rotated and axial tests passed at five slider
+positions. Focused runs passed 141 tests in nine renderer suites
+including physical GPU coverage, 28 residency tests, 29 CPU raster
+tests, 297 worker tests and TypeScript checking.
+
+The isolated installed consumer had neither dcmjs nor adm-zip. F-330
+restored nested option validation for identity and individual sources.
+The packed readers preserved French, Greek and Japanese text from
+both old and new Ocelli reports. The writer declares UTF-8 when needed
+and uses ST for both coding scheme text attributes. All 161 document
+and loader tests and 13 Rust document tests passed. Legacy reader and
+writer combinations preserved the capture pixels. After normalising
+generated UIDs, three basic TID 1500 datasets differ from the legacy
+writer only by the required root ValueType of CONTAINER. The strict
+comparison retains those differences and exits with status 1.
+The real viewer reopened marks and Key Objects and matched local and
+remote captures, including MPR and ray views.
+
+F-311 needs an equipped Linux device capable of the original 64 by 64
+HEVC clips. This driver painted both original AVC streams and refused
+both HEVC streams. The strict open-GOP hash assertion remains in place.
+All four supplemental 192 by 192 streams played through the native
+backend. They do not satisfy the original HEVC acceptance requirement.
+
+### Additional stack performance work
+
+The release raster uses the existing direct compact sample key for
+magnified runs. A proposed stream buffer change was excluded after
+a paired trial showed no process memory benefit. The external trial
+used revision 966ff9d808a030806c803f9397e9619b0977bb18. The staged
+builder now resolves the three local 0.1.1 packages without temporary
+edits. Three fixture tests passed. Before the later camera and
+document fixes, all 21 rebuilt application files matched the measured
+candidate byte for byte. The playback table describes that trial. A canvas context hint
+raised scale 2 CT playback CPU from 19.31 to 20.70 ms per image and
+was excluded. The event experiment did not justify caching extra state. The old Ocelli cold
+batches failed the fetch census and are excluded from the comparison.
+
+The following are medians of three paired synthetic playback trials.
+CPU is milliseconds per presented image. RSS is aggregate browser
+resident memory after playback in MiB. The packaged cine rate was 30 FPS.
+
+| Display scale | Panels | Ocelli CPU | Cornerstone CPU | Ocelli RSS | Cornerstone RSS |
+|---|---|---:|---:|---:|---:|
+| 1 | CT/CT | 18.02 | 14.49 | 1533.55 | 1462.69 |
+| 1 | CT/PT | 17.24 | 14.85 | 1378.88 | 1327.02 |
+| 2 | CT/CT | 19.31 | 14.39 | 1564.80 | 1462.71 |
+| 2 | CT/PT | 18.67 | 14.87 | 1413.82 | 1327.74 |
+
+At scale 1, median next-slice time was 18.1 ms for CT and 12.8 ms for PT
+versus 29.9 and 34.3 ms in Cornerstone. CPU and RSS remain higher in
+all four playback comparisons. This review treats the performance
+target as follow-up work under the instruction to proceed to closure. Keep the four measurements as the baseline for
+future CPU and memory work. See the local target/s54-linux directory
+for per-run measurements and focused application results.

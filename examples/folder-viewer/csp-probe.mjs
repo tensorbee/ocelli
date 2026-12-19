@@ -273,7 +273,7 @@ export async function probe(url, chromium, scratch) {
       }
       passed.push(`compressed: ${ROWS.length} lossless rows equal native backing-canvas RGBA`);
 
-      for (const library of ["/lib/ocelli-core/index.js", "/lib/dcmjs.js"]) {
+      for (const library of ["/lib/ocelli-core/index.js", "/lib/ocelli-core/generated/document-wasm.js"]) {
         const response = await fetch(new URL(library, url));
         assert(response.ok, `library absent at ${library}, AC15 not run`);
       }

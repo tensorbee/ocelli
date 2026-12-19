@@ -1722,31 +1722,42 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   });
 
   it("batches two applied ray cameras on the frame boundary", async () => {
-    // F-120: 108-byte records, the level readout in bytes 92 to 108.
-    const record = new Uint8Array(216);
+    // F-120 and F-122: 180-byte records. Bytes 92 to 108 are the level
+    // readout and bytes 108 to 180 the budget, charge and residency trace.
+    const record = new Uint8Array(360);
     const view = new DataView(record.buffer);
-    for (const [offset, azimuth] of [[0, 330], [108, 45]] as const) {
+    for (const [offset, azimuth] of [[0, 330], [180, 45]] as const) {
       view.setBigUint64(offset + 4, BigInt(RESIDENCY), true);
       [azimuth, 18, 1.5, -3, 2].forEach((value, index) => view.setFloat64(offset + 12 + index * 8, value, true));
       [600, 400, 1, 4].forEach((value, index) => view.setUint32(offset + 52 + index * 4, value, true));
       view.setFloat64(offset + 68, 0.5, true);
       view.setBigUint64(offset + 76, 5n, true);
       view.setBigUint64(offset + 84, 9n, true);
+      view.setBigUint64(offset + 108, 268435456n, true);
+      view.setBigUint64(offset + 116, 123456n, true);
+      view.setBigUint64(offset + 124, 234567n, true);
+      view.setBigUint64(offset + 132, 7n, true);
+      view.setBigUint64(offset + 140, 3n, true);
+      view.setBigUint64(offset + 148, 11n, true);
+      view.setBigUint64(offset + 156, 5n, true);
+      view.setBigUint64(offset + 164, 6n, true);
+      view.setBigUint64(offset + 172, 4n, true);
     }
     [0, 2, 3, 4].forEach((value, index) => view.setUint32(92 + index * 4, value, true));
-    [3, 0, 0, 0].forEach((value, index) => view.setUint32(108 + 92 + index * 4, value, true));
+    [3, 0, 0, 0].forEach((value, index) => view.setUint32(180 + 92 + index * 4, value, true));
     const calls: number[][] = [];
     const views: { input: DataView; output: DataView }[] = [];
     const fixture = makeGlue({ volume_draw_rays: (input: DataView, output: DataView, count: number) => {
       views.push({ input, output });
       for (let row = 0; row < count; row += 1) {
-        const at = row * 48;
+        const at = row * 64;
         calls.push([
           input.getUint32(at, true), input.getUint32(at + 4, true),
           ...Array.from({ length: 5 }, (_, index) => input.getFloat64(at + 8 + index * 8, true)),
+          input.getFloat64(at + 48, true), input.getUint32(at + 56, true),
         ]);
       }
-      new Uint8Array(output.buffer).set(record.subarray(0, count * 108));
+      new Uint8Array(output.buffer).set(record.subarray(0, count * 180));
       if (views.length === 2) output.setFloat64(12, input.getFloat64(8, true), true);
       return true;
     } });
@@ -1756,6 +1767,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const request = {
       kind: "ray", id: 21, generation: 1, series: SERIES, viewport: 2,
       azimuthDeg: -30, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
+      depth: 0.25,
     };
     send(realm, request);
     send(realm, { ...request, id: 22, viewport: 3, azimuthDeg: 45 });
@@ -1766,23 +1778,32 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       azimuthDeg: 330, elevationDeg: 18, panXmm: 1.5, panYmm: -3, zoom: 2,
       width: 600, height: 400, residentBricks: 1, totalBricks: 4,
       millimetresPerPixel: 0.5, brickUploads: 5, submissions: 9,
+      budgetBytes: 268435456, usedBytes: 123456, peakBytes: 234567, hits: 7, misses: 3,
+      speculativeAdmissions: 11, speculativeReleases: 5,
+      prefetchCandidates: 6, speculativePromotions: 4,
       lod: { state: "available", level: 2, visibleBricks: 3, totalBricks: 4 },
     });
     expect(await waitReply(22, "rayFacts")).toMatchObject({
       ok: true, viewport: 3, azimuthDeg: 45, submissions: 9,
       lod: { state: "pyramid-budget", level: 0, visibleBricks: 0, totalBricks: 0 },
     });
-    send(realm, { ...request, id: 25, azimuthDeg: 63 });
+    send(realm, { ...request, id: 25, azimuthDeg: 63, depth: 0.75 });
     send(realm, { kind: "status", id: 26 });
     expect(await waitReply(25, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 63 });
+    // F-122. The focused lookahead control is an accepted own key on a ray
+    // request and packs zero at offset 56, where an ordinary request packs 1.
+    send(realm, { ...request, id: 27, prefetch: false });
+    send(realm, { kind: "status", id: 28 });
+    expect(await waitReply(27, "rayFacts")).toMatchObject({ ok: true, azimuthDeg: 330 });
     expect(first).toMatchObject({ azimuthDeg: 330 });
     expect(views[1]?.input).toBe(views[0]?.input);
     expect(views[1]?.output).toBe(views[0]?.output);
     send(realm, { ...request, id: 24, generation: 0 });
     expect(await waitReply(24, "status")).toMatchObject({ ok: false, generation: 1 });
     expect(calls).toEqual([
-      [RESIDENCY, 2, -30, 18, 1.5, -3, 2], [RESIDENCY, 3, 45, 18, 1.5, -3, 2],
-      [RESIDENCY, 2, 63, 18, 1.5, -3, 2],
+      [RESIDENCY, 2, -30, 18, 1.5, -3, 2, 0.25, 1], [RESIDENCY, 3, 45, 18, 1.5, -3, 2, 0.25, 1],
+      [RESIDENCY, 2, 63, 18, 1.5, -3, 2, 0.75, 1],
+      [RESIDENCY, 2, -30, 18, 1.5, -3, 2, 0.25, 0],
     ]);
   });
 

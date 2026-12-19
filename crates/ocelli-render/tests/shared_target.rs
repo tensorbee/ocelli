@@ -584,7 +584,7 @@ fn bind_ray(
         unreachable!("one ready brick");
     };
     let key = key_at(volume_id.0, coord);
-    let bricks = [VolumeBrick { key: &key, coord }];
+    let bricks = [VolumeBrick { key, coord }];
     let flags = [1_u32, 1];
     assert!(
         graph
@@ -601,6 +601,9 @@ fn bind_ray(
                     spacing_mm: [1.0, 1.0, 1.0],
                     origin_mm: ORIGIN_MM,
                     direction: IDENTITY_DIRECTION,
+                    residency_capacity: 0,
+                    depth_mm: None,
+                    opacity_reference_step_mm: 1.0,
                 },
             )
             .is_ok()

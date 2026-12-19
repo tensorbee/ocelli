@@ -270,7 +270,7 @@ describe("TID 1500 measurement groups", () => {
     expect(series.map((item) => item.SeriesInstanceUID)).toEqual(["1.2.3.4.6", "1.2.3.4.8"]);
     expect(first(series[1]?.ReferencedSOPSequence).ReferencedSOPClassUID).toBe(ENHANCED_CT);
     // PS3.3 C.7.1.1 Patient, C.7.2.1 General Study, C.7.5.1 General Equipment.
-    expect(dataset.PatientName).toEqual([{ Alphabetic: "Synthetic^Phantom" }]);
+    expect(dataset.PatientName).toMatchObject({ Alphabetic: "Synthetic^Phantom" });
     expect(dataset.PatientID).toBe("SYNTH-1");
     expect(dataset.StudyInstanceUID).toBe("1.2.3.4.5");
     expect(dataset.StudyDate).toBe("20240102");
@@ -320,6 +320,22 @@ describe("TID 1500 measurement groups", () => {
     expect(writeTid1500Groups([short], source)).toBeNull();
     // No groups and nothing to replace. D2's empty report is tested below.
     expect(writeTid1500Groups([], { ...source, predecessors: [] })).toBeNull();
+  });
+
+  it("returns nothing for a null or undefined list instead of throwing", () => {
+    expect(writeTid1500Groups(null as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500Groups(undefined as unknown as ContentItem[], source)).toBeNull();
+    expect(writeTid1500Groups({} as unknown as ContentItem[], source)).toBeNull();
+  });
+
+  it("returns nothing for a detached buffer or view", () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    expect(readTid1500Groups(buffer)).toBeNull();
+    const view = new Uint8Array(new ArrayBuffer(8));
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(readTid1500Groups(view)).toBeNull();
+    expect(readTid1500Groups(-1 as unknown as ArrayBuffer)).toBeNull();
   });
 
   it("refuses a source it cannot write", () => {
@@ -443,7 +459,7 @@ describe("TID 1500 measurement groups", () => {
       ],
     }));
     const bytes = bytesOf(groups);
-    expect(natural(bytes).SpecificCharacterSet).toBe("ISO_IR 192");
+    expect(natural(bytes).SpecificCharacterSet).toEqual(["ISO_IR 192"]);
     const loaded = readTid1500Groups(bytes);
     const read = loaded?.groups.map((one) => {
       const comment = one.children[3];

@@ -688,6 +688,14 @@ def _operator_waiver_unparseable(box: Sandbox) -> None:
 
 
 def _plant_shipped_exception(box: Sandbox) -> None:
+    # F-330 moved dcmjs to dev-only, so it is no longer in the published
+    # runtime closure. The probe makes it reachable from Core again, which
+    # is the state the refusal names, and then appends the exception row
+    # the guard must refuse.
+    box.substitute(
+        "packages/core/package.json",
+        '"dependencies": {},',
+        '"dependencies": {\n    "dcmjs": "0.52.2"\n  },')
     lock = json.loads(box.read("package-lock.json"))
     version = ""
     for key, entry in lock.get("packages", {}).items():
@@ -1437,6 +1445,85 @@ def _complete_decode_record(box: Sandbox) -> None:
     }) + "\n")
 
 
+def _healthy_document_package(box: Sandbox, *, document_bytes: int = 1000) -> None:
+    """A document module under the tracked record's raw and gzip ceilings.
+
+    F-330. `--with-size` checks the render, decode, video, mpeg2, volume and
+    document modules in one run, so the mutated box carries the healthy
+    render, decode and video packages too. The mpeg2 and volume packs are
+    seeded by the sandbox itself. The document record in the tree is the
+    real measured one, so a 1000 byte module is inside both ceilings. The
+    probes that judge the record write their own figures beside the planted
+    module.
+    """
+    _healthy_decode_package(box)
+    box.write("crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm",
+              b"\x00" * document_bytes)
+
+
+def _drop_document_wasm(box: Sandbox) -> None:
+    _healthy_document_package(box)
+    box.delete("crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm")
+
+
+def _drop_document_budget(box: Sandbox) -> None:
+    _healthy_document_package(box)
+    box.delete("ci/wasm-document-size.json")
+
+
+def _widen_document_tolerance(box: Sandbox) -> None:
+    _healthy_document_package(box)
+    box.substitute("ci/wasm-document-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _oversize_document_wasm(box: Sandbox) -> None:
+    """A module one byte over the raw ceiling a small record licenses."""
+    import pin_and_size_check as pins
+    _healthy_document_package(box, document_bytes=1051)
+    module = box.path / "crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm"
+    box.write("ci/wasm-document-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": len(gzip.compress(module.read_bytes(), pins.GZIP_LEVEL)),
+        "gzip_level": pins.GZIP_LEVEL,
+    }) + "\n")
+
+
+def _oversize_document_gzip(box: Sandbox) -> None:
+    """A complete record whose gzip ceiling the planted module is over."""
+    import pin_and_size_check as pins
+    _healthy_document_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm"
+    measured = len(gzip.compress(module.read_bytes(), pins.GZIP_LEVEL))
+    box.write("ci/wasm-document-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": measured // 4,
+        "gzip_level": pins.GZIP_LEVEL,
+    }) + "\n")
+
+
+def _drop_document_gzip_figure(box: Sandbox) -> None:
+    """A record that certifies raw bytes and carries no gzip figure."""
+    _healthy_document_package(box)
+    box.write("ci/wasm-document-size.json",
+              '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _mislevel_document_gzip(box: Sandbox) -> None:
+    """A gzip figure measured below level 9."""
+    import pin_and_size_check as pins
+    _healthy_document_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm"
+    box.write("ci/wasm-document-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": len(gzip.compress(module.read_bytes(), 6)),
+        "gzip_level": 6,
+    }) + "\n")
+
+
 def _write_packaged_licences(box: Sandbox, *, omit: str = "") -> None:
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         if name != omit:
@@ -1571,7 +1658,7 @@ def _native_video_snippet(host: str, line: str, expected: str, accepted: str) ->
 
 def _native_video_linux_table_claims_videotoolbox(box: Sandbox) -> None:
     box.substitute("examples/folder-viewer/tests/browser/native-video-hosts.json",
-                   '"linux": "none"', '"linux": "videotoolbox"')
+                   '"linux": "vaapi"', '"linux": "videotoolbox"')
 
 
 def _native_video_one_direction(box: Sandbox) -> None:
@@ -1633,12 +1720,16 @@ def _capability_record(box: Sandbox, tree: str, named_tree: str, native: dict) -
     box.write(f"target/viewer-browser/capability-{tree}.json", json.dumps(body))
 
 
-def _linux_native_record() -> dict:
+def _native_record_for(host: str) -> dict:
+    backend = {"darwin": "videotoolbox", "linux": "vaapi", "win32": "none"}[host]
+    available = backend != "none"
     return {
-        "schema": "ocelli-native-video-record-v1", "host": "linux",
-        "expected": "none", "backend": "none", "registered": False,
-        "primed": None, "state": "unavailable",
-        "reason": "no-backend-declared-for-linux", "profile": "equipped",
+        "schema": "ocelli-native-video-record-v1", "host": host,
+        "expected": backend, "backend": backend, "registered": available,
+        "primed": True if available else None,
+        "state": "available" if available else "unavailable",
+        "reason": None if available else f"no-backend-declared-for-{host}",
+        "profile": "equipped-native" if available else "equipped",
         "binarySha256": "a" * 64, "invocations": ["video/native-scrubber"],
         "cases": ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
                   "video_hevc_main_ts"],
@@ -1647,20 +1738,14 @@ def _linux_native_record() -> dict:
 
 def _capability_record_other_tree(box: Sandbox) -> None:
     tree = _capability_tree(box)
-    _capability_record(box, tree, "0" * 40, _linux_native_record())
+    _capability_record(box, tree, "0" * 40, _native_record_for(sys.platform))
 
 
 def _capability_record_other_host(box: Sandbox) -> None:
     """A record consistent with its own host's row, made on another host."""
     tree = _capability_tree(box)
-    if sys.platform == "linux":
-        native = {**_linux_native_record(), "host": "darwin",
-                  "expected": "videotoolbox", "backend": "videotoolbox",
-                  "registered": True, "primed": True, "state": "available",
-                  "reason": None, "profile": "equipped-native"}
-    else:
-        native = _linux_native_record()
-    _capability_record(box, tree, tree, native)
+    other_host = "linux" if sys.platform == "darwin" else "darwin"
+    _capability_record(box, tree, tree, _native_record_for(other_host))
 
 
 def _capability_host_table_broken(box: Sandbox) -> None:
@@ -1673,7 +1758,7 @@ def _capability_host_table_broken(box: Sandbox) -> None:
 
 def _capability_record_unknown_host(box: Sandbox) -> None:
     tree = _capability_tree(box)
-    _capability_record(box, tree, tree, {**_linux_native_record(), "host": "plan9"})
+    _capability_record(box, tree, tree, {**_native_record_for("win32"), "host": "plan9"})
 
 
 def _check_commit_unavailable(value: str) -> str:
@@ -2537,21 +2622,12 @@ def healthy_capability_record(box: Sandbox) -> None:
     A sprint or release record reads it, and `target/` is ignored, so a fresh
     sandbox never has one. `verify_ledger.py` refuses a record made on
     another host, so this is the healthy record of the host the probe runs
-    on: on darwin VideoToolbox available and nothing unavailable, the
-    trailer a sprint record carried before F-310, and on linux native video
-    unavailable by name. Write it after staging, because it is keyed on the
-    staged tree.
+    on. Darwin reports VideoToolbox, Linux reports VA-API, and a host without
+    a declared backend reports its named unavailable state. Write it after
+    staging, because it is keyed on the staged tree.
     """
     tree = _capability_tree(box)
-    if sys.platform == "darwin":
-        native = {**_linux_native_record(), "host": "darwin",
-                  "expected": "videotoolbox", "backend": "videotoolbox",
-                  "registered": True, "primed": True, "state": "available",
-                  "reason": None, "profile": "equipped-native"}
-    else:
-        native = {**_linux_native_record(), "host": sys.platform,
-                  "reason": f"no-backend-declared-for-{sys.platform}"}
-    _capability_record(box, tree, tree, native)
+    _capability_record(box, tree, tree, _native_record_for(sys.platform))
 
 
 def _ledger_record(box: Sandbox, corpus: str) -> None:
@@ -8597,8 +8673,40 @@ sys.exit(1 if bad else 0)
 """
 
 
+def _seed_advisory_exception(box: Sandbox, *, install_script: bool = False) -> None:
+    """A runtime-reachable package and its matching exception row.
+
+    F-329 removes adm-zip from the workspace lock. These probes seed the
+    matching manifest, locked package and exception in their disposable
+    repository, so they can exercise a valid exception and change only
+    the property each refusal checks.
+    """
+    box.substitute(
+        "packages/core/package.json",
+        '"dependencies": {},',
+        '"dependencies": {\n    "adm-zip": "0.5.17"\n  },')
+    lock = json.loads(box.read("package-lock.json"))
+    lock["packages"]["node_modules/adm-zip"] = {
+        "version": "0.5.17", "hasInstallScript": install_script,
+    }
+    box.write("package-lock.json", json.dumps(lock, indent=2) + "\n")
+    box.append(
+        "ci/advisories.toml",
+        "\n[[exception]]\n"
+        'ecosystem = "npm"\n'
+        'package = "adm-zip"\n'
+        'version = "0.5.17"\n'
+        'advisories = ["GHSA-probe-0000-0000-0000"]\n'
+        'scope = "unreachable"\n'
+        'proof = "packages-consumer-trace"\n'
+        'reason = "probe"\n'
+        'decided = "2026-11-05"\n'
+        'decided_by = "lead, under the operator\'s delegation of 2026-11-05"\n')
+
+
 def _advisory_blank_decided_by(box: Sandbox) -> None:
     """An exception with an empty decider is not a decision."""
+    _seed_advisory_exception(box)
     box.substitute(
         "ci/advisories.toml",
         'decided_by = "lead, under the operator\'s delegation of 2026-11-05"',
@@ -8607,6 +8715,7 @@ def _advisory_blank_decided_by(box: Sandbox) -> None:
 
 def _advisory_scope_dev_only(box: Sandbox) -> None:
     """dev-only is a licence scope. An advisory row may not use it."""
+    _seed_advisory_exception(box)
     box.substitute(
         "ci/advisories.toml",
         'scope = "unreachable"',
@@ -8615,30 +8724,34 @@ def _advisory_scope_dev_only(box: Sandbox) -> None:
 
 def _advisory_scope_padded(box: Sandbox) -> None:
     """A trailing space is a different spelling and is not the scope."""
+    _seed_advisory_exception(box)
     box.substitute(
         "ci/advisories.toml",
         'scope = "unreachable"',
         'scope = "unreachable "')
 
 
-def _package_consumer_snippet(record_entry: bool, *, readme_failed: bool = False) -> str:
+def _package_consumer_snippet(forbidden_trace: bool, *,
+                              readme_failed: bool = False) -> str:
     """`check_consumer` over a synthetic directory, installer and tsc stubbed.
 
-    The refused run writes a trace that records neither dcmjs build. The
-    control writes one that records both. Both are otherwise a healthy
-    consumer, so the only refusal is a missing URL. Deleting the
-    `unreachable_problems` call inside `check_consumer` leaves the refused
-    run with nothing to print. The README case gives the snippet checker a
-    nonzero exit in an otherwise healthy consumer and requires it to survive
-    through the package gate.
+    The refused run writes a trace that resolves the retired dcmjs provider.
+    The control writes one that resolves only an ordinary file. Both are
+    otherwise a healthy consumer, so the only refusal is the forbidden URL.
+    Deleting the `unreachable_problems` call inside `check_consumer` leaves
+    the refused run with nothing to print. The README case gives the snippet
+    checker a nonzero exit in an otherwise healthy consumer and requires it
+    to survive through the package gate.
+
+    The packed Core scan reads a real tiny tarball, so the probe carries a
+    core tarball whose parent names `core` and whose runtime file is clean.
     """
     line = (
         "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.es.js\n"
-        "file:///tmp/consumer/node_modules/dcmjs/build/dcmjs.js\n"
-        if record_entry else
+        if forbidden_trace else
         "file:///tmp/other.js\n")
     return (
-        "import json, sys\n"
+        "import io, json, sys, tarfile\n"
         "from pathlib import Path\n"
         "from subprocess import CompletedProcess\n"
         "sys.path.insert(0, 'scripts')\n"
@@ -8652,9 +8765,6 @@ def _package_consumer_snippet(record_entry: bool, *, readme_failed: bool = False
         "        lock = {'packages': {'node_modules/adm-zip':\n"
         "                {'version': '0.5.17'}}}\n"
         "        (cwd / 'package-lock.json').write_text(json.dumps(lock))\n"
-        "        script = cwd / 'node_modules' / 'dcmjs' / 'build' / 'dcmjs.es.js'\n"
-        "        script.parent.mkdir(parents=True, exist_ok=True)\n"
-        "        script.write_text('export {}\\n')\n"
         "        return CompletedProcess(cmd, 0, '', '')\n"
         "    if cmd[:3] == ['node', '--import', './trace.mjs']:\n"
         f"        (cwd / 'trace-urls.txt').write_text({line!r})\n"
@@ -8667,13 +8777,20 @@ def _package_consumer_snippet(record_entry: bool, *, readme_failed: bool = False
         "p.run = fake_run\n"
         "work = p.ROOT / 'probe-unreachable-work'\n"
         "work.mkdir(parents=True, exist_ok=True)\n"
-        "bad = p.check_consumer(work, [Path('dummy.tgz')])\n"
+        "tarball = work / 'core' / 'core.tgz'\n"
+        "tarball.parent.mkdir(parents=True, exist_ok=True)\n"
+        "with tarfile.open(tarball, 'w') as archive:\n"
+        "    data = b'export const ok = 1;\\n'\n"
+        "    info = tarfile.TarInfo('package/dist/index.js')\n"
+        "    info.size = len(data)\n"
+        "    archive.addfile(info, io.BytesIO(data))\n"
+        "bad = p.check_consumer(work, [tarball])\n"
         "print('\\n'.join(bad))\n"
         "sys.exit(1 if bad else 0)\n"
     )
 
 
-_SMOKE_REQUIRES_DCMJS = """\
+_SMOKE_MISSING_DOCUMENT_CALLS = """\
 import sys
 sys.path.insert(0, 'scripts')
 import package_check as p
@@ -9217,6 +9334,7 @@ sys.exit(1 if bad else 0)
 # Each of those leaves this read at exit 0, because none of them puts the
 # stale refusal in `main()`'s output.
 _MAIN_REFUSES_STALE_ID = """\
+import base64
 import contextlib
 import hashlib
 import io
@@ -9250,6 +9368,8 @@ def names_for(name):
     walk(manifest.get('exports', {}))
     if name == p.CORE_PACKAGE:
         wanted += list(p.CORE_REQUIRED)
+        wanted += [p.DOCUMENT_MODULE_PATH, 'THIRD_PARTY_LICENSES',
+                   'THIRD_PARTY_NOTICES']
     if name == 'wasm':
         wanted += ['dist/ocelli_wasm.js', 'dist/ocelli_wasm_bg.wasm',
                    'dist/decode/ocelli_wasm.js',
@@ -9259,6 +9379,17 @@ def names_for(name):
     return wanted
 
 def fake_tarball_paths(directory):
+    if directory.name == 'core':
+        payload = ('const DOCUMENT_WASM_BASE64 = "'
+                   + base64.b64encode(MODULE).decode() + '";\\n').encode()
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            info = tarfile.TarInfo('package/' + p.DOCUMENT_MODULE_PATH)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        tarball = pathlib.Path('probe-core.tgz')
+        tarball.write_bytes(buffer.getvalue())
+        return tarball, names_for('core')
     if directory.name != 'wasm':
         return pathlib.Path(directory.name + '.tgz'), names_for(directory.name)
     build_id = json.dumps({'version': p.workspace_version(), 'git_sha': '0' * 40,
@@ -9285,6 +9416,10 @@ def fake_run(cmd, cwd):
         return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
     return real_run(cmd, cwd)
 
+pathlib.Path('crates/ocelli-wasm/pkg-document').mkdir(parents=True,
+                                                       exist_ok=True)
+pathlib.Path('crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm'
+             ).write_bytes(MODULE)
 p.run = fake_run
 p.tarball_paths = fake_tarball_paths
 p.check_consumer = lambda work, tarballs: []
@@ -9305,6 +9440,7 @@ sys.exit(1)
 # The control: the same stubs over an HONEST build id, so a pass of the probe
 # above names the stale id and not the stubbing.
 _MAIN_ACCEPTS_HONEST_ID = """\
+import base64
 import contextlib
 import hashlib
 import io
@@ -9340,6 +9476,8 @@ def names_for(name):
     walk(manifest.get('exports', {}))
     if name == p.CORE_PACKAGE:
         wanted += list(p.CORE_REQUIRED)
+        wanted += [p.DOCUMENT_MODULE_PATH, 'THIRD_PARTY_LICENSES',
+                   'THIRD_PARTY_NOTICES']
     if name == 'wasm':
         wanted += ['dist/ocelli_wasm.js', 'dist/ocelli_wasm_bg.wasm',
                    'dist/decode/ocelli_wasm.js',
@@ -9349,6 +9487,17 @@ def names_for(name):
     return wanted
 
 def fake_tarball_paths(directory):
+    if directory.name == 'core':
+        payload = ('const DOCUMENT_WASM_BASE64 = "'
+                   + base64.b64encode(MODULE).decode() + '";\\n').encode()
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            info = tarfile.TarInfo('package/' + p.DOCUMENT_MODULE_PATH)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        tarball = pathlib.Path('probe-core.tgz')
+        tarball.write_bytes(buffer.getvalue())
+        return tarball, names_for('core')
     if directory.name != 'wasm':
         return pathlib.Path(directory.name + '.tgz'), names_for(directory.name)
     build_id = json.dumps({'version': p.workspace_version(), 'git_sha': head,
@@ -9375,6 +9524,10 @@ def fake_run(cmd, cwd):
         return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
     return real_run(cmd, cwd)
 
+pathlib.Path('crates/ocelli-wasm/pkg-document').mkdir(parents=True,
+                                                       exist_ok=True)
+pathlib.Path('crates/ocelli-wasm/pkg-document/ocelli_wasm_bg.wasm'
+             ).write_bytes(MODULE)
 p.run = fake_run
 p.tarball_paths = fake_tarball_paths
 p.check_consumer = lambda work, tarballs: []
@@ -9436,6 +9589,7 @@ sys.exit(1 if bad else 0)
 
 def _advisory_unknown_proof(box: Sandbox) -> None:
     """A proof name the packages gate does not run."""
+    _seed_advisory_exception(box)
     box.substitute(
         "ci/advisories.toml",
         'proof = "packages-consumer-trace"',
@@ -9444,6 +9598,7 @@ def _advisory_unknown_proof(box: Sandbox) -> None:
 
 def _advisory_stale_version(box: Sandbox) -> None:
     """A row for a version the published closure no longer installs."""
+    _seed_advisory_exception(box)
     box.substitute(
         "ci/advisories.toml",
         'version = "0.5.17"',
@@ -9452,15 +9607,12 @@ def _advisory_stale_version(box: Sandbox) -> None:
 
 def _advisory_install_script(box: Sandbox) -> None:
     """An install script runs before any import trace can see it."""
-    box.substitute(
-        "package-lock.json",
-        '"node_modules/adm-zip": {\n      "version": "0.5.17",',
-        '"node_modules/adm-zip": {\n      "version": "0.5.17",\n'
-        '      "hasInstallScript": true,')
+    _seed_advisory_exception(box, install_script=True)
 
 
 def _advisory_shipped_override(box: Sandbox) -> None:
     """A root override of a closure package never reaches a consumer."""
+    _seed_advisory_exception(box)
     box.substitute(
         "package.json",
         '"overrides": {\n    "react": "19.2.8",',
@@ -9469,6 +9621,7 @@ def _advisory_shipped_override(box: Sandbox) -> None:
 
 def _advisory_nested_override(box: Sandbox) -> None:
     """The same refusal one object deeper, under the parent package name."""
+    _seed_advisory_exception(box)
     box.substitute(
         "package.json",
         '"overrides": {\n    "react": "19.2.8",',
@@ -11380,7 +11533,12 @@ GUARDS: tuple[Guard, ...] = (
                 "recorded cause, a decode size "
                 "record whose tolerance is not the shared 5 percent, and a "
                 "decode binding file that drops a panic export or names the "
-                "canvas, and, for F-241's third module, a video module over "
+                "canvas. For F-330's document module: a module over its "
+                "recorded raw or gzip ceiling, a record without a gzip "
+                "figure or measured below compression level 9, a record "
+                "whose tolerance is not the shared 5 percent, an absent "
+                "record, and an accept with no recorded cause. For F-241's "
+                "third module, a video module over "
                 "its recorded ceiling, a video size record whose tolerance "
                 "is not the shared 5 percent, a video size record whose "
                 "stored ceiling_bytes disagrees with its own bytes and "
@@ -11973,7 +12131,7 @@ GUARDS: tuple[Guard, ...] = (
             Probe("pins.decode-accept-cause-absent", None,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--accept-decode-size"),
-                  "requires --cause",
+                  "require --cause",
                   control=script("python3", "scripts/pin_and_size_check.py",
                                  "--accept-decode-size", "--cause",
                                  "a probe cause"),
@@ -11985,6 +12143,57 @@ GUARDS: tuple[Guard, ...] = (
                        "same accept with a cause over a stale record, which "
                        "is a legitimate accept, so the probe proves the "
                        "refusal discriminates on the flag alone."),
+            Probe("pins.document-budget-absent", _drop_document_budget,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-document-size.json is absent",
+                  note="F-330. A missing document record is a failure. The "
+                       "check does not write one, and the record's only "
+                       "writer is --accept-document-size."),
+            Probe("pins.document-tolerance", _widen_document_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "document size tolerance",
+                  note="F-330. The document record uses the same 5 percent "
+                       "as the other modules. Raising it in that file alone "
+                       "is a tolerance change."),
+            Probe("pins.document-module-absent", _drop_document_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "no .wasm found",
+                  note="F-330. A missing document build is a failure, and "
+                       "the refusal names the build command."),
+            Probe("pins.document-size-ceiling", _oversize_document_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "byte ceiling",
+                  note="F-330. The raw ceiling is the recorded bytes times "
+                       "1 + TOLERANCE. The planted module is one byte over a "
+                       "small record's ceiling, and the record's gzip figure "
+                       "is measured from that module so the raw refusal is "
+                       "the only one."),
+            Probe("pins.document-gzip-ceiling", _oversize_document_gzip,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "bytes gzip at level",
+                  note="F-330. The gzip ceiling is the recorded gzip times "
+                       "1 + TOLERANCE. The raw bytes stay at the planted "
+                       "module's own size, so the gzip refusal is the only "
+                       "one."),
+            Probe("pins.document-gzip-absent", _drop_document_gzip_figure,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "carries no gzip figure",
+                  note="F-330. An unmeasured figure is never invented, so a "
+                       "record without the gzip field is refused. Its raw "
+                       "bytes are the planted module's own."),
+            Probe("pins.document-gzip-level", _mislevel_document_gzip,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "gzip level is 6, not 9",
+                  note="F-330. The level is part of the measurement, so a "
+                       "figure taken below level 9 is refused. The probe "
+                       "measures the planted module at level 6."),
         ),
     ),
 
@@ -12073,7 +12282,10 @@ GUARDS: tuple[Guard, ...] = (
                 "renderer or the viewport, a decode-worker feature set that "
                 "is not exactly F-202's ocelli-dicom, ocelli-codec, "
                 "ocelli-pixel and ocelli-codec/image, a decode graph that "
-                "names a package outside its pinned set, a feature that "
+                "names a package outside its pinned set, a document-worker "
+                "feature set that is not exactly ocelli-dicom, serde and "
+                "serde_json, a document graph that names a package outside "
+                "the parser-only allowed set, a feature that "
                 "names a worker feature from outside its route, a "
                 "render-worker feature set that is not exactly "
                 "ocelli-render, ocelli-viewport and wgpu, a video-worker "
@@ -12193,6 +12405,36 @@ GUARDS: tuple[Guard, ...] = (
                      "unit test: a manifest that loses the mpeg2-worker "
                      "feature entirely is refused by name here, beside the "
                      "widened set the sibling probe drives."),
+            Probe(
+                "decode-graph.document-worker-exact-set", None,
+                python_snippet(
+                    "decode_graph_check.check_features, document extra edge",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['document-worker'] = "
+                    "['dep:ocelli-dicom', 'dep:serde', 'dep:serde_json', "
+                    "'dep:ocelli-pixel']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "document-worker must enable exactly the document codec "
+                "edges ocelli-dicom, serde and serde_json, and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-330. The document module is the parser and the "
+                     "content-tree types, so it may name ocelli-dicom, serde "
+                     "and serde_json and no codec, pixel or renderer edge. "
+                     "The mutation adds the pixel edge, which is the decode "
+                     "route's, and the control is the manifest in the tree."),
             Probe(
                 "decode-graph.volume-worker-exact-set", None,
                 python_snippet(
@@ -14940,7 +15182,7 @@ GUARDS: tuple[Guard, ...] = (
                   _native_video_linux_table_claims_videotoolbox,
                   script(*_native_video_snippet(
                       "linux", _MAC_CAPABILITY_LINE,
-                      "host linux declares no native video backend, the viewer reports videotoolbox",
+                      "host linux requires the vaapi native video backend, the viewer reports videotoolbox",
                       "native video accepted a Linux viewer claiming VideoToolbox")),
                   "native video accepted a Linux viewer claiming VideoToolbox",
                   level=1,
@@ -16583,6 +16825,25 @@ GUARDS: tuple[Guard, ...] = (
         ),
     ),
     Guard(
+        id="document-wasm",
+        file="scripts/document_wasm.mjs",
+        gate="wasm",
+        spec="F-330 and `docs/lld/build-targets.md`",
+        refuses="A transformed wasm-bindgen glue that still names "
+                "`import.meta.url`, because the generated module embeds its "
+                "bytes and a bundler must not try to resolve an asset, and "
+                "an absent `pkg-document` module, because the generator has "
+                "nothing to embed.",
+        claims=("*",),
+        covered_by=(
+            "`bin/ocelli.sh wasm-document` and `scripts/document_wasm.mjs` "
+            "run in the `wasm` gate on every build, so a glue that still "
+            "names `import.meta.url` or an absent module fails the build "
+            "itself. The generated file is gitignored, so a clean checkout "
+            "always builds it before tests or packing.",
+        ),
+    ),
+    Guard(
         id="packages",
         file="scripts/package_check.py",
         gate="packages",
@@ -16594,10 +16855,15 @@ GUARDS: tuple[Guard, ...] = (
                 "consumer that cannot import or type-check what was "
                 "published, and an unreachable package the consumer resolves "
                 "at another version, loads during the smoke import, or names "
-                "from another package's file. A resolve trace that does not "
-                "record the dcmjs ES entry is refused as well. A tarball that "
-                "carries a wasm file without THIRD_PARTY_LICENSES or "
-                "THIRD_PARTY_NOTICES is refused. The @ocelli/wasm tarball is "
+                "from another package's file. A resolve trace that reaches "
+                "dcmjs or adm-zip is refused. A packed Core that declares "
+                "either package at runtime, whose embedded document module "
+                "is not the release build, or that lacks "
+                "THIRD_PARTY_LICENSES or THIRD_PARTY_NOTICES is refused. The "
+                "smoke calls all eleven public document operations. A "
+                "tarball that carries a wasm file without "
+                "THIRD_PARTY_LICENSES or THIRD_PARTY_NOTICES is refused. The "
+                "@ocelli/wasm tarball is "
                 "refused without both modules and their glue, and refused "
                 "when its build id is absent, names another git SHA than "
                 "this HEAD, does not name this index, records unstaged "
@@ -16795,45 +17061,44 @@ GUARDS: tuple[Guard, ...] = (
             Probe(
                 "packages.unreachable-trace", None,
                 python_snippet(
-                    "package_check.check_consumer, trace misses dcmjs",
-                    _package_consumer_snippet(False)),
-                "does not record dcmjs/build/dcmjs.es.js",
+                    "package_check.check_consumer, trace reaches dcmjs",
+                    _package_consumer_snippet(True)),
+                "reaches the retired runtime dependency",
                 level=1,
                 control=python_snippet(
-                    "package_check.check_consumer, trace records dcmjs",
-                    _package_consumer_snippet(True)),
-                note="A synthetic consumer whose trace does not record the "
-                     "dcmjs ES entry or the CommonJS build the smoke run "
-                     "must load. The installer and the typecheck are stubbed. "
-                     "The call is check_consumer, so deleting "
+                    "package_check.check_consumer, trace is clean",
+                    _package_consumer_snippet(False)),
+                note="A synthetic consumer whose trace resolves the retired "
+                     "dcmjs provider. The installer and the typecheck are "
+                     "stubbed. The call is check_consumer, so deleting "
                      "unreachable_problems from it turns this probe red."),
             Probe(
                 "packages.readme-examples", None,
                 python_snippet(
                     "package_check.check_consumer, rejected README snippet",
-                    _package_consumer_snippet(True, readme_failed=True)),
+                    _package_consumer_snippet(False, readme_failed=True)),
                 "the packed core README JavaScript examples fail",
                 level=1,
                 control=python_snippet(
                     "package_check.check_consumer, accepted README snippets",
-                    _package_consumer_snippet(True)),
+                    _package_consumer_snippet(False)),
                 note="The snippet check refuses an otherwise healthy package "
                      "consumer. The real packages gate reads the installed "
                      "README, and the browser proof runs its code outside "
                      "the workspace."),
             Probe(
-                "packages.smoke-requires-dcmjs", None,
+                "packages.smoke-document-calls", None,
                 python_snippet(
-                    "package_check.smoke_wiring_problems, no require",
-                    _SMOKE_REQUIRES_DCMJS),
-                "does not require dcmjs",
+                    "package_check.smoke_wiring_problems, missing document call",
+                    _SMOKE_MISSING_DOCUMENT_CALLS),
+                "does not call writeTid1500",
                 level=1,
                 control=python_snippet(
                     "package_check.smoke_wiring_problems, healthy",
                     _SMOKE_WIRING_HEALTHY),
-                note="The control reads the real smoke text. Removing "
-                     "createRequire(import.meta.url)(\"dcmjs\") from it "
-                     "leaves this control failing."),
+                note="The control reads the real smoke text. Removing any "
+                     "of the eleven document calls leaves this control "
+                     "failing."),
             Probe(
                 "packages.hook-register-hooks", None,
                 python_snippet(
@@ -16856,7 +17121,8 @@ GUARDS: tuple[Guard, ...] = (
                     "m = {'name': '@ocelli/core', 'version': '0.1.0'}\n"
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE',\n"
-                    "         'dist/ocelli_wasm_bg.wasm']\n"
+                    "         'dist/ocelli_wasm_bg.wasm',\n"
+                    "         'dist/generated/document-wasm.js']\n"
                     "names += list(p.CORE_REQUIRED)\n"
                     "bad = p.check_tarball('core', m, names)\n"
                     "print('\\n'.join(bad))\n"
@@ -16875,6 +17141,7 @@ GUARDS: tuple[Guard, ...] = (
                     "names = ['package.json', 'README.md', 'LICENSE-MIT',\n"
                     "         'LICENSE-APACHE', 'NOTICE',\n"
                     "         'dist/ocelli_wasm_bg.wasm',\n"
+                    "         'dist/generated/document-wasm.js',\n"
                     "         'THIRD_PARTY_LICENSES', 'THIRD_PARTY_NOTICES']\n"
                     "names += list(p.CORE_REQUIRED)\n"
                     "bad = p.check_tarball('core', m, names)\n"
@@ -17274,7 +17541,8 @@ GUARDS: tuple[Guard, ...] = (
                      "a step later in the paragraph. The exemption holds "
                      "only in the phrase's own position."),
         ),
-        covered_by=("scripts/tests/test_release_wasm.py",),
+        covered_by=("scripts/tests/test_release_wasm.py",
+                    "scripts/tests/test_package_check_evidence.py"),
         limit="F-308's post-publication controls run in the standing "
               "suite: unrelated npm failures, tag absence or wrong target, "
               "missing tagged manifest, registry download failure, and "
@@ -17289,9 +17557,9 @@ GUARDS: tuple[Guard, ...] = (
               "`packages.unreachable-trace` calls `check_consumer` on a "
               "synthetic directory with the installer and the typecheck "
               "stubbed, so removing that call turns the probe red. "
-              "`packages.smoke-requires-dcmjs` and "
+              "`packages.smoke-document-calls` and "
               "`packages.hook-register-hooks` read the real smoke text and "
-              "the real hook, so removing the dcmjs require or registerHooks "
+              "the real hook, so removing a document call or registerHooks "
               "turns those probes red. `packages.test-file-in-tarball` calls "
               "check_tarball for core and for react on the four test paths, "
               "and its control is the healthy list. "
@@ -17554,6 +17822,21 @@ GUARDS: tuple[Guard, ...] = (
               "becomes the run-failure refusal here. The refusal of a guide "
               "citing no anchor once the worked example exists is driven by "
               "the unit suite, since the sandbox has no example file.",
+    ),
+    Guard(
+        id="advisories.audit-lock-evidence",
+        file="scripts/audit_locks.py",
+        gate="advisories",
+        spec="F-329 AC1 and AC6, `.claude/plans/F-329-design.md`",
+        refuses="Incomplete or inconsistent dependency reports, source-lock "
+                "drift, and consumer tarballs that fail their locked identity.",
+        claims=("*",),
+        covered_by=("scripts/tests/test_audit_locks.py "
+                    "(run by the advisories gate)",),
+        limit="The unit suite exercises report shape, nonzero outcomes, tracked "
+              "lock identity and local tarball provenance without contacting "
+              "advisory services. Live full coverage requires a separately "
+              "installed tarball consumer and a current RustSec snapshot.",
     ),
     Guard(
         id="advisories",

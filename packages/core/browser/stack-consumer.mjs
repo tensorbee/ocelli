@@ -9,7 +9,8 @@
 // drawn pixels are checked two ways and kept apart:
 //
 // - Independent. Sampled canvas pixels equal values computed here from the
-//   file, read by the consumer's own dcmjs, through HLD 18.1's modality
+//   file, read by this repository's development dcmjs oracle outside the
+//   packed consumer, through HLD 18.1's modality
 //   transform, PS3.3 C.11.2.1.2's LINEAR window, the cornerstone3D 1024-wide
 //   ramp grey LINEAR draws through for parity (`crates/ocelli-render/src/
 //   colour.rs:453-460`, restated here, not called), and the mapping of
@@ -154,7 +155,7 @@ function pixelForTexel(i, j, image) {
 }
 
 // ---------------------------------------------------------------------------
-// The file, read by the consumer's own dcmjs.
+// The file, read by the repository's development dcmjs oracle.
 
 function first(value) {
   return Array.isArray(value) ? value[0] : value;
@@ -927,6 +928,18 @@ async function run(consumer) {
     assert(real.startsWith(consumer + sep), `AC2: @ocelli/${name} resolves to ${real}`);
   }
 
+  // AC5. The packed Core carries no runtime dcmjs or adm-zip, so a clean
+  // consumer installs neither. The oracle above is this repository's
+  // development dependency and is resolved outside the app.
+  const packedCore = JSON.parse(readFileSync(join(app, "node_modules/@ocelli/core/package.json"), "utf8"));
+  assert.deepEqual(packedCore.dependencies ?? {}, {}, "AC5: the packed Core declares a runtime dependency");
+  const consumerLock = JSON.parse(readFileSync(join(app, "package-lock.json"), "utf8"));
+  for (const name of ["dcmjs", "adm-zip"]) {
+    assert(!existsSync(join(app, "node_modules", name)), `AC5: the consumer installed ${name}`);
+    const resolved = Object.keys(consumerLock.packages ?? {}).filter((path) => path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`));
+    assert.deepEqual(resolved, [], `AC5: the consumer lock resolves ${name}`);
+  }
+
   // AC3.
   const pins = { ...manifest.dependencies, ...manifest.devDependencies };
   for (const [name, wanted] of Object.entries(pins)) {
@@ -976,6 +989,8 @@ async function run(consumer) {
   const ids = await viteBuild(app);
   const outside = outsideConsumer(ids, consumer);
   assert.deepEqual(outside, [], "AC2: the build resolved modules from outside the consumer");
+  const retired = [...ids].filter((id) => /\/(?:dcmjs|adm-zip)\//u.test(id));
+  assert.deepEqual(retired, [], "AC5: the consumer build resolved dcmjs or adm-zip");
   assert([...ids].some((id) => id.endsWith("stack-decode.worker.js")), "AC2: the recorder saw no worker module");
   console.log(
     `AC2: all ${ids.size} module ids the build resolved, worker bundles included, are files whose real path is inside the consumer, or one of ${VIRTUAL_IDS.length} named Vite virtual ids`,
@@ -997,7 +1012,10 @@ async function run(consumer) {
   const host = await listen(hostHandler({ dist, vendor, files, log, slow }), { "Content-Security-Policy": policy });
   const require = createRequire(join(root, "tools/bench/package.json"));
   const { chromium } = require("playwright");
-  const dcmjs = createRequire(join(app, "package.json"))("dcmjs");
+  // The independent oracle is the repository's own development dependency,
+  // resolved outside the packed consumer. Requiring it from the app would
+  // make the proof depend on the dependency the packed Core retired.
+  const dcmjs = createRequire(join(root, "packages/core/package.json"))("dcmjs");
   dcmjs.log?.setLevel?.("error");
   const browser = await chromium.launch({ args: ["--force-color-profile=srgb"] });
   try {

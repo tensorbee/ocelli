@@ -1206,6 +1206,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   }
   await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "solid");
   assert.match(await notice.textContent(), /Opaque 3D surface/u);
+  assert.equal(await page.locator(".cell.active .mpr-ray-depth-field").isVisible(), false);
   await page.waitForFunction((minWidth) => {
     const box = viewports[activeCell]?.mprSeg?.box;
     return box?.[0] > minWidth && box[1] > 500;

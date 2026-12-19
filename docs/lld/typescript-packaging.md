@@ -1,7 +1,7 @@
 # TypeScript packaging
 
-**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202, F-294, F-300, F-301, F-304, F-299, F-325, F-330, F-329
+**Last updated:** 2026-12-19
 
 What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves it.
 
@@ -9,7 +9,7 @@ What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves
 
 | Package | What it is | Runtime dependencies |
 |---------|-----------|---------------------|
-| `@ocelli/core` | The TypeScript shell of HLD section 10 | `dcmjs` at `0.52.2`, peer `@ocelli/wasm` at an exact version |
+| `@ocelli/core` | The TypeScript shell of HLD section 10, with the generated Rust document codec embedded | none, peer `@ocelli/wasm` at an exact version |
 | `@ocelli/wasm` | The module built from `crates/ocelli-wasm`, both halves | none |
 | `@ocelli/react` | The React binding | `@ocelli/core` at an exact version |
 
@@ -136,9 +136,10 @@ message names, `"f32"` or `"u16"`.
 
 `packages/core/tsconfig.test.json` and `packages/react/tsconfig.test.json`
 include only the test sources. The core test project also includes
-`src/node-test-modules.d.ts` and `src/dcmjs.d.ts`. Test files import `dcmjs`
-directly, and that ambient module declaration does not cross a project
-reference. Each references its library project, and the
+`src/node-test-modules.d.ts` and `src/dcmjs.d.ts`. The legacy
+interoperability tests import `dcmjs` 1.1.1 as a development dependency.
+That version does not resolve `adm-zip`,
+and that ambient module declaration does not cross a project reference. Each references its library project, and the
 react test project also references `packages/core`. The react test project
 sets `jsx` to `react-jsx`, because it extends the base config and the base
 does not set it. The root `tsconfig.json` references both test projects, so
@@ -250,11 +251,13 @@ buffer and never builds a view over linear memory.
 
 ## There is no bundler, and that is a decision rather than an omission
 
-`@ocelli/core` depends on `dcmjs` at `0.52.2` and emits ESM with
-declarations through `tsc --build`. A bundler is not part of this
-pipeline. The consumer resolves `dcmjs`. `AGENTS.md`'s structural test
-asks whether a construct reduces the cases a reader must consider or increases
-the places they must look, and a rollup config increases them.
+`@ocelli/core` emits ESM with declarations through `tsc --build` and
+embeds its document codec as a generated WebAssembly module, so a consumer
+resolves nothing beyond the peer `@ocelli/wasm`. Its `prepack` runs the
+build, so a tarball never carries a dist that is older than its source.
+A bundler is not part of this pipeline. `AGENTS.md`'s structural test asks whether a construct
+reduces the cases a reader must consider or increases the places they must
+look, and a rollup config increases them.
 
 The story's title says "bundling", and what it actually needs from that word is
 that **a consumer's resolver handles the published tarball**. That is a
@@ -328,12 +331,14 @@ consumer receives, and every check here is about the second thing.
 |-----------|----------------------|
 | Every path `main`, `types` and each `exports` condition names is inside the tarball | The package installs cleanly and fails at the consumer's first import. npm does not check this |
 | `README.md`, `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` are inside the tarball | A manifest saying `MIT OR Apache-2.0` with no licence text is a claim rather than a grant. `NOTICE` names the holder |
+| The packed Core carries `THIRD_PARTY_LICENSES` and `THIRD_PARTY_NOTICES`, and `dist/generated/document-wasm.js` decodes to exactly the release `pkg-document` bytes | A tarball that embeds compiled Rust dependencies without their notices, or a stale generated file that is not the module its source builds |
+| The document module's raw and gzip measurements match `ci/wasm-document-size.json` within its tolerance | An embedded module that grew past its separate recorded budget, or a record that was never measured |
 | No `src/`, no `node_modules/`, no `.tsbuildinfo` | Bytes a consumer downloads and never uses. `.tsbuildinfo` additionally embeds absolute paths from the build machine |
 | No packed path whose basename contains `.test.` or `.spec.`, and no `__tests__` segment | A published tarball that ships a compiled test. The library projects exclude tests, and this refusal is the backstop |
 | The npm version equals the Rust workspace version | `docs/RELEASE.md` says the crates and the packages version together and that a skew is not supported |
 | `@ocelli/react` depends on the exact version `@ocelli/core` publishes | A range resolves to whatever the registry happens to have |
 | A project **outside the workspace** installs the real tarballs, imports under `node`, and type-checks under both `bundler` and `node16` | The one that matters. See below |
-| The consumer resolves each unreachable exception at its recorded version. The smoke run imports `@ocelli/core` and requires `dcmjs` under `module.registerHooks`, so both the ESM build and the CommonJS build are resolved. The trace must record `node_modules/dcmjs/build/dcmjs.es.js` and `node_modules/dcmjs/build/dcmjs.js` and must not record a URL under the excepted package. Every other installed `.js`, `.mjs` or `.cjs` file is scanned for the package name as a module specifier in single quotes, double quotes or backticks, including a subpath, a relative `./node_modules/<name>` path, and a relative `../` or `../../` path whose next segment is the package name | An exception that describes this repository's lock rather than the consumer's, a hook that records nothing, or a published file that names the package as a specifier |
+| The packed Core declares no `dcmjs` or `adm-zip` runtime dependency and no packed runtime file names either. The smoke run imports `@ocelli/core` under `module.registerHooks` and calls all eleven public document operations, so the embedded document module is instantiated and exercised from the tarball. The trace must not record a URL under either retired package. Every installed `.js`, `.mjs` or `.cjs` file is scanned for either name as a module specifier in single quotes, double quotes or backticks, including a subpath, a relative `./node_modules/<name>` path, and a relative `../` or `../../` path whose next segment is the package name | A tarball that still resolves the retired provider, a generated file that hides a specifier, a document codec that only imports, or a published file that names either package as a specifier |
 
 The packages gate reads the JavaScript examples from the installed Core
 README. It parses the same application and worker files and resolves their
@@ -416,35 +421,49 @@ outside the tree, and imported from there.
 and not the other.** `bundler` is what a Vite or webpack consumer uses.
 `node16` is what a plain `tsc` consumer uses and it is the stricter of the two.
 
+### Retaining a consumer for dependency audits
+
+`scripts/package_check.py --consumer-evidence <directory>` retains the
+three tarballs, external installation and its lock after a successful
+package check. The receipt names the staged Git tree, consumer lock
+hash and each installed tarball's version and SHA-512 digest. The
+[full dependency audit](guards.md#full-dependency-audit-evidence)
+checks the receipt before using that installation.
+
 ### Why no override is used
 
 npm's documentation says "Overrides are only considered in the root
 `package.json` file for a project." An override written in this repository
 changes only this repository's lockfile. A consumer of `@ocelli/core` resolves
-dependencies from their own root `package.json`. The recorded answer is a
-check that no shipped file loads `adm-zip` on the paths this gate runs.
-`gate packages` checks that on every run.
+dependencies from their own root `package.json`. F-330 removed the runtime
+dependency that made an override necessary, so the recorded answer is a
+check that the published graph contains neither `dcmjs` nor `adm-zip` and
+that no shipped file loads either one. `gate packages` checks that on every
+run.
 
-The check has three parts. The consumer lock must resolve the excepted
-package at the recorded version. The smoke script imports `@ocelli/core` and
-calls `createRequire(import.meta.url)("dcmjs")` under node's
-`module.registerHooks` resolve hook, which records ESM and CommonJS
-resolutions on the main thread. `module.register` does not see a `require`
-from `createRequire`, which is why the hook is `registerHooks`. The trace
-must contain the resolved `dcmjs/build/dcmjs.es.js` URL and the resolved
-`dcmjs/build/dcmjs.js` URL and must not contain a URL under the excepted
+The check has four parts. `check_manifest` refuses `dcmjs` or `adm-zip` in
+the packed Core's `dependencies`, `optionalDependencies` and
+`peerDependencies`. `packed_specifier_problems` reads the tarball's own
+runtime files, so a generated file or a stale build cannot hide a specifier
+behind the workspace path mapping. The smoke script imports `@ocelli/core`
+under node's `module.registerHooks` resolve hook, calls all eleven public
+document operations, and then loads the module package. `module.register`
+does not see a `require` made through `createRequire`, which is why the hook
+is `registerHooks`. The trace must not contain a URL under either retired
 package. An empty or absent trace is a refusal. Every other installed script
-is scanned for that package name as a quoted module specifier, in any of the
-three quote styles, with or without a subpath, including a relative `../` or
+is scanned for either name as a quoted module specifier, in any of the three
+quote styles, with or without a subpath, including a relative `../` or
 `../../` path. A load whose specifier is built at run time in code the smoke
 run does not execute on its main thread (for example a Worker or a child
-process, or a function the import never calls) is outside the check. The
-root `package.json` has no `engines` field. CI pins node 24, and
-`registerHooks` is the node 24 API this check uses. The packages gate also
-runs `scripts/tests/test_unreachable_injections.py` after that check.
+process, or a function the import never calls) is outside the trace, which is
+why the static scan is kept. The root `package.json` has no `engines` field.
+CI pins node 24, and `registerHooks` is the node 24 API this check uses. The
+packages gate also runs `scripts/tests/test_unreachable_injections.py` after
+that check.
 
-A consumer's own npm audit also lists `@ocelli/core` and `@ocelli/react` as
-high, because they depend on dcmjs.
+The published closure contains neither package. The separate oracle
+dependency graph still resolves patched `adm-zip` through its pinned
+reference reader and is included in the full audit.
 
 ## `npm publish --dry-run`
 
@@ -552,7 +571,7 @@ package through Playwright routes on the invented origins
 `http://ocelli.test` and `http://dicomweb.test`, so they bind no
 port, and they measure the strict header, each directive's minimality, the
 worker-src fallback, where the worker's policy comes from, the blob control
-and its positive half, the dcmjs document paths, a cross-origin DICOMweb
+and its positive half, the embedded document codec paths, a cross-origin DICOMweb
 instance from `corpus/data/syntax`, and F-202's decode-in-worker case: the
 case's own minimal page, the probe-owned worker script
 `probe-decode-worker.mjs`, and the built core leaf module and decode module

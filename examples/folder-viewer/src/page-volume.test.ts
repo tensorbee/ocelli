@@ -419,6 +419,31 @@ describe("F255 3D volume presentation", () => {
     expect(returned).toBe(1);
     expect(replies).toEqual([refused]);
   });
+
+  it("restores the drawn Depth when a newer input was queued before that draw was accepted", () => {
+    const camera = { azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 1 };
+    const vp = {
+      cell: 0, mprMode: "ray", mprGeneration: 3, mprSendSeq: 0, mprResidency: 7,
+      mprRayControls: { ...camera, depth: 0.25 }, mprShownSnap: null, mprPlaneDirty: false,
+    };
+    const replies: Array<(reply: unknown) => void> = [];
+    const p = page(["volumeSendRay", "volumeRayReply", "volumeRefusalRestore", "volumeRayControls"], {
+      volumeNextId: 1, volumeViewportSeries: () => 1,
+      volumeSend: (_message: unknown, _transfer: unknown, reply: (value: unknown) => void) => replies.push(reply),
+      volumeLayout: vi.fn(), syncStage: vi.fn(), paintEdges: vi.fn(), paintOverlays: vi.fn(),
+      volumeRefuseSentence: vi.fn(),
+    });
+
+    p.call("volumeSendRay", vp);
+    vp.mprRayControls = { ...camera, depth: 0.75 };
+    vp.mprPlaneDirty = true;
+    replies[0]!({ ...camera, ok: true, kind: "rayFacts", residencyId: 7, residentBricks: 1, totalBricks: 1 });
+
+    vp.mprPlaneDirty = false;
+    p.call("volumeSendRay", vp);
+    replies[1]!({ ok: false, name: "ray-capacity", residencyId: 7 });
+    expect(vp.mprRayControls).toEqual({ ...camera, depth: 0.25 });
+  });
 });
 
 describe("F120 ray level readout", () => {
@@ -426,13 +451,13 @@ describe("F120 ray level readout", () => {
     return page(["VOLUME_RAY_LOD_UNAVAILABLE", "volumeRayLodText"]);
   }
 
-  it("names the selected level and the level 0 bricks the ray binds", () => {
+  it("names the selected level and the bricks the ray binds at it", () => {
     const facts = {
       residentBricks: 4, totalBricks: 9,
       lod: { state: "available", level: 2, visibleBricks: 3, totalBricks: 4 },
     };
     expect(readout().call("volumeRayLodText", facts)).toBe(
-      "Level 2 selected, 3 of 4 bricks in view. Drawing level 0, 4 of 9 bricks bound.",
+      "Level 2 selected, 3 of 4 bricks in view. Drawing level 2, 4 of 9 bricks bound.",
     );
   });
 
@@ -466,10 +491,10 @@ describe("F120 ray level readout", () => {
     p.call("volumeRefuseSentence", { ok: false, name: "ray-capacity", lod: { state: "pyramid-budget" } });
     p.call("volumeRefuseSentence", { ok: false, name: "ray-camera" });
     expect(sentences).toEqual([
-      "The volume route refused: ray-capacity. More level 0 bricks are in view than the GPU can bind, so the previous 3D view stays. " +
-        "Level 3 is selected for this view and is not drawn yet.",
-      "The volume route refused: ray-capacity. Even at zoom 8, more level 0 bricks are in view than the GPU can bind. " +
-        "Level 3 is selected for this view and is not drawn yet.",
+      "The volume route refused: ray-capacity. More level 3 bricks are in view than the GPU can bind, so the previous 3D view stays. " +
+        "Level 3 is selected for this view and cannot be drawn.",
+      "The volume route refused: ray-capacity. Even at zoom 8, more level 3 bricks are in view than the GPU can bind. " +
+        "Level 3 is selected for this view and cannot be drawn.",
       "The volume route refused: ray-capacity.",
       "The volume route refused: ray-camera.",
     ]);
@@ -1924,12 +1949,13 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "volumeClearRemoteCohorts", "volumeRemoteCohorts", "mprCell", "clearCursor", "cursorPending", "cursorState",
+      ["volumeTrap", "volumeRayControls", "volumeClearRemoteCohorts", "volumeRemoteCohorts", "mprCell", "clearCursor", "cursorPending", "cursorState",
         "volumeCursorQueued", "cursorFlight",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         volumeWorker: { terminate: () => undefined } as unknown,
         volumeSpawn: 2,
+        drag: null,
         viewports: [] as Array<Record<string, unknown>>,
         volumeSentence: () => undefined,
         volumePrepareCell: () => { prepared += 1; },
@@ -1955,7 +1981,13 @@ describe("F203 slice D page halves", () => {
       },
     };
     const stack = { mprMode: null, dom: { mprWrap: null, fault: { hidden: true, textContent: "" } } };
-    (p.context.viewports as Array<unknown>).push(shown, hidden, stack);
+    const camera = { azimuthDeg: 10, elevationDeg: 5, panXmm: 0, panYmm: 0, zoom: 2 };
+    const ray = {
+      mprMode: "ray", mprRayFacts: camera, mprRayControls: { ...camera, depth: 0.75 },
+      mprShownSnap: { mode: "ray", controls: { ...camera, depth: 0.25 } },
+      dom: { mprWrap: { hidden: false }, fault: { hidden: true, textContent: "" } },
+    };
+    (p.context.viewports as Array<unknown>).push(shown, hidden, stack, ray);
     p.call("volumeTrap");
     expect(prepared).toBe(0);
     expect(p.context.volumeWorker).toBeNull();
@@ -1970,6 +2002,7 @@ describe("F203 slice D page halves", () => {
     expect(shown.dom.mprWrap.hidden).toBe(true);
     expect(hidden.dom.fault.hidden).toBe(false);
     expect(stack.dom.fault.textContent).toBe("");
+    expect(ray.mprRayControls).toEqual({ ...camera, depth: 0.25 });
     // N2, slice 5 review pass 1: the trap's reset clears the drawn-slab
     // state the stack return clears, the same two writes the MPR exit
     // makes, on every MPR cell the trap touches.
@@ -3425,6 +3458,14 @@ describe("F254 settled fusion sources", () => {
       expect(p.call("typingTarget", { target })).toBe(true);
       expect(p.call("typingTarget", { target: { tagName: "INPUT", type } })).toBe(false);
     }
+  });
+
+  it("gives only the named 3D Depth range its keyboard input", () => {
+    const p = page(["typingTarget"]);
+    const range = { tagName: "INPUT", type: "range" };
+    const depth = { ...range, hasAttribute: (name: string) => name === "data-ray-depth" };
+    expect(p.call("typingTarget", { target: depth })).toBe(true);
+    expect(p.call("typingTarget", { target: range })).toBe(false);
   });
 
   it("flushes fusion and the companion ordinary plane in the same frame", () => {

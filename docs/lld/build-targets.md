@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259, F-310, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265, F-260, F-259, F-310, F-325, F-330
+**Last updated:** 2026-12-18
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -73,6 +73,19 @@ When the pkg is PRESENT, the build uses a decoded /@fs specifier during Rollup c
 module does not depend on `ocelli-render`, `ocelli-viewport` or `wgpu`.
 `eslint.config.js` ignores `**/pkg/**` and `**/pkg-decode/**`. Both are
 generated wasm-bindgen glue, and the floor lint walks the tree.
+`bin/ocelli.sh wasm-document` builds the same crate with
+`--no-default-features --features document-worker` into
+`crates/ocelli-wasm/pkg-document/`, also gitignored. The document module
+links `ocelli-dicom` and the bounded Part 10 document codec, with neither
+`ocelli-render` nor `wgpu`. Its measured size is recorded separately in
+`ci/wasm-document-size.json`: 1,014,485 bytes raw and 486,587 bytes gzip at
+compression level 9 on 2026-12-18, with the same 5 percent tolerance. The
+record is written only by `--accept-document-size`. The packed Core embeds
+these exact bytes as base64 in `dist/generated/document-wasm.js`, and the
+package gate decodes them and compares them to the release build. The Core
+tarball carries `THIRD_PARTY_LICENSES` and `THIRD_PARTY_NOTICES`, staged
+from the repository root at prepack time.
+
 `ci/wasm-decode-size.json` records its measured size and is not the render
 budget. The recorded size has re-baselined four times since F-110's 16455-byte
 first measurement: F-202's approved decode-worker edges took it to 2204235
@@ -1218,13 +1231,17 @@ in `crates/ocelli-wasm/Cargo.toml`, which its comment records and
 `scripts/decode_graph_check.py` pins.
 
 The macOS folder viewer links the platform VideoToolbox, CoreMedia,
-CoreVideo and IOSurface frameworks through its local C adapter. The
-generated C ABI is private to that target. The platform adapter has no
-link from the Linux folder viewer or the Wasm package modules.
+CoreVideo and IOSurface frameworks through its local C adapter. The Linux
+folder viewer links libva through a local C adapter that decodes directly
+with VA-API VLD on the render node, with no FFmpeg and no software
+fallback. Each generated C ABI is private to its target. The platform
+adapters have no link from the Wasm package modules, and the Linux adapter
+is compiled only when the libva development files are present, so an
+ordinary Linux build reports `none` rather than failing.
 `ocelli-folder-viewer --native-video-capability` prints which backend the
 binary compiled, whether its adapter registered and whether it decoded the
 priming clip, and exits without a listener. Verification reads that line
-rather than the target name (F-310).
+rather than the target name (F-310, F-311).
 
 **AC27, no software H.264 or HEVC decoder in a shipped graph, recorded
 S49.** Each command is `cargo tree ... -e normal --prefix none --locked`,
@@ -1252,9 +1269,10 @@ WebCodecs and holds the Rust MPEG-2 decoder the source policy permits,
 `jpeg-decoder` and the `jxl` crates are still-image decoders, and
 `web-sys` carries the `VideoDecoder` bindings, which call the browser's
 decoder and contain none. `npm ls --omit=dev --all -w @ocelli/core
---package-lock-only` exits 0 and lists 13 packages, `@ocelli/core`,
-`@ocelli/wasm` and `dcmjs` with dcmjs's ten dependencies, and none decodes
-video. The lock-resolved form is the one recorded because a worktree whose
+--package-lock-only` exits 0 and lists two packages, `@ocelli/core` and
+`@ocelli/wasm`, and none decodes video. F-330 moved `dcmjs` to
+`devDependencies`, so the published runtime closure carries neither it nor
+`adm-zip`. The lock-resolved form is the one recorded because a worktree whose
 `node_modules` is linked from another checkout makes the plain form read
 that other install. The volume module's graph is not listed: it is F-203's
 and enters with that story.

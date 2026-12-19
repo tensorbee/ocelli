@@ -1935,9 +1935,9 @@ function notOfferedProblems(seen) {
 // AC9. The whole-origin invariant: the five allowed keys and nothing else,
 // after every control, a folder open and a DICOMweb open, with a planted
 // path in a known field written out as the value in effect. Before any
-// library load the page's own writes hold no loglevel key, checked in a
-// page whose library import is held off, because dcmjs writes its own level
-// at import and the point here is what the page writes.
+// library load the page's own writes hold only the schema's keys, checked
+// in a page whose library import is held off. The retired dcmjs provider
+// wrote a foreign loglevel key; F-330's embedded codec writes none.
 async function observeWholeOrigin(url, browser, folders, study) {
   const beforeLibrary = await withPage(browser, async (page) => {
     await page.route("**/lib/**", (route) => route.abort());
@@ -1960,7 +1960,6 @@ async function observeWholeOrigin(url, browser, folders, study) {
     await page.waitForFunction(() => Boolean(document.querySelector("#remote-list button")), null, { timeout: 20000 }).catch(() => {});
     return page.evaluate(async () => ({
       keys: Object.keys(document.defaultView.localStorage).sort(),
-      loglevel: document.defaultView.localStorage.getItem("loglevel"),
       session: document.defaultView.sessionStorage.length,
       databases: (await indexedDB.databases()).map((database) => database.name),
       caches: await caches.keys(),
@@ -2055,19 +2054,11 @@ function wholeOriginProblems(seen) {
       break;
     }
   }
-  // The page's own writes are exactly the five allowed keys. The one
-  // foreign key on this tree is `loglevel`, written by dcmjs's own module
-  // top level (its bundled loglevel persists the level at import, seen in
-  // node_modules/dcmjs/build/dcmjs.es.js), which the DICOMweb provider
-  // loads. It is not the page's store, so the sweep allows exactly that one
-  // name, and its value must be one of loglevel's own level names.
-  const LOGLEVEL_LEVELS = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "SILENT"];
+  // The page's own writes are exactly the five allowed keys. F-330 removed
+  // the retired dcmjs provider, so no foreign loglevel key remains.
   const extra = swept.keys.filter((key) => !ALLOWED_KEYS.includes(key));
-  if (JSON.stringify(extra) !== JSON.stringify(["loglevel"])) {
-    problems.push(`the origin holds ${JSON.stringify(swept.keys)}, not the five allowed keys plus only dcmjs's loglevel`);
-  }
-  if (!LOGLEVEL_LEVELS.includes(swept.loglevel)) {
-    problems.push(`dcmjs's loglevel holds ${JSON.stringify(swept.loglevel)}, not one of ${JSON.stringify(LOGLEVEL_LEVELS)}`);
+  if (extra.length !== 0) {
+    problems.push(`the origin holds ${JSON.stringify(swept.keys)}, not only the five allowed keys`);
   }
   for (const key of ALLOWED_KEYS) {
     if (!swept.keys.includes(key)) problems.push(`the origin does not hold ${key} after the interaction pass`);
@@ -2271,7 +2262,7 @@ async function main() {
 
     const whole = await observeWholeOrigin(origin, browser, folders, study);
     problems.push(...wholeOriginProblems(whole));
-    console.log("AC9: the origin holds only the five allowed keys beside dcmjs's loglevel, and the page writes no loglevel of its own");
+    console.log("AC9: the origin holds only the five allowed keys and no foreign loglevel key");
 
     await verifyTheme(origin, browser, folders);
     console.log("The Light/Dark switch preserves the image, persists per origin and refreshes other tabs");

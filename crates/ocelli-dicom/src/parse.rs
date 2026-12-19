@@ -300,23 +300,114 @@ pub fn parse_part10_with_limits(
     parse_part10_inner(bytes, Some(limits.decoded_dataset_max))
 }
 
-fn parse_part10_inner(
+/// One adapted data set for a consumer that walks the raw bytes itself.
+///
+/// The bytes are the bounded, structurally preflighted data set of a Part 10
+/// file, before dicom-rs collects it into an object and before any character
+/// set is applied. A document codec needs the raw bytes, so it can read a
+/// string under the file's own Specific Character Set, and the preflight,
+/// which refuses excessive depth, odd lengths, truncated containers and an
+/// over-sized deflated stream before the walk starts. The File Meta
+/// Information rides along so the codec recognises this package's own output
+/// from the Implementation Class UID without reading the envelope again.
+#[derive(Debug)]
+pub(crate) struct AdaptedDocument {
+    /// The data set bytes after transfer-syntax adaptation.
+    pub(crate) bytes: Vec<u8>,
+    /// The File Meta Information, whose Implementation Class UID identifies a
+    /// file this package wrote. PS3.10 Table 7.1-1 makes the meta group
+    /// Explicit VR Little Endian whatever the data set's syntax, so it is
+    /// always readable here and never re-parsed from the file.
+    pub(crate) meta: FileMetaTable,
+    /// The parser path the File Meta Information selected.
+    pub(crate) dispatch: DispatchPath,
+}
+
+/// The shared Part 10 envelope read.
+///
+/// Both the raw document walk and the dicom-rs collector start here, so the
+/// preamble check, the File Meta Information read, the transfer-syntax
+/// resolution, the bounded adaptation and the structural preflight exist
+/// once.
+struct AdaptedPart10 {
+    meta: FileMetaTable,
+    transfer_syntax: &'static TransferSyntax,
+    info: TransferSyntaxInfo,
+    data_set: Vec<u8>,
+    tags_out_of_order: bool,
+}
+
+/// The deflated stream's final pad rule.
+///
+/// PS3.5 A.5 pads an odd-length deflated stream with one zero byte. The
+/// imaging parse path requires that pad. The document reader accepts the
+/// unpadded odd-length stream dcmjs accepts, because the existing document
+/// API has to read files written that way. Only the pad is relaxed, never
+/// the decoded data-set bound or the structural preflight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeflatePadding {
+    Required,
+    Lenient,
+}
+
+fn adapt_part10(
     bytes: &[u8],
     decoded_dataset_max: Option<usize>,
-) -> Result<ParsedDicom, ParseError> {
+    deflate_padding: DeflatePadding,
+) -> Result<AdaptedPart10, ParseError> {
     check_part10_prefix(bytes)?;
     let mut reader = Cursor::new(bytes);
     reader.set_position(PREAMBLE_LENGTH);
     let meta = FileMetaTable::from_reader(&mut reader).map_err(map_meta_error)?;
     let (transfer_syntax, info) = resolve_transfer_syntax(meta.transfer_syntax())?;
-
     let data_set_start =
         usize::try_from(reader.position()).map_err(|_| ParseError::InvalidDataSet)?;
-    let encoded_data_set = bytes
+    let encoded = bytes
         .get(data_set_start..)
         .ok_or(ParseError::InvalidDataSet)?;
-    let mut data_set = adapt_data_set(encoded_data_set, transfer_syntax, decoded_dataset_max)?;
+    let data_set = adapt_data_set(
+        encoded,
+        transfer_syntax,
+        decoded_dataset_max,
+        deflate_padding,
+    )?;
     let tags_out_of_order = overlay::validate_data_set(&data_set, info.dispatch_path())?;
+    Ok(AdaptedPart10 {
+        meta,
+        transfer_syntax,
+        info,
+        data_set,
+        tags_out_of_order,
+    })
+}
+
+/// Adapt one Part 10 data set for the document codec.
+///
+/// `decoded_dataset_max` caps the decoded data-set bytes this crate
+/// materialises, exactly as [`parse_part10_with_limits`] does.
+pub(crate) fn adapt_document(
+    bytes: &[u8],
+    decoded_dataset_max: usize,
+) -> Result<AdaptedDocument, ParseError> {
+    let adapted = adapt_part10(bytes, Some(decoded_dataset_max), DeflatePadding::Lenient)?;
+    let dispatch = adapted.info.dispatch_path();
+    Ok(AdaptedDocument {
+        bytes: adapted.data_set,
+        meta: adapted.meta,
+        dispatch,
+    })
+}
+
+fn parse_part10_inner(
+    bytes: &[u8],
+    decoded_dataset_max: Option<usize>,
+) -> Result<ParsedDicom, ParseError> {
+    let adapted = adapt_part10(bytes, decoded_dataset_max, DeflatePadding::Required)?;
+    let meta = adapted.meta;
+    let transfer_syntax = adapted.transfer_syntax;
+    let info = adapted.info;
+    let tags_out_of_order = adapted.tags_out_of_order;
+    let mut data_set = adapted.data_set;
     append_completion_sentinel(&mut data_set, info.dispatch_path());
 
     let mut collector = DicomCollectorOptions::new()
@@ -410,6 +501,7 @@ fn adapt_data_set(
     encoded: &[u8],
     transfer_syntax: &'static TransferSyntax,
     decoded_dataset_max: Option<usize>,
+    deflate_padding: DeflatePadding,
 ) -> Result<Vec<u8>, ParseError> {
     match transfer_syntax.codec() {
         Codec::Dataset(Some(_)) if transfer_syntax.uid() == DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN => {
@@ -429,7 +521,14 @@ fn adapt_data_set(
                     read_decoded_with_cap(&mut decoder, &mut decoded, cap)?;
                 }
             }
-            validate_deflated_stream_end(encoded, decoder.total_in())?;
+            match deflate_padding {
+                DeflatePadding::Required => {
+                    validate_deflated_stream_end(encoded, decoder.total_in())?;
+                }
+                DeflatePadding::Lenient => {
+                    validate_deflated_stream_end_lenient(encoded, decoder.total_in())?;
+                }
+            }
             Ok(decoded)
         }
         Codec::Dataset(Some(adapter)) => {
@@ -510,6 +609,18 @@ fn validate_deflated_stream_end(encoded: &[u8], consumed: u64) -> Result<(), Par
         suffix == [0]
     };
     if valid {
+        Ok(())
+    } else {
+        Err(ParseError::InvalidDataSet)
+    }
+}
+
+/// The document reader's pad rule. It accepts an unpadded odd-length stream,
+/// which dcmjs reads, and still refuses bytes after a pad.
+fn validate_deflated_stream_end_lenient(encoded: &[u8], consumed: u64) -> Result<(), ParseError> {
+    let consumed = usize::try_from(consumed).map_err(|_| ParseError::InvalidDataSet)?;
+    let suffix = encoded.get(consumed..).ok_or(ParseError::InvalidDataSet)?;
+    if suffix.is_empty() || suffix == [0] {
         Ok(())
     } else {
         Err(ParseError::InvalidDataSet)

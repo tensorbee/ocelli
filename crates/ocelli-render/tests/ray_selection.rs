@@ -328,7 +328,7 @@ fn bind(
     let bricks: Vec<_> = keys
         .iter()
         .map(|key| VolumeBrick {
-            key,
+            key: *key,
             coord: key.brick,
         })
         .collect();
@@ -347,6 +347,11 @@ fn bind(
             spacing_mm: source.spacing.map(ocelli_viewport::view::f32_from_f64),
             origin_mm: [source.origin.x, source.origin.y, source.origin.z],
             direction: [column(0), column(1), column(2)],
+            residency_capacity: 0,
+            depth_mm: None,
+            opacity_reference_step_mm: ocelli_viewport::view::f32_from_f64(
+                source.spacing.iter().copied().fold(f64::INFINITY, f64::min),
+            ),
         },
     )?;
     Ok(())
@@ -523,8 +528,10 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
     // Decision 11, review pass 3 D1. Both rows bind, so nothing is released.
     assert_eq!(graph.settle_volume_ray_bricks(id), 0);
     assert_eq!(graph.volume_brick_textures(id), 9);
-    // One row binds one brick, the volume fits the slots, so the eight
-    // culled textures stay for the next camera.
+    // F-122. The bank grows to its doubled target, so the nine uploaded
+    // cells leave free cells and the settle retains every culled cell. A
+    // rebind that holds one brick leaves eight unpinned cells, and none of
+    // them is evicted while the bank has headroom.
     bind(
         &mut graph,
         &context,
@@ -536,9 +543,157 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
     graph.remove(full.id)?;
     assert_eq!(graph.settle_volume_ray_bricks(id), 0);
     assert_eq!(graph.volume_brick_textures(id), 9);
-    // No row binds the volume, so nothing can reuse a texture: all go.
+    let bound = every.first().copied().ok_or("nine bricks")?;
+    let retained = every.get(1).copied().ok_or("nine bricks")?;
+    assert!(
+        graph.brick_atlas_cell(&bound).is_some(),
+        "the bound cell was retained"
+    );
+    assert!(
+        graph.brick_atlas_cell(&retained).is_some(),
+        "the unbound cell stayed while the bank had headroom"
+    );
+    // No row binds the volume, so every remaining cell is released.
     graph.remove(culled.id)?;
     assert_eq!(graph.settle_volume_ray_bricks(id), 9);
     assert_eq!(graph.volume_brick_textures(id), 0);
+    Ok(())
+}
+
+/// F-121, AC3. An odd, anisotropic, obliquely placed volume keeps the same
+/// physical ray support at level 1. PS3.3 C.7.6.2.1.1 places voxel centres
+/// at `origin + sum_i direction.col(i) * spacing[i] * index[i]`, and F-119's
+/// half-voxel map `u = (c + 0.5) * dims_0 / dims_k - 0.5` is the level
+/// correspondence. The rebased camera therefore has the same patient
+/// centre, pixel size, view box and physical ray velocity, while its index
+/// controls are the coarse grid's.
+#[test]
+fn a_coarse_camera_preserves_odd_anisotropic_oblique_physical_support()
+-> Result<(), Box<dyn std::error::Error>> {
+    let full = [5_u32, 3, 7];
+    let coarse = [3_u32, 2, 4];
+    let spacing0 = [0.8_f64, 1.25, 2.5];
+    let mut source = volume(full, spacing0, rotated(), VoxelKind::U8);
+    let [cx, cy, cz] = coarse;
+    let count = usize::try_from(cx * cy * cz)?;
+    source
+        .append_level(coarse, &vec![0_u8; count])
+        .map_err(|error| format!("{error:?}"))?;
+    let level = *source.level(1)?;
+    let [sx, sy, sz] = spacing0;
+    let spacing = [sx * 5.0 / 3.0, sy * 3.0 / 2.0, sz * 7.0 / 4.0];
+    assert_eq!(level.spacing.map(f64::to_bits), spacing.map(f64::to_bits));
+    let origin_index = [
+        (0.5_f64 * 5.0 / 3.0) - 0.5,
+        (0.5_f64 * 3.0 / 2.0) - 0.5,
+        (0.5_f64 * 7.0 / 4.0) - 0.5,
+    ];
+    let origin = source.voxel_world(origin_index);
+    let origin_mm = [origin.x, origin.y, origin.z];
+    let extent = [800, 600];
+    let fitted = VolumeRayCamera::fit(&source, extent, 35.0, 20.0, [3.5, -7.25], 2.5)?;
+    let rebased = fitted
+        .at_level(coarse, spacing, origin_mm)
+        .ok_or("the level camera rebase was refused")?;
+    assert_eq!(rebased.centre_world, fitted.centre_world);
+    assert_eq!(
+        rebased.millimetres_per_pixel.to_bits(),
+        fitted.millimetres_per_pixel.to_bits()
+    );
+    assert_eq!(rebased.view_box(), fitted.view_box());
+    let [fx, fy, fz] = full;
+    let ratio = [
+        f64::from(cx) / f64::from(fx),
+        f64::from(cy) / f64::from(fy),
+        f64::from(cz) / f64::from(fz),
+    ];
+    let [rx, ry, rz] = ratio;
+    let expected_first = [
+        (fitted.first_voxel.x + 0.5) * rx - 0.5,
+        (fitted.first_voxel.y + 0.5) * ry - 0.5,
+        (fitted.first_voxel.z + 0.5) * rz - 0.5,
+    ];
+    for (axis, (got, expected)) in [
+        rebased.first_voxel.x,
+        rebased.first_voxel.y,
+        rebased.first_voxel.z,
+    ]
+    .into_iter()
+    .zip(expected_first)
+    .enumerate()
+    {
+        assert!(
+            (got - expected).abs() < 1.0e-12,
+            "first index axis {axis}: {got} is not {expected}"
+        );
+    }
+    let [rcx, rcy, rcz] = rebased.column_step;
+    let [fcx, fcy, fcz] = fitted.column_step;
+    let [rrx, rry, rrz] = rebased.row_step;
+    let [frx, fry, frz] = fitted.row_step;
+    let [rdx, rdy, rdz] = rebased.direction_per_mm;
+    let [fdx, fdy, fdz] = fitted.direction_per_mm;
+    for (axis, (rebased_step, fitted_step, ratio)) in
+        [(rcx, fcx, rx), (rcy, fcy, ry), (rcz, fcz, rz)]
+            .into_iter()
+            .enumerate()
+    {
+        assert!(
+            (rebased_step - fitted_step * ratio).abs() < 1.0e-12,
+            "column step axis {axis}"
+        );
+    }
+    for (axis, (rebased_step, fitted_step, ratio)) in
+        [(rrx, frx, rx), (rry, fry, ry), (rrz, frz, rz)]
+            .into_iter()
+            .enumerate()
+    {
+        assert!(
+            (rebased_step - fitted_step * ratio).abs() < 1.0e-12,
+            "row step axis {axis}"
+        );
+    }
+    for (axis, (rebased_step, fitted_step, ratio)) in
+        [(rdx, fdx, rx), (rdy, fdy, ry), (rdz, fdz, rz)]
+            .into_iter()
+            .enumerate()
+    {
+        assert!(
+            (rebased_step - fitted_step * ratio).abs() < 1.0e-12,
+            "direction axis {axis}"
+        );
+    }
+    // The physical ray velocity is the forward patient axis at both levels.
+    let velocity = |camera: &VolumeRayCamera, [sx, sy, sz]: [f64; 3]| {
+        let [dx, dy, dz] = camera.direction_per_mm;
+        let [c0, c1, c2] = [
+            source.direction.col(0),
+            source.direction.col(1),
+            source.direction.col(2),
+        ];
+        c0 * (sx * dx) + c1 * (sy * dy) + c2 * (sz * dz)
+    };
+    let [_right, _down, forward] = fitted.patient_axes;
+    let forward = DVec3::from(forward);
+    assert!((velocity(&fitted, spacing0) - forward).length() < 1.0e-12);
+    assert!((velocity(&rebased, spacing) - forward).length() < 1.0e-12);
+    // The first index is the same physical point through the half-voxel map.
+    let mapped = source.level_voxel_to_level0(
+        1,
+        [
+            rebased.first_voxel.x,
+            rebased.first_voxel.y,
+            rebased.first_voxel.z,
+        ],
+    )?;
+    let coarse_point = source.voxel_world(mapped);
+    let full_point = source.voxel_world([
+        fitted.first_voxel.x,
+        fitted.first_voxel.y,
+        fitted.first_voxel.z,
+    ]);
+    assert!((coarse_point.x - full_point.x).abs() < 1.0e-9);
+    assert!((coarse_point.y - full_point.y).abs() < 1.0e-9);
+    assert!((coarse_point.z - full_point.z).abs() < 1.0e-9);
     Ok(())
 }

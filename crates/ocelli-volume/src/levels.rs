@@ -241,12 +241,31 @@ impl Volume {
     /// [`VolumeError::LevelAbsent`] past the axis, [`VolumeError::BrickCut`]
     /// outside that level's grid, and level 0's own refusals.
     pub fn cut_level_brick(&self, index: u32, brick: [u32; 3]) -> Result<Brick, VolumeError> {
+        self.cut_level_brick_into(index, brick, Vec::new())
+    }
+
+    /// Copy one brick of stored level `index` into a caller-provided sample
+    /// buffer.
+    ///
+    /// Level 0 is [`Volume::cut_ready_brick_into`]. A reused buffer keeps its
+    /// capacity, so a miss in the hot ray path cuts without allocating.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::LevelAbsent`] past the axis, [`VolumeError::BrickCut`]
+    /// outside that level's grid, and level 0's own refusals.
+    pub fn cut_level_brick_into(
+        &self,
+        index: u32,
+        brick: [u32; 3],
+        samples: Vec<u8>,
+    ) -> Result<Brick, VolumeError> {
         if index == 0 {
-            return self.cut_ready_brick(brick);
+            return self.cut_ready_brick_into(brick, samples);
         }
         let grid = self.brick_grid_at(index)?;
         let bytes = self.level_bytes(index)?;
-        Brick::cut(&grid, brick, bytes, BrickSample::from(self.voxel))
+        Brick::cut_into(&grid, brick, bytes, BrickSample::from(self.voxel), samples)
             .map_err(crate::brick_cut_error)
     }
 

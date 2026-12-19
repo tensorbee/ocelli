@@ -2,10 +2,10 @@
 //!
 //! The page chooses the folder. This crate parses with `parse_part10`,
 //! decodes with the codec registry, and maps samples with `LutChain`.
-//! The only paths it reads are the built `@ocelli/core` modules and dcmjs's
-//! ES build, which `GET /lib/` serves by an allowlist of names from fixed
-//! directories of the repository it was built in, for the page's region
-//! window. It reads no path a request names.
+//! The only paths it reads are the built `@ocelli/core` modules, which
+//! `GET /lib/` serves by an allowlist of names from fixed directories of the
+//! repository it was built in, for the page's region window. It reads no
+//! path a request names.
 
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -43,15 +43,15 @@ mod waveform;
 #[cfg(not(target_arch = "wasm32"))]
 mod csp;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native_video;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native_video_abi;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native_video_packet;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native_video_session;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native_video_timeline;
 
 pub use colour::ColourUnavailableReason;

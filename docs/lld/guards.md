@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321, F-322
-**Last updated:** 2026-12-13
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321, F-322, F-330, F-329
+**Last updated:** 2026-12-19
 
 Full source provenance checks distribute the inventory snapshot across
 three processes. They apply the same per-file rules and collect every
@@ -11,9 +11,12 @@ A guard is any refusal this repository can produce: a script that exits 1, a
 hook that rejects a commit, a gate that fails.
 `scripts/decode_graph_check.py` is the wasm gate's first command. The
 catalogue entry `decode-graph` claims that file. Its floor probes call the
-manifest and classifier functions. The pin entry also refuses a decode module
-over its recorded ceiling and a decode binding file that is not the panic
-surface.
+manifest and classifier functions. F-330's `document-worker` is the seventh
+module and is bounded like the lazy reader routes: it may name only
+`ocelli-dicom`, `serde` and `serde_json`, and its resolved graph is checked
+against the parser-only allowed set. The pin entry also refuses a decode
+module over its recorded ceiling and a decode binding file that is not the
+panic surface.
 `docs/runbooks/guard-verification.md` says why they need watching, in a
 sentence this file exists to mechanise:
 
@@ -653,7 +656,10 @@ template that names another holder, an unfilled placeholder, and a no-file
 crate with no pin and no recorded fallback. `packages.wasm-without-notices`
 is a level-1 probe
 on `scripts/package_check.py`. It refuses a tarball name list that carries a
-`.wasm` file and lacks `THIRD_PARTY_LICENSES` or `THIRD_PARTY_NOTICES`. The
+`.wasm` file, or the Core's embedded document module, and lacks
+`THIRD_PARTY_LICENSES` or `THIRD_PARTY_NOTICES`. The package gate also
+decodes the Core's `dist/generated/document-wasm.js` and refuses bytes that
+are not the release `pkg-document` build. The
 CI guards job runs `cargo fetch --locked` before `gate licences`, because the
 binaries section reads the registry cache offline.
 
@@ -669,12 +675,49 @@ This is the one floor gate whose verdict follows an external database. A new
 high advisory turns the gate red without a tree change. A missing or
 unreadable audit report is a failure and never a skip.
 
-The one recorded exception is adm-zip 0.5.17, scope unreachable, checked by
-`gate packages` on a real consumer install, on the paths that gate runs. An
-override of a closure package is refused, because a root override never
-reaches a consumer of the published package.
+F-330 removed the runtime dcmjs graph, so the published closure no longer
+reaches adm-zip and `ci/advisories.toml` holds no exception. The gate still
+refuses an override of a closure package, because a root override never
+reaches a consumer of the published package, and `gate packages` proves on a
+real consumer install that neither retired package is resolved.
 
 Recorded constants are `REFUSED`, `KNOWN`, `FIELDS`, `SCOPES` and `PROOFS`.
+
+### Full dependency audit evidence
+
+The published npm advisory gate continues to enforce its runtime policy.
+For a dependency remediation or release candidate, retain a clean external
+tarball consumer and scan all locked graphs with Git, npm, `cargo-audit`,
+the project's pinned uv executable and access to the advisory services.
+From the repository root, with the candidate sources staged, run:
+
+```bash
+audit_dir="$(mktemp -d)"
+python3 scripts/package_check.py --consumer-evidence "$audit_dir/pack"
+python3 scripts/audit_locks.py \
+  --consumer "$audit_dir/pack/consumer" \
+  --consumer-evidence "$audit_dir/pack/consumer-evidence.json" \
+  --out "$audit_dir/report"
+```
+
+Use `--uv` to point to the pinned executable if it is outside `PATH`.
+The collector binds the staged tree, lockfiles and package receipt to
+the report. It records every tracked npm and Cargo lock, including
+separate tools and vendor locks. npm reports cover the combined and
+runtime-only views. Python markers are audited for macOS, Linux and
+Windows from the same uv lock. The manifest also records tool versions,
+raw report paths and the fresh RustSec database commit.
+
+The package guard also checks prerequisites for retaining a receipt. It
+refuses source or index drift, an occupied evidence directory and
+errors writing or validating the receipt. The packages gate runs
+`test_package_check_evidence.py` for these paths, and the advisories
+gate runs the collector's offline report and source-identity controls.
+
+Exit 0 means all scans completed and found no advisories. Exit 1 means
+all scans completed and recorded findings. Exit 2 means evidence is
+incomplete. Triage findings in archived vendor lockfiles separately
+from graphs used in builds, tests or installed packages.
 
 ## The two gates
 
