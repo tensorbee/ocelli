@@ -755,7 +755,7 @@ _S46 to S55, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S54.1, 34 stories, 129 engineer-weeks._
+_S47 to S54.2, 35 stories, 130 engineer-weeks._
 
 #### Sprint S47
 
@@ -928,11 +928,12 @@ _S53.1 to S54.2, 8 stories, 17 engineer-weeks._
 
 #### Sprint S54.2
 
-**Goal**: Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment.
+**Goal**: Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment, Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w |
+| F-331 | E38.90 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w |
 
 #### Sprint S55
 
