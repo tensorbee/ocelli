@@ -510,6 +510,46 @@ describe("AC9, the transform fixture: docs/lld/viewport.md 'The mapping', PS3.3 
 });
 
 describe("AC13, a resize keeps the image centred: docs/lld/viewport.md 'The mapping'", () => {
+  it("F-328 permits the identical public resize after a refusal", async () => {
+    const w = await world();
+    const worker = w.render();
+    const respond = worker.responder;
+    const shown = w.view.show(0);
+    await settle();
+    const fetch = fetches(w.decode)[0];
+    if (fetch === undefined) throw new Error("no fetch");
+    answer(w, fetch);
+    expect(await shown).toMatchObject({ status: "shown" });
+    const map = w.view.pixelMap();
+    expect(map).not.toBeNull();
+    worker.responder = (message) => {
+      if (message.kind === "resize") {
+        worker.emit({ kind: "presentation-lost" });
+        worker.emit({ kind: "refused", id: message.id, code: "extent" });
+      } else respond?.(message);
+    };
+    canvasOf(w.host).box = { width: 400, height: 100 };
+    w.view.resize();
+    await settle();
+    expect(w.view.pixelMap()).toBeNull();
+    const stack = worker.sent("stack").length;
+    worker.responder = (message) => {
+      if (message.kind === "resize") {
+        worker.emit({
+          kind: "presentation-restored", ok: true, epoch: stack, index: 0,
+          facts: facts(), seq: 0, state: stateWith(FIT_200_100),
+        });
+        worker.emit({ kind: "resized", id: message.id, ok: true, seq: 0, state: stateWith(FIT_200_100) });
+      } else respond?.(message);
+    };
+    w.view.resize();
+    await settle();
+    expect(worker.sent("resize")).toHaveLength(2);
+    expect(w.host.named("viewport.resized")).toHaveLength(1);
+    expect(w.view.pixelMap()).toMatchObject({ rows: map?.rows, columns: map?.columns, affine: map?.affine });
+    expect(await w.view.show(0)).toMatchObject({ status: "shown", resident: true });
+  });
+
   it("posts one resize for a new box, none for the same box, and reads (210, 45)", async () => {
     const w = await world();
     const canvas = canvasOf(w.host);

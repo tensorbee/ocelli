@@ -119,6 +119,10 @@ files by URL into an element you own. `@ocelli/react` wraps it as
 `useStackView` and `OcelliStackView`. You serve the two `@ocelli/wasm`
 modules from your own origin.
 
+Set `petInterpolation: "linear"` on a Core or React stack view to smooth
+monochrome PET at up to CSS resolution. The image-to-element mapping
+stays in CSS pixels for overlay drawing and hit testing.
+
 Copy `node_modules/@ocelli/wasm/dist` as it is to a folder your server
 answers on the page's origin, for example `/vendor/ocelli-wasm/`, so each
 glue file keeps its `.wasm` beside it. Name both glue files once, to the

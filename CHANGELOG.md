@@ -20,6 +20,8 @@ against a fresh render. See `docs/RELEASE.md`.
   tarballs no longer brings in `dcmjs` or `adm-zip`.
 - Magnified monochrome stack views reuse the compact sample lookup
   when several display pixels show the same source pixel.
+- Core and React stack views can opt into linear sampling for monochrome
+  PET while preserving CSS-pixel overlay coordinates.
 
 - Updated compatible locked dependencies for build and test tools. The
   packaged document reader and writer remain independent of `dcmjs`

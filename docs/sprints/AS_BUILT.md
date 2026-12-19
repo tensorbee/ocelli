@@ -9839,3 +9839,40 @@ These archive records preserve upstream provenance. The workspace and
 two active standalone test graphs resolve their own audited locks. The
 build maintainer owns triage of the workspace maintenance notices. The
 codec maintainer owns triage before using a previously archived test graph.
+
+## F-328, Upstream opt-in PET stack smoothing, completed 2026-12-19
+
+**What was built.** The packaged Core and React stack APIs accept
+`petInterpolation: "linear"`. Each accepted monochrome PT frame carries
+its own sampler selection. The worker samples it at up to CSS
+resolution and publishes the same CSS-coordinate map. Other frames
+use nearest sampling at the configured device pixel ratio. Failed
+publication retains the last usable presentation.
+
+**HLD sections implemented.** Sections 24, 26 and 27.2.
+**Deviations.** D-36 continues to govern the packaged stack workers.
+**Crates / packages modified.** @ocelli/core and @ocelli/react.
+**Tests added.** Test the option, cold and resident frame identity,
+modality transitions, resize recovery and React option forwarding.
+**Fixture provenance.** Existing presentation fixtures cite PS3.3 C.11.2.
+The paired browser checks used approved local anonymised PT, CT and MR.
+No new pixel arithmetic.
+**Verification.** Independent feature review pass 4 reported zero defects,
+smells and nitpicks. The focused suites passed 228 tests and the built-Wasm
+boundary suite passed 27. The CPU canvas check and external installed
+Core and React consumer passed. In 24 target-app test arms at DPR 1
+and 2, masking rectangles matched at fit, pan and zoom, with no
+full-image loading overlay observed. The target used its existing patch
+for the baseline and installed candidate packages for the comparison.
+The DPR 2 panned PET bitmap differed in its full hash, while all 12,995
+independent sample values and the mask geometry matched. The packaged
+mixed-frame run matched CT, MR and RGB bytes at both DPRs and showed the
+expected change for PT. Both default-path benchmark runs measured 30 fps
+and 131,072 cache bytes with 7 device pixels of peak transient overlay skew.
+**Corpus.** See the exact-tree feature receipt and the sprint comparison.
+**Tier coverage.** The packaged stack raster uses the CPU path on all tiers.
+**LLD updated.** Public API, viewport and migration.
+**User-facing documentation.** The root README and Core package guide
+show the option. The migration guide explains the installed path and
+the relationship between raster resolution and mask coordinates.
+**Deviations from the design plan.** None.

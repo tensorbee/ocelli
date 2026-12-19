@@ -321,6 +321,7 @@ const frameSourceComplete: [MissingFrameSource] extends [never] ? true : never =
 export const STACK_VIEW_OPTION_KEYS = [
   "pool",
   "frameBudgetBytes",
+  "petInterpolation",
   "renderWorker",
 ] as const satisfies readonly (keyof StackViewOptions)[];
 

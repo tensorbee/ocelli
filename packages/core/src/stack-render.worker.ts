@@ -270,6 +270,7 @@ interface RenderGlue {
   set_colour_invert(enabled: number): number;
   bindCpuCanvas(canvas: OffscreenCanvas, width: number, height: number, dpr: number): void;
   resizeCpuCanvas(width: number, height: number, dpr: number): number;
+  setCpuInterpolation(mode: number): void;
   publishCpuCanvas(): void;
   publishCpuColor(photometric: number): void;
 }
@@ -290,6 +291,7 @@ interface Shown {
   readonly epoch: number;
   readonly record: FrameFactsRecord;
   readonly aspect: DisplayAspectRecord;
+  readonly pet: boolean;
   /** F-301. The frame's own VOI LUT wire, kept for a later reinstall. */
   readonly voiLut?: ArrayBuffer;
   /** F-301. The frame's own mask wire, kept for a prefetched frame's show. */
@@ -315,6 +317,11 @@ let commandSink: CommandSink | null = null;
 let canvasBound = false;
 let cssWidth = 0;
 let cssHeight = 0;
+let interpolatePet = false;
+let linearSampling = false;
+let requestedDpr = 1;
+let rasterDpr = 1;
+let resizePresentationLost = false;
 let stackEpoch = 0;
 let dropped = 0;
 /** The frame on screen, the one every batch's aspect transaction names. */
@@ -529,11 +536,45 @@ function drainRing(): void {
   else setTimeout(run, 16);
 }
 
-/** Publish the frame on screen through the publisher its kind selects. */
+function usesLinearSampling(frame: Shown): boolean {
+  return frame.pet && frame.record.facts.kind !== "rgb";
+}
+
+/** Publish through the frame's sampler and colour route. */
 function publish(frame: Shown): void {
+  if (interpolatePet) {
+    const linear = usesLinearSampling(frame);
+    if (linear !== linearSampling) {
+      call("setCpuInterpolation")(linear ? 1 : 0);
+      linearSampling = linear;
+    }
+    // The compositor scales the bitmap while the image map stays in CSS pixels.
+    const dpr = linear ? Math.min(requestedDpr, 1) : requestedDpr;
+    if (dpr !== rasterDpr) {
+      call("resizeCpuCanvas")(cssWidth, cssHeight, dpr);
+      rasterDpr = dpr;
+    }
+  }
   if (frame.record.facts.kind === "rgb") call("publishCpuColor")(COLOUR_PHOTOMETRIC);
   else call("publishCpuCanvas")();
+  if (resizePresentationLost && frame === current) {
+    post({
+      kind: "presentation-restored", ok: true, epoch: frame.epoch,
+      index: frame.index, facts: frame.record.facts, ...readback(),
+    });
+    resizePresentationLost = false;
+  }
   drainRing();
+}
+
+function adoptPresentation(frame: Shown, lut: boolean, keep: boolean): void {
+  if (interpolatePet) publish(frame);
+  current = frame;
+  lutInstalled = lut;
+  resizePresentationLost = false;
+  if (keep) kept.set(frame.index, frame);
+  // The default route retains the adopted payload on a retryable blit error.
+  if (!interpolatePet) publish(frame);
 }
 
 /** F-301. The readback a publish leaves, a copy, and the batch it reflects. */
@@ -643,6 +684,42 @@ function presentFrame(frame: Shown, lut: boolean): void {
   }
 }
 
+/** Recover the visible frame if changing sampler or extent interrupted a draw. */
+function recoverPresentation(): void {
+  if (!interpolatePet || poisoned) return;
+  const previous = current;
+  if (previous !== null) {
+    const { facts } = previous.record;
+    const identity = {
+      index: previous.index, epoch: previous.epoch, content: facts.content,
+      columns: facts.columns, rows: facts.rows,
+    };
+    try {
+      if (frameResident(cacheExports(), identity)) {
+        select(previous.index);
+        if (showResident(cacheExports(), identity)) {
+          const lut = applyFileLut(previous);
+          presentFrame(previous, lut);
+          publish(previous);
+          lutInstalled = lut;
+          return;
+        }
+      }
+    } catch {
+      if (poisoned) return;
+    }
+  }
+  current = null;
+  lutInstalled = false;
+  resizePresentationLost = false;
+  post({ kind: "presentation-lost" });
+  try {
+    call("clearCpuCanvas")();
+  } catch {
+    // The original presentation error is reported by the caller.
+  }
+}
+
 /** Copy one wire into the session slot and hand it to `accept`. */
 function acceptWire(buffer: ArrayBuffer, accept: (ticket: number, len: number) => number): number {
   const exports = bulkExports();
@@ -683,6 +760,11 @@ function exactKeys(data: Record<string, unknown>, keys: readonly string[], optio
 function sampleFormatOf(value: unknown): SampleFormat {
   if (value !== "f32" && value !== "u16") throw new FrameRefused("attribute");
   return value;
+}
+
+function petMarkerOf(value: unknown): boolean {
+  if (value !== undefined && value !== true) throw new FrameRefused("attribute");
+  return value === true;
 }
 
 /**
@@ -742,7 +824,7 @@ function commitFrame(portId: number, data: unknown): void {
   exactKeys(
     message,
     ["kind", "id", "generation", "index", "epoch", "frameId", "buffer", "meta", "facts", "aspect", "sampleFormat"],
-    ["voiLut", "mask", "prefetch"],
+    ["voiLut", "mask", "prefetch", "pet"],
   );
   const id = u32Of(message.id, "id");
   const generation = u32Of(message.generation, "generation");
@@ -753,8 +835,10 @@ function commitFrame(portId: number, data: unknown): void {
     cacheFrame(message, id, index, epoch);
     return;
   }
+  let adopted = false;
   try {
     if (!canvasBound) throw new FrameRefused("staged");
+    const pet = petMarkerOf(message.pet);
     // A frame of an older stack, or of any request but this port's newest,
     // is dropped whole. No export runs.
     if (epoch === 0 || epoch !== stackEpoch) throw new FrameRefused("stale");
@@ -813,11 +897,13 @@ function commitFrame(portId: number, data: unknown): void {
       stackEpoch: epoch,
       content: facts.content,
     });
+    adopted = true;
     const shown: Shown = {
       index,
       epoch,
       record,
       aspect,
+      pet,
       ...(voiLut instanceof ArrayBuffer ? { voiLut } : {}),
       ...(mask instanceof ArrayBuffer ? { mask } : {}),
     };
@@ -833,11 +919,7 @@ function commitFrame(portId: number, data: unknown): void {
     // `enable 0` too while the view's file LUT setting is off.
     const lut = applyFileLut(shown);
     presentFrame(shown, lut);
-    // Only now is this frame the one every later batch names.
-    current = shown;
-    lutInstalled = lut;
-    kept.set(index, shown);
-    publish(shown);
+    adoptPresentation(shown, lut, true);
     post({
       kind: "presented",
       id,
@@ -849,6 +931,7 @@ function commitFrame(portId: number, data: unknown): void {
       ...readback(),
     });
   } catch (error) {
+    if (adopted) recoverPresentation();
     if (poisoned || error instanceof TrapSignal) return;
     const code = error instanceof FrameRefused ? error.code : error instanceof OcelliError ? error.code : "decode";
     post({ kind: "presented", id, ok: false, index, epoch, code });
@@ -864,6 +947,7 @@ function commitFrame(portId: number, data: unknown): void {
 function cacheFrame(message: Record<string, unknown>, id: number, index: number, epoch: number): void {
   try {
     if (!canvasBound) throw new FrameRefused("staged");
+    const pet = petMarkerOf(message.pet);
     if (epoch === 0 || epoch !== stackEpoch) throw new FrameRefused("stale");
     if (!(message.buffer instanceof ArrayBuffer) || !(message.facts instanceof ArrayBuffer)) {
       throw new FrameRefused("attribute");
@@ -910,6 +994,7 @@ function cacheFrame(message: Record<string, unknown>, id: number, index: number,
       epoch,
       record,
       aspect,
+      pet,
       ...(voiLut instanceof ArrayBuffer ? { voiLut } : {}),
       ...(mask instanceof ArrayBuffer ? { mask } : {}),
     });
@@ -923,7 +1008,7 @@ function cacheFrame(message: Record<string, unknown>, id: number, index: number,
 }
 
 async function onBind(message: Record<string, unknown>): Promise<void> {
-  exactKeys(message, ["kind", "id", "canvas", "width", "height", "dpr"], ["budget"]);
+  exactKeys(message, ["kind", "id", "canvas", "width", "height", "dpr"], ["budget", "petInterpolation"]);
   const id = u32Of(message.id, "id");
   // F-301. The view's `frameBudgetBytes`, in place of the default.
   const budget = message.budget === undefined ? null : u32Of(message.budget, "budget");
@@ -932,6 +1017,10 @@ async function onBind(message: Record<string, unknown>): Promise<void> {
   if (typeof canvas !== "object" || canvas === null) throw new OcelliError("InvalidValue", "bind canvas is missing");
   if (typeof width !== "number" || typeof height !== "number" || typeof dpr !== "number") {
     throw new OcelliError("InvalidValue", "bind extent is not numeric");
+  }
+  const { petInterpolation } = message;
+  if (petInterpolation !== undefined && petInterpolation !== "linear") {
+    throw new OcelliError("InvalidValue", "bind petInterpolation is not linear");
   }
   await ensureInstance();
   if (budget !== null) setFrameBudget(cacheExports(), budget);
@@ -944,6 +1033,9 @@ async function onBind(message: Record<string, unknown>): Promise<void> {
   canvasBound = true;
   cssWidth = width;
   cssHeight = height;
+  interpolatePet = petInterpolation === "linear";
+  requestedDpr = dpr;
+  rasterDpr = dpr;
   post({ kind: "ready", id, ok: true });
 }
 
@@ -962,6 +1054,7 @@ function onStack(message: Record<string, unknown>): void {
   for (const series of stackSeries) installedSeries.add(series);
   current = null;
   lutInstalled = false;
+  resizePresentationLost = false;
   kept.clear();
   post({ kind: "stack", id, ok: true, epoch });
 }
@@ -998,16 +1091,20 @@ function onShow(message: Record<string, unknown>): void {
   // that entry's mask and table, and an identical accept is a session no-op.
   // A frame with no wire sends nothing: the session dropped any installed
   // table at the show, F-300's rule.
-  const lut = frame.voiLut === undefined ? false : applyFileLut(frame);
-  if (frame.mask !== undefined) {
-    acceptWire(frame.mask, (ticket, len) =>
-      call("accept_presentation_mask")(ticket, len, true, index, stackEpoch, facts.content),
-    );
+  let lut: boolean;
+  try {
+    lut = frame.voiLut === undefined ? false : applyFileLut(frame);
+    if (frame.mask !== undefined) {
+      acceptWire(frame.mask, (ticket, len) =>
+        call("accept_presentation_mask")(ticket, len, true, index, stackEpoch, facts.content),
+      );
+    }
+    presentFrame(frame, lut);
+    adoptPresentation(frame, lut, false);
+  } catch (error) {
+    recoverPresentation();
+    throw error;
   }
-  presentFrame(frame, lut);
-  current = frame;
-  lutInstalled = lut;
-  publish(frame);
   post({
     kind: "shown",
     id,
@@ -1096,6 +1193,7 @@ function onClear(message: Record<string, unknown>): void {
   for (const series of stackSeries) call("release_series")(series);
   current = null;
   lutInstalled = false;
+  resizePresentationLost = false;
   kept.clear();
   stackEpoch = 0;
   for (const wanted of latest.values()) wanted.live = false;
@@ -1179,12 +1277,24 @@ function onResize(message: Record<string, unknown>): void {
     throw new OcelliError("InvalidValue", "resize extent is not numeric");
   }
   if (!canvasBound) throw new OcelliError("InvalidOptions", "resize needs a bound canvas");
-  call("resizeCpuCanvas")(width, height, dpr);
+  const effectiveDpr = interpolatePet && current !== null && usesLinearSampling(current) && Number.isFinite(dpr)
+    ? Math.min(dpr, 1) : dpr;
+  call("resizeCpuCanvas")(width, height, effectiveDpr);
   cssWidth = width;
   cssHeight = height;
+  requestedDpr = dpr;
+  rasterDpr = effectiveDpr;
   if (current !== null) {
-    presentFrame(current, lutInstalled);
-    publish(current);
+    try {
+      presentFrame(current, lutInstalled);
+      publish(current);
+    } catch (error) {
+      if (interpolatePet && !poisoned) {
+        resizePresentationLost = true;
+        post({ kind: "presentation-lost" });
+      }
+      throw error;
+    }
     post({ kind: "resized", id, ok: true, ...readback() });
     return;
   }

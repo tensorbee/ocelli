@@ -183,6 +183,12 @@ window instead. `imageToCanvas` and `canvasToImage` convert points.
 `clear()` blanks the canvas and releases the view's frames, and
 `destroy()` removes the canvas at once.
 
+To smooth monochrome PET, pass `petInterpolation: "linear"` to
+`createStackView`. It uses linear sampling and caps the raster's device
+pixel ratio at 1 for those frames. Omit the option for nearest sampling.
+CT, MR, and colour frames follow their usual rendering paths. Display
+and overlay coordinates stay in CSS pixels.
+
 ### Draw your own overlay
 
 `pixelMap()` returns where the drawn image sits, as an affine from image

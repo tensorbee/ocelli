@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | in-progress |
+| F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | done |
 | F-331 | E38.90 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w | pending |
 
 ## What this sprint is

@@ -3,7 +3,7 @@
  *
  * The hook creates one view on the host element after the first commit and
  * destroys it on unmount, so a re-render never recreates the view or loses
- * its frame cache. A new `pool`, `frameBudgetBytes` or `renderWorker`
+ * its frame cache. A new `pool`, `frameBudgetBytes`, `petInterpolation` or `renderWorker`
  * replaces the view, since each is fixed at `createStackView`. The view is
  * null before the first commit and after unmount.
  *
@@ -46,7 +46,7 @@ export function useStackView(
   options: StackViewOptions,
 ): StackView | null {
   const [store] = useState(viewStore);
-  const { pool, frameBudgetBytes, renderWorker } = options;
+  const { pool, frameBudgetBytes, petInterpolation, renderWorker } = options;
   useEffect(() => {
     const element = host.current;
     if (element === null) {
@@ -55,6 +55,7 @@ export function useStackView(
     const created = createStackView(element, {
       pool,
       ...(frameBudgetBytes === undefined ? {} : { frameBudgetBytes }),
+      ...(petInterpolation === undefined ? {} : { petInterpolation }),
       ...(renderWorker === undefined ? {} : { renderWorker }),
     });
     store.set(created);
@@ -62,6 +63,6 @@ export function useStackView(
       created.destroy();
       store.set(null);
     };
-  }, [store, host, pool, frameBudgetBytes, renderWorker]);
+  }, [store, host, pool, frameBudgetBytes, petInterpolation, renderWorker]);
   return useSyncExternalStore(store.subscribe, store.get, store.get);
 }

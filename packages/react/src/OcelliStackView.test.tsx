@@ -17,12 +17,14 @@ import type {
   StackEntry,
   StackPixelMap,
   StackView,
+  StackViewOptions,
   StackWindow,
 } from "@ocelli/core";
 
 interface Recorded {
   readonly calls: string[];
   readonly host: HTMLElement;
+  readonly petInterpolation: StackViewOptions["petInterpolation"];
   /** Present `map` as the render worker's readback would, F-305. */
   readonly present: (map: StackPixelMap | null) => void;
   readonly listeners: () => number;
@@ -31,7 +33,7 @@ interface Recorded {
 const made: Recorded[] = [];
 
 vi.mock("@ocelli/core", () => ({
-  createStackView(host: HTMLElement): StackView {
+  createStackView(host: HTMLElement, options: StackViewOptions): StackView {
     let map: StackPixelMap | null = null;
     const listeners = new Set<(next: StackPixelMap | null) => void>();
     // The real view appends its canvas into the host, so a pointer event
@@ -40,6 +42,7 @@ vi.mock("@ocelli/core", () => ({
     const record: Recorded = {
       calls: [],
       host,
+      petInterpolation: options.petInterpolation,
       present(next) {
         map = next;
         for (const listener of [...listeners]) listener(next);
@@ -94,6 +97,19 @@ const entries = (): StackEntry[] => [
 const display = (zoom = 1): StackDisplay => ({ window: null, invert: false, zoom, pan: { x: 0, y: 0 } });
 
 describe("F-301 AC23, OcelliStackView", () => {
+  it("F-328 forwards the PET option and replaces only the view whose option changed", async () => {
+    const props = { pool, entries: entries(), index: 0, display: display() };
+    const enabled = render(<OcelliStackView {...props} petInterpolation="linear" />);
+    render(<OcelliStackView {...props} />);
+    await act(async () => undefined);
+    expect(made.map((record) => record.petInterpolation)).toEqual(["linear", undefined]);
+    enabled.rerender(<OcelliStackView {...props} />);
+    await act(async () => undefined);
+    expect(made.map((record) => record.petInterpolation)).toEqual(["linear", undefined, undefined]);
+    expect(made[0]?.calls).toContain("destroy");
+    expect(made[1]?.calls).not.toContain("destroy");
+  });
+
   it("makes one view, and calls only on a change by value", async () => {
     const view = render(<OcelliStackView pool={pool} entries={entries()} index={0} display={display()} />);
     await act(async () => undefined);

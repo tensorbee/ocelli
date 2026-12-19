@@ -513,7 +513,7 @@ Qualify the packaged stack and target cine after the first npm release milestone
 | F-325 | E17.19 | S53.1 | Cut renderer CPU per image in dual-stack cine on the CPU raster with output bytes identical, by promoting the reviewed F-322 CPU experiments, and record the matched batch against the incumbent | All | 2w | F-322 | done |
 | F-326 | E17.20 | - | A masked Stops linear monochrome draw through the render session reserves the display and colour planes it reads, or is refused as unavailable by name, rather than refused with Extent on every frame, predates S53.1 | Rust | 1w | F-301 | pending |
 | F-327 | E19.18 | S53.1 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w | F-308, F-323, F-324, F-325 | done |
-| F-328 | E17.21 | S54.2 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | F-307, F-325 | in-progress |
+| F-328 | E17.21 | S54.2 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | F-307, F-325 | done |
 | F-329 | E19.19 | S54 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | F-327, F-330 | done |
 | F-330 | E19.20 | S54 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | F-327 | done |
 
