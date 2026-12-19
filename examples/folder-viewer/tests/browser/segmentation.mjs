@@ -3,6 +3,7 @@
 // The SEG's is (row 1.6, column 0.8), origin (0.8,0.4,0). Its middle
 // column covers displayed column 1 in both rows, including index -0.25.
 /* global remoteStagedMeta, mprCell, SEG_STALE_WAIT_MS */
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -389,43 +390,44 @@ export async function acquiredOverlay(url, chromium, fixtures, receipts) {
     assert.ok(previews.length > 0 && previews.every(revision => revision === undefined));
 
     await page.locator("#folder").setInputFiles(fixtures.acquired);
+    await page.locator("#sidebar-tab-segmentation").click();
     await page.locator("#acquired-seg-apply").waitFor({ state: "visible" });
     await canvasEquals(page, source);
     assert.equal(await page.locator("#series-list button").count(), 2);
     assert.deepEqual(actions, []);
-    await page.locator("#acquired-seg-file").selectOption({ label: "Compatible SEG" });
+    await viewerAction(page.locator("#acquired-seg-file"), "selectOption", { label: "Compatible SEG" });
     await receipts?.reach(page);
-    await page.locator("#acquired-seg-apply").click();
+    await viewerAction(page.locator("#acquired-seg-apply"), "click");
     const filled = await canvasEquals(page, fill, Boolean(receipts));
     const acceptedRevision = previews.find(revision => revision !== undefined);
     assert.ok(acceptedRevision);
     assert.match(actions.at(-1), /^select 0 /);
 
-    await page.locator("#acquired-seg-file").selectOption({ label: "Conflicting SEG" });
-    await page.locator("#acquired-seg-apply").click();
+    await viewerAction(page.locator("#acquired-seg-file"), "selectOption", { label: "Conflicting SEG" });
+    await viewerAction(page.locator("#acquired-seg-apply"), "click");
     await page.waitForFunction(() => document.getElementById("acquired-seg-status").textContent.includes("no coincident face-on"));
     await canvasEquals(page, fill);
     assert.ok(actions.at(-1).startsWith("select " + acceptedRevision + " "));
-    await page.locator("#toggle-overlays").click();
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await canvasEquals(page, hidden);
     assert.equal(previews.filter(Boolean).at(-1), acceptedRevision);
-    await page.locator("#toggle-overlays").click();
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await canvasEquals(page, fill);
 
     await page.keyboard.press("ArrowRight");
     await canvasEquals(page, source);
     await page.keyboard.press("ArrowLeft");
     await canvasEquals(page, fill);
-    await page.locator("#acquired-seg-file").selectOption({ label: "Compatible SEG" });
-    await page.locator("#acquired-seg-style").selectOption("outline");
-    await page.locator("#acquired-seg-apply").click();
+    await viewerAction(page.locator("#acquired-seg-file"), "selectOption", { label: "Compatible SEG" });
+    await viewerAction(page.locator("#acquired-seg-style"), "selectOption", "outline");
+    await viewerAction(page.locator("#acquired-seg-apply"), "click");
     await canvasEquals(page, outline);
-    await page.locator("#acquired-seg-clear").click();
+    await viewerAction(page.locator("#acquired-seg-clear"), "click");
     const cleared = await canvasEquals(page, source, Boolean(receipts));
     assert.match(actions.at(-1), /^clear /);
     receipts?.settle({ route: "native-acquired-canvas-2d", filled, cleared, acceptedRevision });
-    await page.locator("#acquired-seg-style").selectOption("fill");
-    await page.locator("#acquired-seg-apply").click();
+    await viewerAction(page.locator("#acquired-seg-style"), "selectOption", "fill");
+    await viewerAction(page.locator("#acquired-seg-apply"), "click");
     await canvasEquals(page, fill);
     const beforeSwitch = previews.length;
     await page.getByRole("button", { name: /Other CT/ }).click();
@@ -485,9 +487,9 @@ async function acquiredRtOverlay(url, chromium, fixture, receipts) {
     const clear = page.locator("#acquired-seg-clear");
     assert.equal(await page.locator("#series-list button").count(), 1);
     assert.deepEqual(requests, []);
-    await picker.selectOption({ label: "BINARY Style Control" });
-    await style.selectOption("fill");
-    await picker.selectOption({ label: "RT Ring" });
+    await viewerAction(picker, "selectOption", { label: "BINARY Style Control" });
+    await viewerAction(style, "selectOption", "fill");
+    await viewerAction(picker, "selectOption", { label: "RT Ring" });
     await assertOutline(style);
     await receipts?.reach(page);
     const accepted = receipts && page.waitForResponse(response => route(response, "/overlay/acquired"));
@@ -510,7 +512,7 @@ async function acquiredRtOverlay(url, chromium, fixture, receipts) {
         channels: reply.headers()["x-ocelli-channels"] };
     }
 
-    await picker.selectOption({ label: "Crossed RT Ring" });
+    await viewerAction(picker, "selectOption", { label: "Crossed RT Ring" });
     await assertOutline(style);
     const refusal = page.waitForResponse(response =>
       new URL(response.url()).pathname === "/overlay/acquired" && !response.ok());
@@ -535,7 +537,7 @@ async function acquiredRtOverlay(url, chromium, fixture, receipts) {
     const cleared = await pixels();
     assert.match(requests.at(-1), /^clear /u);
     if (receipts) native.clearAction = (await released).request().postData();
-    await picker.selectOption({ label: "BINARY Style Control" });
+    await viewerAction(picker, "selectOption", { label: "BINARY Style Control" });
     assert.equal(await style.isDisabled(), false);
     assert.equal(await style.inputValue(), "fill");
     if (receipts) {
@@ -591,7 +593,7 @@ async function acquiredSurfaceOverlay(url, chromium, fixture, receipts) {
     const style = page.locator("#acquired-seg-style");
     const apply = page.locator("#acquired-seg-apply");
     const clear = page.locator("#acquired-seg-clear");
-    await picker.selectOption({ label: "Planar Surface" });
+    await viewerAction(picker, "selectOption", { label: "Planar Surface" });
     assert.equal(await style.inputValue(), "outline");
     assert.equal(await style.isDisabled(), true);
     assert.equal(await apply.isVisible(), true);
@@ -720,15 +722,15 @@ async function exercisePlanarColourOrder(page) {
   await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "axial" &&
     viewports[activeCell].mprShownSnap.index === 2);
   const base = await planarPixels(page, 100);
-  await page.locator("#acquired-seg-file").selectOption({ label: "Planar Surface" });
-  await page.locator("#acquired-seg-style").selectOption("outline");
-  await page.locator("#acquired-seg-apply").click();
+  await viewerAction(page.locator("#acquired-seg-file"), "selectOption", { label: "Planar Surface" });
+  await viewerAction(page.locator("#acquired-seg-style"), "selectOption", "outline");
+  await viewerAction(page.locator("#acquired-seg-apply"), "click");
   await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 1);
   // Straight alpha over the already windowed byte 100. At alpha 128,
   // (255 * 128 + 100 * 127) / 255 rounds to 178 and 100 * 127 / 255 to 50.
   const boundary = [6, 7, 8, 11, 13, 16, 17, 18];
   const blended = await planarPixels(page, 100, boundary, [178, 50, 50, 255]);
-  await page.locator("#acquired-seg-clear").click();
+  await viewerAction(page.locator("#acquired-seg-clear"), "click");
   await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 2);
   const cleared = await planarPixels(page, 100);
   assert.deepEqual(cleared, base);
@@ -746,14 +748,14 @@ async function exerciseBinaryAndContour(page, plane) {
     viewports[activeCell].mprShownSnap.index === 2);
   await planarPixels(page, 40);
 
-  await picker.selectOption({ label: "Filled BINARY Square" });
-  await style.selectOption("both");
+  await viewerAction(picker, "selectOption", { label: "Filled BINARY Square" });
+  await viewerAction(style, "selectOption", "both");
   await apply.click();
   await revision(1);
   // The nine source bits cover x=1..3 and y=1..3. Only the centre
   // has four same-label neighbours. Its alpha-128 white blends to 148.
   const fillAndOutline = await planarPixels(page, 40, ring, white, [148, 148, 148, 255]);
-  await style.selectOption("outline");
+  await viewerAction(style, "selectOption", "outline");
   await apply.click();
   await revision(2);
   const outline = await planarPixels(page, 40, ring, white);
@@ -761,12 +763,12 @@ async function exerciseBinaryAndContour(page, plane) {
   await choosePicker(page, plane, "coronal");
   await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "coronal" &&
     viewports[activeCell].mprShownSnap.index === 2);
-  await picker.selectOption({ label: "Planar RT Ring" });
+  await viewerAction(picker, "selectOption", { label: "Planar RT Ring" });
   await apply.click();
   await revision(3);
   const chord = [11, 12, 13];
   const held = await planarPixels(page, 40, chord);
-  await picker.selectOption({ label: "Disjoint Cut Ring" });
+  await viewerAction(picker, "selectOption", { label: "Disjoint Cut Ring" });
   await apply.click();
   await page.waitForFunction(() => document.getElementById("acquired-seg-status").textContent.includes("seg-contour"));
   const refusal = await page.evaluate(() => window.segVolumeReplies.find(reply => reply.name === "seg-contour"));
@@ -776,7 +778,7 @@ async function exerciseBinaryAndContour(page, plane) {
   await revision(3);
   assert.deepEqual(await planarPixels(page, 40, chord), held);
 
-  await page.locator("#acquired-seg-clear").click();
+  await viewerAction(page.locator("#acquired-seg-clear"), "click");
   await revision(4);
   await planarPixels(page, 40);
   return { fillAndOutline, outline, held, contourRefused: refusal.name, cleared: true };
@@ -862,7 +864,7 @@ async function exercisePlanarOverlay(page, plane, receipts) {
   const chord = [11, 12, 13];
   await mode("axial");
   await planarPixels(page, 40);
-  await picker.selectOption({ label: "Planar RT Ring" });
+  await viewerAction(picker, "selectOption", { label: "Planar RT Ring" });
   assert.equal(await page.locator("#acquired-seg-style").inputValue(), "outline");
   await receipts?.reach(page);
   await apply.click();
@@ -886,8 +888,8 @@ async function exercisePlanarOverlay(page, plane, receipts) {
       axial, coronal, clearOwner: await paintedPlanarOwner(page) });
   }
 
-  await picker.selectOption({ label: "Planar Surface" });
-  await page.locator("#acquired-seg-style").selectOption("outline");
+  await viewerAction(picker, "selectOption", { label: "Planar Surface" });
+  await viewerAction(page.locator("#acquired-seg-style"), "selectOption", "outline");
   await apply.click();
   await page.waitForFunction(() => viewports[activeCell].mprSeg?.revision === 3);
   // Source byte 40 and white 255 at 128/255 opacity round to 148.
@@ -898,7 +900,7 @@ async function exercisePlanarOverlay(page, plane, receipts) {
   await planarPixels(page, 40, ring, [148, 148, 148, 255]);
 
   const old = await selectorState();
-  await picker.selectOption({ label: "Planar RT Ring" });
+  await viewerAction(picker, "selectOption", { label: "Planar RT Ring" });
   await page.evaluate(() => { window.planarReplyTrace.holdNext = true; });
   await apply.click();
   const heldHandle = await page.waitForFunction(() => window.planarReplyTrace.held);
@@ -984,8 +986,8 @@ async function exerciseObliqueSurface(page, plane) {
   const axial = { mode: "axial", vertical: 0, columns: 5, rows: 5 };
   const cleanAxial = await surfaceGridPixels(page, axial, Array.from({ length: 25 }, () => base));
   assert.equal(cleanAxial.index, 2);
-  await picker.selectOption({ label: "Crossing Surface" });
-  await page.locator("#acquired-seg-style").selectOption("outline");
+  await viewerAction(picker, "selectOption", { label: "Crossing Surface" });
+  await viewerAction(page.locator("#acquired-seg-style"), "selectOption", "outline");
   await apply.click();
   await revision(1);
   // z=2 intersects S between (0,2,2) and (2,2,2). At 2 mm
@@ -1007,7 +1009,7 @@ async function exerciseObliqueSurface(page, plane) {
     const column = index % 11;
     return column >= 2 && column <= 8 ? base : outside;
   }));
-  await picker.selectOption({ label: "Crossing Surface" });
+  await viewerAction(picker, "selectOption", { label: "Crossing Surface" });
   await apply.click();
   await revision(3);
   // The turned plane obeys z-2=tan(40°)(x-2). S lies in z=y.
@@ -1100,7 +1102,7 @@ async function solidOnCanvas(page, channel) {
 async function openSolidPeer(page) {
   const first = page.locator('.cell[data-cell="0"]');
   const second = page.locator('.cell[data-cell="1"]');
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator('#layout-picker [aria-label="2 by 1"]').click();
   await second.click();
   await page.locator("#series-list button", { hasText: "Surface Peer" }).click();
@@ -1125,7 +1127,7 @@ async function exerciseSolidBudget(page, tier, first, canvas, peer, bytes) {
   const held = await state();
   const prior = await canvas.screenshot();
   const other = await peer.screenshot();
-  await picker.selectOption({ label: "Oversized Mesh" });
+  await viewerAction(picker, "selectOption", { label: "Oversized Mesh" });
   await apply.click();
   await page.waitForFunction(() => document.getElementById("acquired-seg-status").textContent.includes("seg-budget"));
   const pair = await page.evaluate(length => {
@@ -1155,13 +1157,13 @@ async function exerciseSolidBudget(page, tier, first, canvas, peer, bytes) {
   assert.ok(resized.width < first.width && resized.height < first.height);
   assert.deepEqual(await state(), held);
 
-  await picker.selectOption({ label: "Opaque Retry Pair" });
+  await viewerAction(picker, "selectOption", { label: "Opaque Retry Pair" });
   await apply.click();
   await page.waitForFunction(revision => viewports[activeCell]?.mprSeg?.revision === revision, held.revision + 1);
   assert.deepEqual(await solidOnCanvas(page, 0), resized);
   await mprCanvasRow(page, [255, 0, 255, 0], 4, null, peer);
 
-  await page.locator("#acquired-seg-clear").click();
+  await viewerAction(page.locator("#acquired-seg-clear"), "click");
   await page.waitForFunction(revision => viewports[activeCell]?.mprShownSnap?.mode === "acquired" &&
     viewports[activeCell]?.mprSeg?.revision === revision, held.revision + 2);
   await mprCanvasRow(page, [0, 0, 0, 0]);
@@ -1190,8 +1192,8 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   const style = page.locator("#acquired-seg-style");
   const apply = page.locator("#acquired-seg-apply");
   const notice = page.locator("#acquired-seg-status");
-  await picker.selectOption({ label: "Opaque Pair" });
-  await style.selectOption("solid");
+  await viewerAction(picker, "selectOption", { label: "Opaque Pair" });
+  await viewerAction(style, "selectOption", "solid");
   const selection = receipts && {
     file: await picker.locator("option:checked").textContent(), style: await style.inputValue(),
   };
@@ -1216,7 +1218,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   if (budgetBytes) return exerciseSolidBudget(page, tier, first, canvas, peer, budgetBytes);
   if (testUnsupported) {
     const held = await canvas.screenshot();
-    await picker.selectOption({ label: "Recommended Wireframe" });
+    await viewerAction(picker, "selectOption", { label: "Recommended Wireframe" });
     await apply.click();
     await page.waitForFunction(() => document.getElementById("acquired-seg-status").textContent.includes("seg-surface"));
     const refusal = await page.evaluate(() => window.segVolumeReplies.find(reply => reply.name === "seg-surface"));
@@ -1225,7 +1227,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
     assert.equal(await page.evaluate(() => viewports[activeCell].mprSeg.revision), 1);
     assert.deepEqual(await canvas.screenshot(), held);
 
-    await picker.selectOption({ label: "Opaque Pair" });
+    await viewerAction(picker, "selectOption", { label: "Opaque Pair" });
     await apply.click();
     await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 2);
     assert.deepEqual(await solidOnCanvas(page, 0), first);
@@ -1267,7 +1269,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
     await page.waitForFunction(() => Math.abs(viewports[activeCell]?.mprShownSnap?.controls?.zoom - 1) < 0.0001);
   }
 
-  await picker.selectOption({ label: "Other Frame Pair" });
+  await viewerAction(picker, "selectOption", { label: "Other Frame Pair" });
   await apply.click();
   await page.waitForFunction(() =>
     document.getElementById("acquired-seg-status").textContent.includes("seg-source"));
@@ -1302,7 +1304,7 @@ async function exerciseSolidSurface(page, tier, bound, devices, testRecovery, pe
   }, { width: reset.width, height: reset.height });
   const resized = await solidOnCanvas(page, 0);
   assert.ok(resized.width < reset.width && resized.height < reset.height);
-  await page.locator("#acquired-seg-clear").click();
+  await viewerAction(page.locator("#acquired-seg-clear"), "click");
   await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "acquired" &&
     viewports[activeCell]?.mprSeg?.revision === 2);
   const cleared = await mprCanvasRow(page, [0, 0, 0, 0]);
@@ -1407,18 +1409,18 @@ export async function mprOverlay(url, chromium, fixtures, tier, receipts) {
     const picker = page.locator("#acquired-seg-file");
     const apply = page.locator("#acquired-seg-apply");
     const clear = page.locator("#acquired-seg-clear");
-    await picker.selectOption({ label: "Compatible SEG" });
+    await viewerAction(picker, "selectOption", { label: "Compatible SEG" });
     await apply.click();
     await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 1);
     const shown = await mprCanvasRow(page, [0, 128, 0, 0]);
 
-    await picker.selectOption({ label: "Conflicting SEG" });
+    await viewerAction(picker, "selectOption", { label: "Conflicting SEG" });
     await apply.click();
     await page.waitForFunction(() => document.getElementById("acquired-seg-status").textContent.includes("seg-source"));
     await mprCanvasRow(page, [0, 128, 0, 0]);
 
     for (const [label, refusal] of [["Fractional SEG", "seg-fractional"], ["Label Map SEG", "seg-labelmap"]]) {
-      await picker.selectOption({ label });
+      await viewerAction(picker, "selectOption", { label });
       await apply.click();
       await page.waitForFunction(name => document.getElementById("acquired-seg-status").textContent.includes(name), refusal);
       assert.equal(await page.evaluate(() => viewports[activeCell].mprSeg.revision), 1);
@@ -1439,13 +1441,13 @@ export async function mprOverlay(url, chromium, fixtures, tier, receipts) {
     await choosePicker(page, plane, "oblique");
     await page.waitForFunction(() => viewports[activeCell]?.mprShownSnap?.mode === "oblique");
     await mprCanvasRow(page, [0, 0, 0, 0]);
-    await picker.selectOption({ label: "Central SEG" });
+    await viewerAction(picker, "selectOption", { label: "Central SEG" });
     await apply.click();
     await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 3);
     // The seven-column grid re-samples at 0.8 mm. The four probes fall
     // on acquired column centres, away from categorical cell boundaries.
     const oblique = await mprCanvasRow(page, [0, 128, 0, 0], 7, [0, 2, 4, 6]);
-    await page.locator("#acquired-seg-style").selectOption("outline");
+    await viewerAction(page.locator("#acquired-seg-style"), "selectOption", "outline");
     await apply.click();
     await page.waitForFunction(() => viewports[activeCell]?.mprSeg?.revision === 4);
     await mprCanvasRow(page, [0, 255, 0, 0], 7, [0, 2, 4, 6]);
@@ -1739,11 +1741,11 @@ async function proveEditingMprLimit(page, fixture, tier, devices) {
   assert.ok(devices.length > 0, "the worker must report its backend");
   assert.equal(webgpu ? "A" : webgl ? "B" : "C", tier, JSON.stringify(devices));
   const editor = page.locator("#seg-editor");
-  await editor.locator("summary").click();
+  await viewerAction(editor.locator("summary"), "click");
   assert.equal(await editor.locator("#seg-edit-tool").isEnabled(), false);
   assert.equal(await editor.locator("#seg-editor-limit").textContent(),
     "Segmentation editing is unavailable on MPR and 3D views.");
-  await editor.locator("summary").click();
+  await viewerAction(editor.locator("summary"), "click");
   await choosePicker(page, plane, "stack");
   await canvasEquals(page, source);
 }
@@ -1775,8 +1777,8 @@ async function editingStaleBound(url, binary, chromium, scratch) {
     assert.equal(await page.evaluate(() => SEG_STALE_WAIT_MS), 1000);
     await page.locator("#folder").setInputFiles(folder);
     await editingPixels(page);
-    await page.locator("#seg-editor summary").click();
-    await page.locator("#seg-edit-tool").selectOption("brush");
+    await viewerAction(page.locator("#seg-editor summary"), "click");
+    await viewerAction(page.locator("#seg-edit-tool"), "selectOption", "brush");
     const brushAt = async ([x, y]) => {
       const at = await page.evaluate(([column, row]) => imageToClient(viewports[activeCell], { x: column, y: row }), [x, y]);
       await page.mouse.move(at.x, at.y);
@@ -1855,12 +1857,12 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     if (mprFixture) await proveEditingMprLimit(page, mprFixture, tier, devices);
     await page.locator("#folder").setInputFiles(folder);
     await editingPixels(page);
-    await page.locator("#seg-editor summary").click();
+    await viewerAction(page.locator("#seg-editor summary"), "click");
     const tool = page.locator("#seg-edit-tool");
-    await page.locator("#one-to-one").click();
+    await viewerAction(page.locator("#one-to-one"), "click");
     assert.equal(await tool.isEnabled(), false);
     assert.equal(await page.locator("#seg-editor-limit").textContent(), "Leave 1:1 display to edit a segmentation.");
-    await page.locator("#fit").click();
+    await viewerAction(page.locator("#fit"), "click");
     const beforeBrush = await editingPixels(page, [], sourceReadback);
     assert.equal(await tool.isEnabled(), true);
     if (receipts) await receipts.reach(page, "#seg-edit-tool");
@@ -1883,7 +1885,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       await page.mouse.up();
     };
     const gesture = async (kind, points, onMove = null) => {
-      await tool.selectOption(kind);
+      await viewerAction(tool, "selectOption", kind);
       const reply = actionReply(kind);
       await mouse(points, onMove);
       const response = await reply;
@@ -1892,7 +1894,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     };
     const history = async (control, kind, expected, readback = null) => {
       const reply = actionReply(kind);
-      await page.locator("#" + control + "-button").click();
+      await viewerAction(page.locator("#" + control + "-button"), "click");
       assert.ok((await reply).ok());
       return editingPixels(page, expected, readback);
     };
@@ -1900,7 +1902,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     const all = Array.from({ length: 25 }, (_, index) => index);
     const drawShortMark = async (points) => {
       const count = await page.evaluate(() => [...notes.values()].flat().length);
-      await page.locator("#tool-length").click();
+      await viewerAction(page.locator("#tool-length"), "click");
       await mouse(points);
       await page.waitForFunction(prior => [...notes.values()].flat().length === prior + 1, count);
     };
@@ -1958,9 +1960,9 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       await page.keyboard.press(key);
     };
 
-    await page.locator("#tool-pan").click();
+    await viewerAction(page.locator("#tool-pan"), "click");
     await mouse([[2.5, 2.5], [2.8, 2.9]]);
-    await page.locator("#tool-zoom").click();
+    await viewerAction(page.locator("#tool-zoom"), "click");
     await mouse([[2.5, 2.5], [2.5, 2.75]]);
     const brush = await gesture("brush", [[2.5, 2.5]], async () => {
       await page.waitForFunction(() => {
@@ -1988,12 +1990,12 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     const filled = await editingPixels(page, all, sourceReadback);
 
     const undone = await history("undo", "undo", cross, sourceReadback);
-    await page.locator("#undo-button").click();
+    await viewerAction(page.locator("#undo-button"), "click");
     await page.waitForFunction(() => notes.size === 0);
     await editingPixels(page, cross);
     await history("undo", "undo", []);
     await history("redo", "redo", cross);
-    await page.locator("#redo-button").click();
+    await viewerAction(page.locator("#redo-button"), "click");
     await page.waitForFunction(() => notes.size > 0);
     await editingPixels(page, cross);
     const redone = await history("redo", "redo", all, sourceReadback);
@@ -2005,20 +2007,20 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     assert.equal(await page.locator("#redo-button").isEnabled(), false);
     await editingPixels(page, cross);
 
-    await page.locator("#seg-shape").selectOption("circle");
+    await viewerAction(page.locator("#seg-shape"), "selectOption", "circle");
     const erased = await gesture("erase", [[2.5, 2.5]]);
     assert.equal(erased.changed, 5);
     await editingPixels(page);
-    await page.locator("#seg-shape").selectOption("rectangle");
-    await page.locator("#seg-threshold-start").fill("39");
-    await page.locator("#seg-threshold-end").fill("41");
+    await viewerAction(page.locator("#seg-shape"), "selectOption", "rectangle");
+    await viewerAction(page.locator("#seg-threshold-start"), "fill", "39");
+    await viewerAction(page.locator("#seg-threshold-end"), "fill", "41");
     // The edges fall between adjacent sample centres, enclosing the nine expected samples.
     const threshold = await gesture("threshold", [[1.25, 1.25], [3.75, 3.75]]);
     assert.equal(threshold.changed, 9, "threshold uses rescaled 40 HU rather than stored 20");
     await editingPixels(page, [6, 7, 8, 11, 12, 13, 16, 17, 18]);
     await gesture("erase", [[1.25, 1.25], [3.75, 3.75]]);
     await editingPixels(page);
-    await page.locator("#seg-shape").selectOption("circle");
+    await viewerAction(page.locator("#seg-shape"), "selectOption", "circle");
     const circle = await gesture("threshold", [[2.5, 2.5]]);
     assert.equal(circle.changed, 5);
     await editingPixels(page, cross);
@@ -2030,7 +2032,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
 
     const chosen = await gesture("select", [[2.5, 2.5]]);
     assert.equal(chosen.selected, 1);
-    await page.locator("#seg-label").fill("Edited foreground");
+    await viewerAction(page.locator("#seg-label"), "fill", "Edited foreground");
     // F-313 AC1. The next slice's preview still names the old revision while
     // the reply is held, and the native session refuses it seg-stale. The
     // slice is still painted at the edit's revision once the reply lands,
@@ -2039,7 +2041,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     // preview goes out and is refused before the reply is released.
     const heldLabel = await holdEditReply();
     const label = actionReply("label");
-    await page.locator("#seg-label-apply").click();
+    await viewerAction(page.locator("#seg-label-apply"), "click");
     assert.equal(await heldLabel.held, true);
     const stalePreview = staleRefusal();
     await pressDuringEdit("ArrowRight");
@@ -2065,7 +2067,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     assert.equal(lastKey.changed, 25);
     await editingPixels(page, all);
     const interpolate = actionReply("interpolate");
-    await page.locator("#seg-interpolate").click();
+    await viewerAction(page.locator("#seg-interpolate"), "click");
     const middle = await interpolate;
     assert.ok(middle.ok());
     assert.equal((await middle.json()).changed, 25);
@@ -2073,11 +2075,11 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     await editingPixels(page, all);
 
     const setSegment = async (number, name, colour) => {
-      await page.locator("#seg-segment").fill(String(number));
-      await page.locator("#seg-label").fill(name);
-      await page.locator("#seg-colour").selectOption(colour);
+      await viewerAction(page.locator("#seg-segment"), "fill", String(number));
+      await viewerAction(page.locator("#seg-label"), "fill", name);
+      await viewerAction(page.locator("#seg-colour"), "selectOption", colour);
       const done = actionReply("label");
-      await page.locator("#seg-label-apply").click();
+      await viewerAction(page.locator("#seg-label-apply"), "click");
       assert.ok((await done).ok());
     };
     // F-313 AC2. An edit from slice 0 is held before the native session
@@ -2087,11 +2089,11 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     await step("ArrowLeft", 0);
     await editingPixels(page, all);
     const heldSegment = await holdEditReply(true);
-    await page.locator("#seg-segment").fill("17");
-    await page.locator("#seg-label").fill("Retained white segment");
-    await page.locator("#seg-colour").selectOption("white");
+    await viewerAction(page.locator("#seg-segment"), "fill", "17");
+    await viewerAction(page.locator("#seg-label"), "fill", "Retained white segment");
+    await viewerAction(page.locator("#seg-colour"), "selectOption", "white");
     const named = actionReply("label");
-    await page.locator("#seg-label-apply").click();
+    await viewerAction(page.locator("#seg-label-apply"), "click");
     assert.equal(await heldSegment.held, true);
     await pressDuringEdit("ArrowRight");
     await page.waitForFunction(() => viewports[activeCell].viewIndex === 1
@@ -2099,7 +2101,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     heldSegment.release();
     assert.ok((await named).ok());
     await currentPaint(1);
-    await page.locator("#seg-radius").fill("0.25");
+    await viewerAction(page.locator("#seg-radius"), "fill", "0.25");
     assert.equal((await gesture("brush", [[2.5, 2.5]])).changed, 1);
     await editingPixels(page, all);
     await setSegment(9, "Omitted segment", "none");
@@ -2110,7 +2112,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     if (receipts) await receipts.reach(page, "#seg-export");
     const exportResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/seg-export");
     const exported = page.waitForEvent("download");
-    await page.locator("#seg-export").click();
+    await viewerAction(page.locator("#seg-export"), "click");
     const snapshot = await exportResponse;
     assert.equal(snapshot.headers()["x-ocelli-seg-map"], "1:1,17:2");
     assert.equal(snapshot.headers()["x-ocelli-seg-skipped"], "9");
@@ -2123,7 +2125,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     assert.equal(bytes.subarray(128, 132).toString("ascii"), "DICM");
     await page.locator("#folder").setInputFiles(folder);
     const reloaded = await editingPixels(page, [], sourceReadback);
-    await page.locator("#acquired-seg-apply").click();
+    await viewerAction(page.locator("#acquired-seg-apply"), "click");
     const importedFirst = await editingPixels(page, all, sourceReadback);
     await step("ArrowRight", 1);
     const importedSecond = await editingPixels(page, exportedMask, sourceReadback);
@@ -2142,7 +2144,7 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       await route.fulfill({ response });
     }, { times: 1 });
     try {
-      await tool.selectOption("erase");
+      await viewerAction(tool, "selectOption", "erase");
       const settled = actionReply("erase");
       await mouse([[2.5, 2.5]]);
       const prior = await held;
@@ -2177,16 +2179,16 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
     // F-313 S1. A second cell of the same series in 1:1 display cannot edit,
     // but its key names the session's revision, so an edit from the first
     // cell redraws it at the new revision.
-    await page.locator("#tool-pan").click();
-    await tool.selectOption("");
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#tool-pan"), "click");
+    await viewerAction(tool, "selectOption", "");
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [aria-label="2 by 1"]').click();
     await page.locator('.cell[data-cell="1"]').click();
     await page.waitForFunction(() => activeCell === 1);
     await page.locator("#series-list button", { hasText: "Editing series" }).click();
     await page.waitForFunction(() => viewports[1].seriesKey === viewports[0].seriesKey
       && viewports[1].paintedImage === currentImage(viewports[1]));
-    await page.locator("#one-to-one").click();
+    await viewerAction(page.locator("#one-to-one"), "click");
     await page.waitForFunction(() => viewports[1].zoomMode === "one"
       && viewports[1].paintedImage === currentImage(viewports[1]));
     assert.equal(await page.locator("#seg-editor-limit").textContent(), "Leave 1:1 display to edit a segmentation.");

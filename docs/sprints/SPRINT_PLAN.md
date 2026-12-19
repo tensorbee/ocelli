@@ -755,7 +755,7 @@ _S46 to S55, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S54.1, 34 stories, 129 engineer-weeks._
+_S47 to S54.2, 35 stories, 130 engineer-weeks._
 
 #### Sprint S47
 
@@ -922,21 +922,40 @@ _S53.1 to S54.2, 8 stories, 17 engineer-weeks._
 
 **Goal**: Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host.
 
+**Viewer integration.** Exercise the existing Playback ribbon, speed control
+and frame scrubber with the Windows native backend.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-312 | E4.17 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w |
 
 #### Sprint S54.2
 
-**Goal**: Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment.
+**Goal**: Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment, Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w |
+| F-331 | E38.90 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w |
+
+#### Ribbon placement in later viewer work
+
+F-331 in S54.2 establishes the folder viewer ribbon and contextual
+sidebar. When a later story adds a visible action, its design names
+the existing ribbon tab or sidebar that owns it and the conditions
+under which it is available. Exercise the visible control with pointer
+and keyboard and check that switching tabs preserves the active view.
+Compute and infrastructure stories use the existing controls when
+they supply a new implementation of an existing feature.
 
 #### Sprint S55
 
 **Goal**: Chunk-cost indicator surface, 4D and time-series as a first-class chunked axis.
+
+**Viewer integration.** Keep playback commands in Playback. During the 4D
+design, evaluate separate Slice and Time controls on the persistent frame
+rail. Use View or Inspect for chunk cost details if the indicator is exposed
+in the folder viewer.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -961,6 +980,9 @@ _S56 to S61, 7 stories, 68 engineer-weeks._
 
 **Goal**: Region growing and interactive segmentation kernels.
 
+**Viewer integration.** Place any interactive region-growing controls in
+Segmentation.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-126 | E31.2 | Region growing and interactive segmentation kernels | Rust | 12w |
@@ -969,6 +991,9 @@ _S56 to S61, 7 stories, 68 engineer-weeks._
 
 **Goal**: Filtering: denoise, smooth, sharpen, gradient.
 
+**Viewer integration.** If filtering is exposed in the viewer, put its entry
+in Image and its settings in View.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-127 | E31.3 | Filtering: denoise, smooth, sharpen, gradient | Rust | 10w |
@@ -976,6 +1001,9 @@ _S56 to S61, 7 stories, 68 engineer-weeks._
 #### Sprint S59
 
 **Goal**: Per-frame histogram and ROI statistics on GPU, Tier-B fallback path for every kernel.
+
+**Viewer integration.** Connect histogram output to View and selected-region
+statistics to Annotations. Preserve the existing controls across GPU tiers.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -986,6 +1014,9 @@ _S56 to S61, 7 stories, 68 engineer-weeks._
 
 **Goal**: Full-resolution MPR and oblique resampling on compute.
 
+**Viewer integration.** Use Compare for MPR layout and orientation entry
+points. Keep controls that act on one plane with that viewport.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-129 | E31.5 | Full-resolution MPR and oblique resampling on compute | Rust | 10w |
@@ -993,6 +1024,9 @@ _S56 to S61, 7 stories, 68 engineer-weeks._
 #### Sprint S61
 
 **Goal**: Registration refinement kernels.
+
+**Viewer integration.** If registration refinement gains a viewer action,
+place it with the registration comparison in Compare.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1007,6 +1041,9 @@ _S62 to S66, 8 stories, 57 engineer-weeks._
 #### Sprint S62
 
 **Goal**: ONNX Runtime Web on WebGPU with GPU-resident tensors, GSPS write.
+
+**Viewer integration.** Place any viewer GSPS export in Annotations alongside
+the related document actions.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1026,6 +1063,9 @@ _S62 to S66, 8 stories, 57 engineer-weeks._
 
 **Goal**: Prompt surface: point, box, and 3D propagation, Bulk annotations tier for very large object counts.
 
+**Viewer integration.** Use Segmentation for point, box and propagation
+prompts. Keep the selected annotation and its editing controls in Annotations.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-134 | E32.3 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w |
@@ -1035,6 +1075,9 @@ _S62 to S66, 8 stories, 57 engineer-weeks._
 
 **Goal**: Annotation provenance: tool, version, algorithm, operator.
 
+**Viewer integration.** If the viewer exposes annotation provenance, show it
+with the selected annotation's properties.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-142 | E34.4 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w |
@@ -1042,6 +1085,9 @@ _S62 to S66, 8 stories, 57 engineer-weeks._
 #### Sprint S66
 
 **Goal**: Result to DICOM SEG with model and prompt provenance.
+
+**Viewer integration.** Use Segmentation for DICOM SEG export and its
+provenance details.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1057,6 +1103,9 @@ _S67 to S75, 11 stories, 104 engineer-weeks._
 
 **Goal**: Window Management API: enumeration, placement, persistence, Render attestation: presentation state plus output hash.
 
+**Viewer integration.** Use Compare for display placement and arrangement. If
+the viewer exposes render-attestation details, place them in Inspect.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-136 | E33.1 | Window Management API: enumeration, placement, persistence | TS | 8w |
@@ -1065,6 +1114,9 @@ _S67 to S75, 11 stories, 104 engineer-weeks._
 #### Sprint S68
 
 **Goal**: Multi-window session state sync across displays, Per-display calibration probe and DICOM Part 14 reporting.
+
+**Viewer integration.** Keep display selection with the Compare workspace
+controls. Put any viewer calibration report in Inspect.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1099,6 +1151,9 @@ _S67 to S75, 11 stories, 104 engineer-weeks._
 
 **Goal**: CRDT over viewport presentation state.
 
+**Viewer integration.** Exercise synchronised viewport state through the
+existing Navigate, Image and Compare controls.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-154 | E37.1 | CRDT over viewport presentation state | Rust+TS | 12w |
@@ -1106,6 +1161,9 @@ _S67 to S75, 11 stories, 104 engineer-weeks._
 #### Sprint S73
 
 **Goal**: Shared annotation editing with conflict resolution.
+
+**Viewer integration.** Use Annotations for shared editing and annotation
+conflict resolution.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1115,6 +1173,9 @@ _S67 to S75, 11 stories, 104 engineer-weeks._
 
 **Goal**: Presence: cursors, viewport follow, participant list.
 
+**Viewer integration.** Keep participant and follow controls together. Decide
+with S75 whether the session needs a contextual ribbon tab.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-156 | E37.3 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w |
@@ -1122,6 +1183,9 @@ _S67 to S75, 11 stories, 104 engineer-weeks._
 #### Sprint S75
 
 **Goal**: Transport, auth and session lifecycle.
+
+**Viewer integration.** Keep session lifecycle and participant controls
+together. Coordinate their placement with the S74 presence controls.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1137,6 +1201,9 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 
 **Goal**: Runtime pyramid discovery from VL Whole Slide Microscopy metadata.
 
+**Viewer integration.** If slide levels are exposed as controls, place zoom
+and level navigation in Navigate.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-143 | E35.1 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w |
@@ -1144,6 +1211,9 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 #### Sprint S77
 
 **Goal**: Frame-level DICOMweb tile retrieval and tile cache.
+
+**Viewer integration.** Exercise slide tile loading through the existing
+Navigate controls, including zoom and pan.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1153,6 +1223,9 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 
 **Goal**: ICC colour management pipeline.
 
+**Viewer integration.** Keep colour-management details in Inspect if the
+viewer exposes them.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-145 | E35.3 | ICC colour management pipeline | Rust | 10w |
@@ -1160,6 +1233,9 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 #### Sprint S79
 
 **Goal**: Additive multi-channel blending for immunofluorescence.
+
+**Viewer integration.** Use Image for the channel display entry and View for
+the active channels and blend settings.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
@@ -1169,6 +1245,9 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 
 **Goal**: Unified viewport model: WSI and volume in one scene graph.
 
+**Viewer integration.** Use Compare for mixed slide and volume layouts, with
+Navigate reflecting the active viewport's available controls.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-147 | E35.5 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w |
@@ -1177,6 +1256,9 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 
 **Goal**: Cross-modality annotation correlation.
 
+**Viewer integration.** Keep correlation controls with the selected annotation
+in Annotations. Use Compare for linked viewports.
+
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-148 | E35.6 | Cross-modality annotation correlation | Rust | 12w |
@@ -1184,6 +1266,10 @@ _S76 to S82, 7 stories, 74 engineer-weeks._
 #### Sprint S82
 
 **Goal**: Multi-server data sources within one study.
+
+**Viewer integration.** Keep study-source selection with the existing source
+controls and expose the active image's source in Inspect if the viewer reports
+it.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|

@@ -1,7 +1,7 @@
 # Migration
 
-**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306, F-307, F-322
-**Last updated:** 2026-12-13
+**F-IDs that contributed:** F-108, F-106, F-107, F-109, F-306, F-307, F-322, F-328
+**Last updated:** 2026-12-19
 
 The library enables on a plain DOM element. `enableElement` in
 `packages/core` registers one element and dispatches Ocelli event names on
@@ -59,6 +59,13 @@ The adapter moves the trailing client frame selector into the stack entry.
 The consumer expects a complete Part 10 file at the URL that precedes it.
 The trial exercised this contract on synthetic responses. The F-299 AC16
 check of live route responses remains operator-owned.
+
+For PET smoothing, import the stack APIs from `@ocelli/core` and pass
+`petInterpolation: "linear"` to `createStackView`, or to
+`OcelliStackView` in a React integration. The packaged option replaces
+the target's installed-file PET patch. Stage both Wasm modules from the
+matching `@ocelli/wasm` package. Keep the target's existing CSS-pixel
+overlay mapping.
 Overlay drawing and hit testing use the currently presented frame's affine
 in CSS pixels. Changing the requested slice suppresses interaction with
 the old frame and cancels an unfinished mask gesture. A completed rectangle

@@ -40,6 +40,8 @@ export interface OcelliStackViewProps {
   readonly display: StackDisplay;
   readonly className?: string;
   readonly frameBudgetBytes?: number;
+  /** Opt in to the Core stack view's linear sampling for monochrome PT. */
+  readonly petInterpolation?: "linear";
   readonly onShown?: (result: ShowResult) => void;
   readonly viewRef?: (view: StackView | null) => void;
   /** F-305. Drawn above the canvas from the presented bitmap's map. */
@@ -216,6 +218,7 @@ export function OcelliStackView({
   display,
   className,
   frameBudgetBytes,
+  petInterpolation,
   onShown,
   viewRef,
   overlay,
@@ -224,6 +227,7 @@ export function OcelliStackView({
   const view = useStackView(host, {
     pool,
     ...(frameBudgetBytes === undefined ? {} : { frameBudgetBytes }),
+    ...(petInterpolation === undefined ? {} : { petInterpolation }),
   });
   const latest = useRef({ onShown, viewRef, display, entries });
   useEffect(() => {

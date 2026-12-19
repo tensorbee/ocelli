@@ -1,6 +1,7 @@
 /* global seriesList, WheelEvent, requestAnimationFrame, remoteOwner, remotePairs, signalCurrent */
 // Synthetic local waveform page control. No measurement, security or trap work.
 // Extra real-pan and resize draft, pending independent preflight.
+import { viewerAction } from "./viewer-tool.mjs";
 import { newRemoteObservationPage } from "./dicomweb.mjs";
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
@@ -208,7 +209,7 @@ async function main() {
       'tool-wl', 'tool-wlregion', 'tool-length', 'tool-rect', 'tool-text', 'key-image'];
     for (const id of refusedControls) {
       await page.evaluate(() => {document.getElementById('status').textContent = '';});
-      await page.locator('#' + id).click();
+      await viewerAction(page.locator('#' + id), 'click');
       const refusal = await page.evaluate(async () => {
         await new Promise(requestAnimationFrame);
         const vp = activeViewport();
@@ -348,7 +349,7 @@ async function main() {
     // Actual committed cell hide/reveal keeps its held record without a refetch.
     await page.click('#source-dicomweb');
     await page.waitForFunction(() => document.getElementById('remote').hidden);
-    await page.click('#layout');
+    await viewerAction(page.locator('#layout'), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     await page.locator('.cell[data-cell="1"]').click();
     await page.locator('#series-list button', {hasText: 'Caliper synthetic'}).click();
@@ -363,7 +364,7 @@ async function main() {
       return {view: JSON.stringify(owner.view), load: vp.loadToken};
     });
     const beforeHideRequests = requests.filter(r => r.path === '/waveform').length;
-    await page.click('#layout');
+    await viewerAction(page.locator('#layout'), "click");
     await page.locator('#layout-picker [data-columns="1"][data-rows="1"]').click();
     const hiddenSignal = await page.evaluate(() => {
       const vp = viewports[1], owner = vp.signal; window.__f265LayoutOldButton.click();
@@ -373,7 +374,7 @@ async function main() {
     });
     assert.equal(hiddenSignal.hidden, true); assert.equal(hiddenSignal.owner, true); assert.equal(hiddenSignal.record, true);
     assert.equal(hiddenSignal.view, layoutBefore.view); assert.equal(hiddenSignal.notEligible, true); assert.equal(hiddenSignal.retired, true);
-    await page.click('#layout');
+    await viewerAction(page.locator('#layout'), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     await page.waitForFunction(() => !viewports[1].dom.cell.hidden && viewports[1].signalDisplayed && !viewports[1].signal.raf);
     await page.locator('.cell[data-cell="1"]').click();
@@ -393,7 +394,7 @@ async function main() {
     assert.equal(revealedSignal.qualified, true); assert.ok(revealedSignal.load > layoutBefore.load);
     assert.deepEqual(revealedSignal.traces, [true, true, true]);
     assert.equal(requests.filter(r => r.path === '/waveform').length, beforeHideRequests);
-    await page.click('#layout');
+    await viewerAction(page.locator('#layout'), "click");
     await page.locator('#layout-picker [data-columns="1"][data-rows="1"]').click();
     await page.locator('#series-list button', {hasText: 'OT'}).click();
     await page.waitForFunction(() => {

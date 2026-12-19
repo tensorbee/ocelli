@@ -31,6 +31,8 @@ interface FakeRender {
   readonly namespace: Record<string, unknown>;
   readonly calls: Call[];
   trapOnPublish: boolean;
+  refuseNextPublish: boolean;
+  enforceAdoptedIdentity: boolean;
   /** What `accept_voi_lut(enable 1)` answers. */
   voiAnswer: number;
   /** F-301. The record kinds of every applied batch, in order. */
@@ -46,6 +48,7 @@ interface FakeRender {
   releaseKeeps: boolean;
   /** The cache export accepts the wire but the session keeps nothing. */
   cacheKeepsNothing: boolean;
+  refuseResize: boolean;
 }
 
 /** Count the packed records and read the Scroll steps, transport only. */
@@ -69,6 +72,7 @@ function fakeRender(): FakeRender {
   let allocated = 0;
   let epoch = 0;
   let selected = 0;
+  let adopted: number | null = null;
   let lutInstalled = false;
   // Each kept index with the identity the session keys it by: content,
   // columns and rows, so a residency query must name all three.
@@ -79,12 +83,15 @@ function fakeRender(): FakeRender {
     namespace: {},
     calls,
     trapOnPublish: false,
+    refuseNextPublish: false,
+    enforceAdoptedIdentity: false,
     voiAnswer: 1,
     batches: [],
     inverts: [],
     ring: null,
     releaseKeeps: false,
     cacheKeepsNothing: false,
+    refuseResize: false,
   };
   const record = (name: string, args: unknown[]): void => {
     calls.push({ name, args });
@@ -124,6 +131,7 @@ function fakeRender(): FakeRender {
       const index = args[5] as number;
       if (args[6] !== epoch || index !== selected || args[1] !== allocated) return 0;
       committed.set(index, identity(args[7], args[3], args[4]));
+      adopted = index;
       lutInstalled = false;
       return 1;
     },
@@ -133,12 +141,14 @@ function fakeRender(): FakeRender {
       const index = args[5] as number;
       if (args[6] !== epoch || index !== selected || args[1] !== allocated) return 0;
       committed.set(index, identity(args[7], args[3], args[4]));
+      adopted = index;
       lutInstalled = false;
       return 1;
     },
     configure_stack: () => {
       epoch += 1;
       selected = 0;
+      adopted = null;
       committed.clear();
       lutInstalled = false;
       return epoch;
@@ -149,6 +159,7 @@ function fakeRender(): FakeRender {
     },
     apply_frame_commands_with_aspect: (...args: unknown[]) => {
       record("apply_frame_commands_with_aspect", args);
+      if (fake.enforceAdoptedIdentity && args[2] !== adopted) return 0;
       return apply(slot(args[1] as number));
     },
     copy_state: () => {
@@ -164,7 +175,10 @@ function fakeRender(): FakeRender {
       const hit = args[1] === epoch && committed.has(args[0] as number);
       // The session installs the shown frame's cached table or drops any
       // installed one. This fake caches none, so a hit drops it.
-      if (hit) lutInstalled = false;
+      if (hit) {
+        adopted = args[0] as number;
+        lutInstalled = false;
+      }
       return hit ? 1 : 0;
     },
     release_series: (...args: unknown[]) => {
@@ -215,10 +229,19 @@ function fakeRender(): FakeRender {
       return (fake.ring ?? new Uint8Array(16)).slice();
     },
     bindCpuCanvas: (...args: unknown[]) => record("bindCpuCanvas", args),
-    resizeCpuCanvas: () => 1,
+    resizeCpuCanvas: (...args: unknown[]) => {
+      record("resizeCpuCanvas", args);
+      if (fake.refuseResize) throw new Error("resize refused");
+      return 1;
+    },
+    setCpuInterpolation: (...args: unknown[]) => record("setCpuInterpolation", args),
     publishCpuCanvas: () => {
       record("publishCpuCanvas", []);
       if (fake.trapOnPublish) throw new WebAssembly.RuntimeError("unreachable");
+      if (fake.refuseNextPublish) {
+        fake.refuseNextPublish = false;
+        throw new Error("publication refused");
+      }
     },
     publishCpuColor: (photometric: number) => record("publishCpuColor", [photometric]),
   });
@@ -258,7 +281,11 @@ async function reply(kind: string, id: number): Promise<Reply> {
 }
 
 /** Boot, bind, install a stack of `frames` and connect one decode port. */
-async function boot(fake: FakeRender, frames = 2): Promise<{
+async function boot(
+  fake: FakeRender,
+  frames = 2,
+  bindOptions: { dpr?: number; petInterpolation?: "linear" } = {},
+): Promise<{
   send: (data: unknown) => void;
   decodePort: () => DecodePort;
   epoch: number;
@@ -276,8 +303,9 @@ async function boot(fake: FakeRender, frames = 2): Promise<{
   const send = (data: unknown): void => realm.onmessage?.({ data });
   sendToWorker = send;
   send({ kind: "start", module: MODULE_URL });
-  send({ kind: "bind", id: 1, canvas: { width: 200, height: 100 }, width: 200, height: 100, dpr: 1 });
-  expect((await reply("ready", 1)).ok).toBe(true);
+  send({ kind: "bind", id: 1, canvas: { width: 200, height: 100 }, width: 200, height: 100, dpr: 1, ...bindOptions });
+  await vi.waitFor(() => expect(replies.find(({ id }) => id === 1)).toBeDefined());
+  expect(replies.find(({ id }) => id === 1)).toMatchObject({ kind: "ready", ok: true });
   const keys = Array.from({ length: frames }, (_, frame) => ({ series: 1n, instance: 1, frame }));
   send({ kind: "stack", id: 2, keys });
   const epoch = (await reply("stack", 2)).epoch ?? 0;
@@ -1001,6 +1029,179 @@ describe("F-302 AC5, the render worker's release messages", () => {
  * shown u16 frame commits through `commit_cached_frame_u16` and a prefetched
  * one caches through `cache_frame_u16`; the f32 exports are never called.
  */
+describe("F-328, PET sampling belongs to the presented frame", () => {
+  it("keeps prefetch inert, then fits the opt-in PT frame at CSS resolution", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    expect((await reply("presented", 1)).ok).toBe(true);
+    const cached = frameMessage(2, 1, epoch, 0xbbn);
+    cached.message.prefetch = true;
+    cached.message.pet = true;
+    port.postMessage(cached.message, cached.transfer);
+    expect((await reply("cached", 2)).ok).toBe(true);
+    expect(names(fake)).not.toContain("resizeCpuCanvas");
+    expect(names(fake)).not.toContain("setCpuInterpolation");
+
+    send({ kind: "show", id: 3, index: 1 });
+    expect((await reply("shown", 3)).resident).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "setCpuInterpolation").at(-1)?.args).toEqual([1]);
+    expect(fake.calls.filter(({ name }) => name === "resizeCpuCanvas").at(-1)?.args).toEqual([200, 100, 1]);
+
+    send({ kind: "resize", id: 4, width: 220, height: 120, dpr: 2 });
+    expect((await reply("resized", 4)).ok).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "resizeCpuCanvas").at(-1)?.args).toEqual([220, 120, 1]);
+    send({ kind: "show", id: 5, index: 0 });
+    expect((await reply("shown", 5)).resident).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "setCpuInterpolation").at(-1)?.args).toEqual([0]);
+    expect(fake.calls.filter(({ name }) => name === "resizeCpuCanvas").at(-1)?.args).toEqual([220, 120, 2]);
+  });
+
+  it("accepts PT without changing the default sampler or raster DPR", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake, 2, { dpr: 2 });
+    const pt = frameMessage(1, 0, epoch, 0xaan);
+    pt.message.pet = true;
+    deliver(decodePort(), pt);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    expect(names(fake)).not.toContain("setCpuInterpolation");
+    expect(names(fake)).not.toContain("resizeCpuCanvas");
+  });
+
+  it("rejects a malformed PT marker and keeps a later valid prefetch admissible", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const port = decodePort();
+    const invalid = frameMessage(1, 1, epoch, 0xbbn);
+    invalid.message.prefetch = true;
+    invalid.message.pet = "true";
+    port.postMessage(invalid.message, invalid.transfer);
+    expect(await reply("cached", 1)).toMatchObject({ ok: false, code: "attribute" });
+    expect(names(fake)).not.toContain("cache_frame");
+    const valid = frameMessage(2, 1, epoch, 0xbbn);
+    valid.message.prefetch = true;
+    valid.message.pet = true;
+    port.postMessage(valid.message, valid.transfer);
+    expect((await reply("cached", 2)).ok).toBe(true);
+    send({ kind: "show", id: 3, index: 1 });
+    expect((await reply("shown", 3)).resident).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "setCpuInterpolation").at(-1)?.args).toEqual([1]);
+  });
+
+  it("refuses a resize without publishing and retries the current PT frame", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const pt = frameMessage(1, 0, epoch, 0xaan);
+    pt.message.pet = true;
+    deliver(decodePort(), pt);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    const publications = names(fake).filter((name) => name === "publishCpuCanvas").length;
+    fake.refuseResize = true;
+    send({ kind: "resize", id: 2, width: 220, height: 120, dpr: 2 });
+    expect(await reply("refused", 2)).not.toHaveProperty("state");
+    expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(publications);
+    fake.refuseResize = false;
+    send({ kind: "resize", id: 3, width: 220, height: 120, dpr: 2 });
+    expect((await reply("resized", 3)).ok).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "resizeCpuCanvas").at(-1)?.args).toEqual([220, 120, 1]);
+    expect(names(fake).filter((name) => name === "publishCpuCanvas")).toHaveLength(publications + 1);
+  });
+
+  it("restores the visible CT when publishing the next PT frame fails after resizing", async () => {
+    const fake = fakeRender();
+    fake.enforceAdoptedIdentity = true;
+    const { send, decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    expect((await reply("presented", 1)).ok).toBe(true);
+    fake.refuseNextPublish = true;
+    const pt = frameMessage(2, 1, epoch, 0xbbn);
+    pt.message.pet = true;
+    deliver(port, pt);
+    expect((await reply("presented", 2)).ok).toBe(false);
+    expect(fake.calls.filter(({ name }) => name === "show_resident").at(-1)?.args).toEqual([0, epoch, 0xaan, 4, 2]);
+    expect(fake.calls.filter(({ name }) => name === "resizeCpuCanvas").map(({ args }) => args)).toEqual([
+      [200, 100, 1],
+      [200, 100, 2],
+    ]);
+    expect(fake.calls.filter(({ name }) => name === "setCpuInterpolation").map(({ args }) => args)).toEqual([[1], [0]]);
+    send({ kind: "resize", id: 3, width: 220, height: 120, dpr: 2 });
+    expect((await reply("resized", 3)).ok).toBe(true);
+    const retry = frameMessage(4, 1, epoch, 0xbbn);
+    retry.message.pet = true;
+    deliver(port, retry);
+    expect((await reply("presented", 4)).ok).toBe(true);
+  });
+
+  it("returns the recovered frame identity after a retryable resize publication failure", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const pt = frameMessage(1, 0, epoch, 0xaan);
+    pt.message.pet = true;
+    deliver(decodePort(), pt);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    fake.refuseNextPublish = true;
+    send({ kind: "resize", id: 2, width: 220, height: 120, dpr: 2 });
+    await reply("refused", 2);
+    expect(replies.some(({ kind }) => kind === "presentation-lost")).toBe(true);
+    send({ kind: "resize", id: 3, width: 220, height: 120, dpr: 2 });
+    expect((await reply("resized", 3)).ok).toBe(true);
+    expect(replies.find(({ kind }) => kind === "presentation-restored")).toMatchObject({
+      ok: true, epoch, index: 0, facts: { content: 0xaan, columns: 4, rows: 2 },
+    });
+  });
+
+  it("restores identity when a display batch paints the retained frame before a resize retry", async () => {
+    const fake = fakeRender();
+    const { send, decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const pt = frameMessage(1, 0, epoch, 0xaan);
+    pt.message.pet = true;
+    deliver(decodePort(), pt);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    fake.refuseNextPublish = true;
+    send({ kind: "resize", id: 2, width: 220, height: 120, dpr: 2 });
+    await reply("refused", 2);
+    send({ kind: "display", id: 3, seq: 1, buffer: new ArrayBuffer(0), invert: false, window: null, fileLut: true });
+    expect((await reply("displayed", 3)).ok).toBe(true);
+    expect(replies.find(({ kind }) => kind === "presentation-restored")).toMatchObject({
+      epoch, index: 0, seq: 1, facts: { content: 0xaan },
+    });
+  });
+
+  it("lets a default view retry the newly adopted frame after a recoverable blit error", async () => {
+    const fake = fakeRender();
+    fake.enforceAdoptedIdentity = true;
+    const { send, decodePort, epoch } = await boot(fake);
+    const port = decodePort();
+    deliver(port, frameMessage(1, 0, epoch, 0xaan));
+    expect((await reply("presented", 1)).ok).toBe(true);
+    fake.refuseNextPublish = true;
+    deliver(port, frameMessage(2, 1, epoch, 0xbbn));
+    expect((await reply("presented", 2)).ok).toBe(false);
+    send({ kind: "resize", id: 3, width: 220, height: 120, dpr: 2 });
+    expect((await reply("resized", 3)).ok).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "apply_frame_commands_with_aspect").at(-1)?.args[2]).toBe(1);
+  });
+
+  it("returns to full DPR and colour publication for a PT-marked RGB instance", async () => {
+    const fake = fakeRender();
+    const { decodePort, epoch } = await boot(fake, 2, { dpr: 2, petInterpolation: "linear" });
+    const port = decodePort();
+    const pt = frameMessage(1, 0, epoch, 0xaan, { format: "u16" });
+    pt.message.pet = true;
+    deliver(port, pt);
+    expect((await reply("presented", 1)).ok).toBe(true);
+    const rgb = frameMessage(2, 1, epoch, 0xbbn, { kind: 1 });
+    rgb.message.pet = true;
+    deliver(port, rgb);
+    expect((await reply("presented", 2)).ok).toBe(true);
+    expect(fake.calls.filter(({ name }) => name === "setCpuInterpolation").at(-1)?.args).toEqual([0]);
+    expect(fake.calls.filter(({ name }) => name === "resizeCpuCanvas").at(-1)?.args).toEqual([200, 100, 2]);
+    expect(names(fake)).toContain("publishCpuColor");
+  });
+});
+
 describe("F-325, a u16 frame's wire", () => {
   it("commits a shown u16 frame through the u16 export and not the f32 one", async () => {
     const fake = fakeRender();

@@ -50,6 +50,7 @@
 // The remote-owner control is the one F-202 interaction this suite
 // exercises, through a sandbox `remoteOwns`.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -1109,7 +1110,7 @@ const CASES = [
     layout: [2, 1],
     async run(page, ctx) {
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       const id = await fileId(page, "WL-B");
       const sent = previewSince(ctx, mark, id);
@@ -1191,7 +1192,7 @@ const CASES = [
     cells: [{ cell: 0, name: "WL-A" }, { cell: 1, name: "WL-B" }],
     layout: [2, 1],
     async run(page, ctx) {
-      await page.locator("#tool-wl").click();
+      await viewerAction(page.locator("#tool-wl"), "click");
       const box = await page.locator('.cell[data-cell="0"] canvas.view').boundingBox();
       const x = box.x + box.width / 2;
       const y = box.y + box.height / 2;
@@ -1244,7 +1245,7 @@ const CASES = [
     cells: [{ cell: 0, name: "WL-A" }, { cell: 1, name: "WL-B" }],
     layout: [2, 1],
     async run(page, ctx) {
-      await page.locator("#tool-wlregion").click();
+      await viewerAction(page.locator("#tool-wlregion"), "click");
       const box = await page.locator('.cell[data-cell="0"] canvas.view').boundingBox();
       const x = box.x + box.width / 2;
       const y = box.y + box.height / 2;
@@ -1340,7 +1341,7 @@ const CASES = [
       const sourceId = await fileId(page, "WL-A2");
       const sourceSeries = ctx.journal.entries.find((item) => item.kind === "preview" && item.headers["x-ocelli-file"] === sourceId && item.headers["x-ocelli-series-window"]);
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: `WW ${entry ? entry.width : ""}  WL ${entry ? entry.center : ""}  manual` });
       const id = await fileId(page, "WL-B");
       const sent = previewSince(ctx, mark, id);
@@ -1375,7 +1376,7 @@ const CASES = [
     layout: [2, 1],
     async run(page, ctx) {
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       const dId = await fileId(page, "WL-D");
       const copied = previewSince(ctx, mark, dId);
@@ -1386,7 +1387,7 @@ const CASES = [
       };
       await page.locator('.cell[data-cell="1"]').click();
       const second = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 0 });
       const aId = await fileId(page, "WL-A");
       return {
@@ -1426,7 +1427,7 @@ const CASES = [
         corner: await cornerLine(page, 1),
       };
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 0 });
       const rId = await fileId(page, "WL-R");
       return {
@@ -1455,7 +1456,7 @@ const CASES = [
     layout: [2, 2],
     async run(page, ctx) {
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       await settle(page, { cell: 2, prefix: "WW 400  WL 40  manual" });
       await settle(page, { cell: 3, prefix: "WW 400  WL 40  manual" });
@@ -1500,12 +1501,12 @@ const CASES = [
     cells: [{ cell: 0, name: "WL-A" }, { cell: 1, name: "WL-B" }],
     layout: [2, 1],
     async run(page, ctx) {
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       await page.locator('.cell[data-cell="1"]').click();
       await page.evaluate(() => dropCache());
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 300  WL 100  Window 1" });
       const [aId, bId] = await Promise.all([fileId(page, "WL-A"), fileId(page, "WL-B")]);
       const own = previewSince(ctx, mark, bId);
@@ -1550,7 +1551,7 @@ const CASES = [
       await settle(page, { cell: 1, suffix: "  Lung" });
       await page.evaluate(() => dropCache());
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       const [aId, bId] = await Promise.all([fileId(page, "WL-A"), fileId(page, "WL-B")]);
       const own = previewSince(ctx, mark, aId);
@@ -1589,7 +1590,7 @@ const CASES = [
       });
       await page.evaluate(() => dropCache());
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 1000  WL 200  manual" });
       const [pId, aId] = await Promise.all([fileId(page, "WL-P"), fileId(page, "WL-A")]);
       const own = previewSince(ctx, mark, pId);
@@ -1621,16 +1622,16 @@ const CASES = [
     cells: [{ cell: 0, name: "WL-A" }, { cell: 1, name: "WL-B" }],
     layout: [2, 1],
     async run(page, ctx) {
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       await page.locator('.cell[data-cell="1"]').click();
-      await page.locator("#invert").click();
+      await viewerAction(page.locator("#invert"), "click");
       await page.waitForFunction(() => viewports[1].invert === true);
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       await page.locator('.cell[data-cell="0"]').click();
       await page.evaluate(() => dropCache());
       const mark = ctx.journal.entries.length;
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       await settle(page, { cell: 1, prefix: "WW 400  WL 40  manual" });
       const id = await fileId(page, "WL-B");
       const sent = previewSince(ctx, mark, id);
@@ -1666,7 +1667,7 @@ const CASES = [
       // would be a hit and no request would fire (D8).
       await page.evaluate(() => dropCache());
       await ctx.journal.hold();
-      await page.locator("#reset").click();
+      await viewerAction(page.locator("#reset"), "click");
       // The reset trial for the first slice is held. The image move lands
       // while it is held, and the D1 commit rule keeps the choice across it.
       // The WL-R1 wait stays as the move's precondition. The pump's

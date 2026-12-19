@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328
+**Last updated:** 2026-12-19
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -70,6 +70,12 @@ dpr as `device_extent` once, through `css_from_device`, before this mapping.
 map and the same ratio. The fragment shader divides a device-pixel position
 by the ratio before the CSS multiply. The 96-byte state copy below keeps a
 64-byte camera matrix and does not grow to match the GPU uniform.
+
+In the packaged CPU stack, `petInterpolation: "linear"` lets a
+monochrome PT frame use an effective raster DPR of
+`min(requestedDpr, 1)`. The render worker selects the sampler and ratio
+for the frame it presents. Fit, pan, zoom and overlay coordinates use the
+same CSS extent at either raster resolution.
 
 ## Commands and the ring
 

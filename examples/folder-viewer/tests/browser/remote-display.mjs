@@ -4,6 +4,7 @@
 // 0,64,128,255 to the same display bytes. Large quadrant interiors avoid
 // interpolation at boundaries. MONOCHROME1 reverses those bytes once.
 // This script acquires no performance, security or actual trap evidence.
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
@@ -821,7 +822,7 @@ async function main() {
     page.on("worker", worker => worker.on("close", () => console.error("worker closed", new URL(worker.url()).pathname)));
     await page.goto(origin); await page.click("#source-synthetic");
     await page.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
-    await page.click("#rotate"); await page.click("#flip-h"); await page.click("#flip-v");
+    await viewerAction(page.locator("#rotate"), "click"); await viewerAction(page.locator("#flip-h"), "click"); await viewerAction(page.locator("#flip-v"), "click");
     const before = await localState(page);
     assert.equal(before.rotation, 90); assert.equal(before.flipH, true); assert.equal(before.flipV, true);
     if (receipt) await receipt.captureLocalBefore(page);
@@ -837,11 +838,11 @@ async function main() {
       assert.deepEqual(observed.values, expected.map(v => [v, v, v, 255]), "normal worker quadrant pixels");
       if (uid === A) {
         const editor = page.locator("#seg-editor");
-        await editor.locator("summary").click();
+        await viewerAction(editor.locator("summary"), "click");
         assert.equal(await editor.locator("#seg-edit-tool").isEnabled(), false);
         assert.equal(await editor.locator("#seg-editor-limit").textContent(),
           "Segmentation editing is unavailable on DICOMweb frames.");
-        await editor.locator("summary").click();
+        await viewerAction(editor.locator("summary"), "click");
       }
       const ownership = await page.evaluate(() => ({ spawn: remoteOwner.spawn, decoder: remoteOwner.decodeGeneration,
         renderer: remoteOwner.renderGeneration,
@@ -988,10 +989,10 @@ async function main() {
         assert.deepEqual(await localState(multi),controlsBefore,"remote preset must preserve local state");
         observations.push({case:"actual-native-preset-"+input,grey,...await pixels(multi)});
       }
-      await multi.click("#invert"); await waitUniformPixels(multi,168);
-      await multi.click("#reset"); await waitUniformPixels(multi,87);
+      await viewerAction(multi.locator("#invert"), "click"); await waitUniformPixels(multi,168);
+      await viewerAction(multi.locator("#reset"), "click"); await waitUniformPixels(multi,87);
       for(const [button,sentence] of [["#one-to-one","1:1 is not available on the remote frame."],["#play","Cine play is not available on the remote frame."]]) {
-        await multi.click(button); await state(multi,sentence); await waitUniformPixels(multi,87);
+        await viewerAction(multi.locator(button), "click"); await state(multi,sentence); await waitUniformPixels(multi,87);
       }
       assert.deepEqual(await localState(multi),controlsBefore);
       assert.deepEqual(await multi.evaluate(()=>[...window.__f202DecodeFrames]),[0,1],"preset/invert/refusals cannot decode resident frames");
@@ -1085,15 +1086,15 @@ async function main() {
       assert.deepEqual(errors, []);
       observations.push({case: "actual-per-frame-physical-aspect-cold0-cold1-resident0", frames});
       const controlsDecodes = await aspectPage.evaluate(() => [...window.__f202AspectDecodes]);
-      await aspectPage.click("#rotate");
+      await viewerAction(aspectPage.locator("#rotate"), "click");
       await cameraBounds(aspectPage, {quarter: true});
       // A quarter turn preserves the previous Fit scale. Re-Fitting at90
       // would fill the width and wrongly erase its29.5CSSpx side margins.
-      await aspectPage.click("#fit");
+      await viewerAction(aspectPage.locator("#fit"), "click");
       await cameraBounds(aspectPage, {quarter: true, fitQuarter: true});
       await aspectPage.keyboard.press("=");
       await cameraBounds(aspectPage, {quarter: true, fitQuarter: true, zoom: Math.exp(.1)});
-      await aspectPage.click("#reset");
+      await viewerAction(aspectPage.locator("#reset"), "click");
       await cameraBounds(aspectPage, {quarter: false});
       assert.deepEqual(await aspectPage.evaluate(() => [...window.__f202AspectDecodes]), controlsDecodes,
         "geometry controls must not decode or request new frame facts");
@@ -1102,10 +1103,10 @@ async function main() {
       await aspectPage.locator("#remote-list button", {hasText: A}).click(); await state(aspectPage, FETCHED);
       await aspectPage.click("#remote-display"); await state(aspectPage, SHOWN);
       await cameraQuadrants(aspectPage, [255,191,127,0]);
-      await aspectPage.click("#rotate");
+      await viewerAction(aspectPage.locator("#rotate"), "click");
       // Canvas positive quarter turn: original bottom-left becomes top-left.
       await cameraQuadrants(aspectPage, [127,255,0,191]);
-      await aspectPage.click("#flip-h"); await aspectPage.click("#flip-v");
+      await viewerAction(aspectPage.locator("#flip-h"), "click"); await viewerAction(aspectPage.locator("#flip-v"), "click");
       // Both flips add a half turn, giving a net three-quarter turn.
       await cameraQuadrants(aspectPage, [191,0,255,127]);
       await aspectPage.click("#remote-local"); await state(aspectPage, "The DICOMweb panel is idle.");
@@ -1125,7 +1126,7 @@ async function main() {
       assert.equal(pointerBox.width, pointerExtent.w); assert.equal(pointerBox.height, pointerExtent.h);
       const side = Math.min(pointerExtent.w,pointerExtent.h), left = (pointerExtent.w-side)/2;
       assert.ok(left > 8 && left < 50, "square source has a discriminating side margin");
-      await aspectPage.click("#tool-pan");
+      await viewerAction(aspectPage.locator("#tool-pan"), "click");
       await aspectPage.mouse.move(pointerBox.x + pointerBox.width/2, pointerBox.y + pointerBox.height/2);
       await aspectPage.mouse.down();
       await aspectPage.mouse.move(pointerBox.x + pointerBox.width/2 + 50, pointerBox.y + pointerBox.height/2 + 20);
@@ -1148,13 +1149,13 @@ async function main() {
       // around the cell centre instead of preserving the quarter-point.
       await pointerPixels(aspectPage, [[(zoomLeft+left+50)/2,pointerExtent.h*.75,128],
         [zoomLeft/2,pointerExtent.h*.75,0]]);
-      await aspectPage.click("#reset"); await cameraQuadrants(aspectPage,[0,64,128,255]);
+      await viewerAction(aspectPage.locator("#reset"), "click"); await cameraQuadrants(aspectPage,[0,64,128,255]);
       await pointerPixels(aspectPage, [[(pointerExtent.w+side)/4 + pointerExtent.w/2,pointerExtent.h*.25,0]]);
       assert.deepEqual(await aspectPage.evaluate(() => [...window.__f202AspectDecodes]),pointerDecodes);
       assert.deepEqual(errors,[]);
       observations.push({case:"actual-pointer-pan-and-quarter-point-Ctrl-wheel",pointerExtent,zoomLeft,pointerDecodes});
       const wlLocalBefore=await localState(aspectPage);
-      await aspectPage.click("#tool-wl");
+      await viewerAction(aspectPage.locator("#tool-wl"), "click");
       await aspectPage.mouse.move(pointerBox.x+pointerBox.width/2,pointerBox.y+pointerBox.height/2);
       await aspectPage.mouse.down();
       await aspectPage.mouse.move(pointerBox.x+pointerBox.width/2+40,pointerBox.y+pointerBox.height/2-20);
@@ -1170,7 +1171,7 @@ async function main() {
       });
       assert.deepEqual((await pixels(aspectPage)).values,[0,53,107,213].map(v=>[v,v,v,255]));
       assert.deepEqual(await localState(aspectPage),wlLocalBefore);
-      await aspectPage.click("#invert");
+      await viewerAction(aspectPage.locator("#invert"), "click");
       await aspectPage.waitForFunction(()=>remoteOwner.remoteInvert===true);
       // Wait for published pixel change, not merely the sent logical invert.
       await aspectPage.waitForFunction(()=>{
@@ -1180,7 +1181,7 @@ async function main() {
         return x.getImageData(Math.floor(c.width*.3),Math.floor(c.height*.25),1,1).data[0]===255;
       });
       assert.deepEqual((await pixels(aspectPage)).values,[255,202,148,42].map(v=>[v,v,v,255]));
-      await aspectPage.click("#reset");await cameraQuadrants(aspectPage,[0,64,128,255]);
+      await viewerAction(aspectPage.locator("#reset"), "click");await cameraQuadrants(aspectPage,[0,64,128,255]);
       assert.deepEqual(await aspectPage.evaluate(()=>[...window.__f202AspectDecodes]),pointerDecodes);
       assert.deepEqual(await localState(aspectPage),wlLocalBefore);
       assert.deepEqual(errors,[]);
@@ -1193,10 +1194,10 @@ async function main() {
       assert.deepEqual((await pixels(aspectPage)).values,rgbGold,"literal RGB source pixels");
       const colourLocalBefore=await localState(aspectPage);
       const colourCommands=await aspectPage.evaluate(()=>window.__f202AspectCommands);
-      await aspectPage.click("#tool-wl");await state(aspectPage,"Colour W/L is unavailable on the remote frame.");
+      await viewerAction(aspectPage.locator("#tool-wl"), "click");await state(aspectPage,"Colour W/L is unavailable on the remote frame.");
       await aspectPage.locator("#tool-wl").blur();await aspectPage.keyboard.press("1");
       await state(aspectPage,"Colour presets are unavailable on the remote frame.");
-      await aspectPage.click("#invert");await state(aspectPage,"Colour invert is unavailable on the remote frame.");
+      await viewerAction(aspectPage.locator("#invert"), "click");await state(aspectPage,"Colour invert is unavailable on the remote frame.");
       await aspectPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       assert.equal(await aspectPage.evaluate(()=>window.__f202AspectCommands),colourCommands,"refused colour controls post no commands");
       assert.equal(await aspectPage.locator("#remote-presets").isHidden(),true);
@@ -1608,7 +1609,7 @@ async function main() {
         // Window controls are refused by name while the table is stage 2:
         // the W/L tool, a preset key and a window override.
         const VOI_ACTIVE = "The remote frame draws through its own VOI LUT, so window and preset changes are unavailable on it. Code voi-lut-active.";
-        await wpage.click("#tool-wl");
+        await viewerAction(wpage.locator("#tool-wl"), "click");
         await state(wpage, VOI_ACTIVE);
         await wpage.evaluate(() => { document.getElementById("remote-state").textContent = ""; });
         await wpage.keyboard.press("1");
@@ -1641,7 +1642,7 @@ async function main() {
         await wpage.waitForFunction(probe, 170);
         // A pointer pan of a twelfth of the cell to the right moves pixel 2,
         // the table's 85, under the same probe.
-        await wpage.click("#tool-pan");
+        await viewerAction(wpage.locator("#tool-pan"), "click");
         const cell = await wpage.locator(".cell.active").boundingBox();
         assert.ok(cell);
         await wpage.mouse.move(cell.x + cell.width / 2, cell.y + cell.height / 2);
@@ -1747,12 +1748,12 @@ async function main() {
           "the record's inversion opened the remote session inverted");
         assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
           [255, 191, 127, 0], "the initial draw is inverted");
-        await vpage.click("#invert");
+        await viewerAction(vpage.locator("#invert"), "click");
         await waitByte(4, 1, [0, 0], 0);
         assert.equal(await vpage.evaluate(() => remoteOwner.remoteInvert), false);
         assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
           [0, 64, 128, 255], "toggle-off draws the LINEAR bytes");
-        await vpage.click("#invert");
+        await viewerAction(vpage.locator("#invert"), "click");
         await waitByte(4, 1, [0, 0], 255);
         assert.equal(await vpage.evaluate(() => remoteOwner.remoteInvert), true);
         assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
@@ -1957,22 +1958,22 @@ async function main() {
         assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
           [128, 191, 127, 0], "F-247 AC23: the shutter on the initial inverse draw");
         await maskReceipt?.paint(vpage);
-        await vpage.click("#invert");
+        await viewerAction(vpage.locator("#invert"), "click");
         await waitByte(4, 1, [1, 0], 64);
         assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
           [128, 64, 128, 255], "F-247 AC23: the shutter keeps its value after inversion is turned off");
         await maskReceipt?.paint(vpage);
-        await vpage.click("#invert");
+        await viewerAction(vpage.locator("#invert"), "click");
         await waitByte(4, 1, [1, 0], 191);
         assert.deepEqual((await readGrid(4, 1, points)).map((rgba) => rgba[0]),
           [128, 191, 127, 0], "F-247 AC23: the shutter keeps its value after inversion is restored");
         await maskReceipt?.paint(vpage);
         if (maskReceipt) {
           await maskReceipt.reach(vpage);
-          await vpage.click("#toggle-overlays");
+          await viewerAction(vpage.locator("#toggle-overlays"), "click");
           await waitByte(4, 1, [0, 0], 255);
           await maskReceipt.paint(vpage);
-          await vpage.click("#toggle-overlays");
+          await viewerAction(vpage.locator("#toggle-overlays"), "click");
           await waitByte(4, 1, [0, 0], 128);
           await maskReceipt.paint(vpage);
         }

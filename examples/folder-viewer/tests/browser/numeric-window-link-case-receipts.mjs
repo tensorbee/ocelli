@@ -1,4 +1,5 @@
 /* global mprCell */
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -73,7 +74,7 @@ export async function createNumericWindowLinkObserver({ runId, viewerUrl, binary
   let witness;
   return {
     async reach(page) {
-      await page.locator("#link").click();
+      await viewerAction(page.locator("#link"), "click");
       const control = await observeImagesControl(page, viewerUrl, page, numericWindowLinkCase.control);
       const button = page.locator(numericWindowLinkCase.control);
       const before = await button.getAttribute("aria-checked");

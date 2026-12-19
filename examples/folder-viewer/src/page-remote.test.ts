@@ -29,7 +29,7 @@ const FACTS = {
 
 // The lifecycle functions plus the painters showRemoteFrame and
 // remoteRelease reach for, all extracted as the page's actual source.
-const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteImageRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
+const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteImageRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteVoiLutActive", "remoteRefuseVoiLut", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
@@ -39,14 +39,14 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remoteChooseInterpolation",
   "remoteReleaseDecodeAt", "remoteReleaseDecode", "remoteReleaseRenderAt", "remoteReleaseRender",
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
-  "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey", "viewerPickerTarget",
+  "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey", "viewerPickerTarget", "revealViewerControl",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
   // F-252. paintOverlays checks the deferred cursor entries beside the
   // paint, and onPointerMove schedules the cursor beside the readout.
   "cursorPendingPaint", "scheduleCursor", "clearCursor",
   "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
   "remotePresentationNotice",
-  "chooseWindow", "remoteChooseWindow", "honourOwedDraw", "setLayout"];
+  "chooseWindow", "remoteChooseWindow", "honourOwedDraw", "setLayout", "relayout"];
 
 interface FakeNode {
   hidden: boolean;
@@ -64,6 +64,7 @@ interface FakeNode {
   style: Record<string, string>;
   setAttribute(name: string, value: string): void;
   getAttribute(name: string): string | null;
+  closest(selector: string): FakeNode | null;
   addEventListener(name: string, fn: () => void): void;
   replaceChildren(...nodes: unknown[]): void;
   children: unknown[];
@@ -78,6 +79,7 @@ function fakeNode(): FakeNode {
     hidden: true, disabled: false, textContent: "", attrs: {}, dataset: {}, style: {}, children: [], parentNode:null, value:"", checked:false,
     setAttribute(name, value) { node.attrs[name] = value; },
     getAttribute(name) { return node.attrs[name] ?? null; },
+    closest() { return null; },
     addEventListener(name, fn) { events.set(name, fn); },
     click() { events.get("click")?.(); },
     emit(name) { events.get(name)?.(); },
@@ -175,7 +177,7 @@ function fixtureViewport(overrides: Record<string, unknown> = {}) {
     canvas: fakeCanvas(),
     stage: fakeNode(),
     frame: fakeNode(),
-    tiles: fakeNode(),
+    tiles: Object.assign(fakeNode(), { querySelector: () => null, querySelectorAll: () => [] }),
     fault: fakeNode(),
     scale: fakeNode(),
     corners,
@@ -195,7 +197,6 @@ function fixtureViewport(overrides: Record<string, unknown> = {}) {
 }
 
 interface Harness {
-  toolbar: { getBoundingClientRect(): { bottom: number } };
   context: Record<string, unknown>;
   raf: (() => void)[];
   state: FakeNode;
@@ -221,10 +222,9 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     }
     return node;
   };
-  const toolbar = { getBoundingClientRect: () => ({ bottom: 44 }) };
   const captures = new Set<number>();
   const document = {
-    querySelector: (selector: string) => selector === ".toolbar" ? toolbar : null,
+    querySelector: () => null,
     getElementById: (id: string) => nodeFor(id),
     createElement: (tag: string) => (tag === "canvas" ? fakeCanvas() : fakeNode()),
     createElementNS: () => fakeNode(),
@@ -240,7 +240,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     MessageChannel: FakeChannel,
     requestAnimationFrame: (callback: () => void) => { raf.push(callback); return raf.length; },
     cancelAnimationFrame: () => {},
-    window: { devicePixelRatio: 1, innerHeight: 800 },
+    window: { devicePixelRatio: 1 },
     activeProfile: "ocelli", tool: "scroll", modal: { hidden: true },
     shownViewports: () => context.viewports,
     document,
@@ -366,7 +366,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
         "cursorPending", "cursorState", "cursorFrame",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
-  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteOwnerAt", "remoteReadingActive", "remoteReadingPeer", "remoteReadingConflict", "remotePendingAt", "remoteState", "remoteError", "remoteClearBrowse",
+  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "remoteOwns", "remoteOwnerAt", "remoteReadingActive", "remoteReadingPeer", "remoteReadingConflict", "remotePendingAt", "remoteState", "remoteError", "remoteClearBrowse",
     "remoteCancelDisplay", "remoteRestoreCell", "remoteReleaseCell", "volumeLeaveRemotePeers", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
     "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", ...names])) {
@@ -385,7 +385,6 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   return {
     context: context as Record<string, unknown>,
     raf,
-    toolbar,
     state: nodeFor("remote-state"),
     panel: nodeFor("remote"),
     actions: nodeFor("remote-actions"),
@@ -622,7 +621,7 @@ describe("independent remote reading cells", () => {
 describe("the one-shot test arming flags", () => {
   it("arms once, then disarms every later stage, and stays absent on an unarmed page", () => {
     const armed = page(["remoteTestTrapArm"], {
-      window: { devicePixelRatio: 1, innerHeight: 800,
+      window: { devicePixelRatio: 1,
         __ocelliTestArming: true, __ocelliTestFlags: ["ocelli-test-trap-decode", "ocelli-test-trap-render"] },
     });
     expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(true);
@@ -633,7 +632,7 @@ describe("the one-shot test arming flags", () => {
     expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
     // A name the query never carried disarms without consuming anything.
     expect(armed.call("remoteTestTrapArm", "ocelli-test-probe-adapter")).toBe(false);
-    const unarmed = page(["remoteTestTrapArm"], { window: { devicePixelRatio: 1, innerHeight: 800 } });
+    const unarmed = page(["remoteTestTrapArm"], { window: { devicePixelRatio: 1 } });
     expect(unarmed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBeUndefined();
   });
 });
@@ -2495,64 +2494,69 @@ describe("desired native camera toolbar replay", () => {
 });
 
 
-describe("remote panel follows the actual toolbar edge", () => {
-  it("keeps hidden panels untouched and positions visible panels with viewport reserve", () => {
-    const other = fixtureViewport({ rotation: 37, scale: 3 });
-    const h = page(["positionRemotePanel"], { viewports: [other] });
-    const previous = { rotation: other.rotation, scale: other.scale, dom: other.dom };
-    h.panel.style.top = "old"; h.panel.style.maxHeight = "old";
-    h.call("positionRemotePanel");
-    expect(h.panel.style).toEqual({ top: "old", maxHeight: "old" });
-    h.panel.hidden = false;
-    h.call("positionRemotePanel");
-    expect(h.panel.style).toEqual({ top: "52px", maxHeight: "736px" });
-    h.toolbar.getBoundingClientRect = () => ({ bottom: 122 });
-    h.call("positionRemotePanel");
-    expect(h.panel.style).toEqual({ top: "130px", maxHeight: "658px" });
-    (h.context.window as { innerHeight: number }).innerHeight = 100;
-    h.call("positionRemotePanel");
-    expect(h.panel.style.maxHeight).toBe("0px");
-    expect({ rotation: other.rotation, scale: other.scale, dom: other.dom }).toEqual(previous);
+describe("docked DICOMweb source controls", () => {
+  it("opens and closes Source without changing the local viewport", () => {
+    const open = vi.fn();
+    const vp = fixtureViewport({ rotation: 37, scale: 3 });
+    const h = page([], { viewports: [vp], remoteOpenStudies: open });
+    const source = (h.context.document as { getElementById(id: string): FakeNode }).getElementById("source-dicomweb");
+    source.click();
+    expect(h.panel.hidden).toBe(false);
+    expect(source.getAttribute("aria-expanded")).toBe("true");
+    expect(open).toHaveBeenCalledOnce();
+    source.click();
+    expect(h.panel.hidden).toBe(true);
+    expect(source.getAttribute("aria-expanded")).toBe("false");
+    expect(open).toHaveBeenCalledOnce();
+    expect(vp).toMatchObject({ remoteDisplayed: false, rotation: 37, scale: 3 });
     expect(h.context.layoutViewport).not.toHaveBeenCalled();
   });
 
-  it("uses the existing relayout path for wrapping, widening and viewport changes", () => {
-    const leave = vi.fn();
-    const h = page(["relayout"], { leavePointer: leave, remoteLayoutWaveform: vi.fn(), shownViewports: () => [] });
-    h.panel.hidden = false;
-    h.toolbar.getBoundingClientRect = () => ({ bottom: 122 });
-    h.call("relayout");
-    expect(h.panel.style.top).toBe("130px");
-    h.toolbar.getBoundingClientRect = () => ({ bottom: 44 });
-    (h.context.window as { innerHeight: number }).innerHeight = 600;
-    h.call("relayout");
-    expect(h.panel.style).toEqual({ top: "52px", maxHeight: "536px" });
-    expect(leave).toHaveBeenCalledTimes(2);
-    expect(h.context.layoutViewport).not.toHaveBeenCalled();
-  });
-
-  it("positions on actual Source open and forced publication without hiding Show local", async () => {
-    const open = vi.fn(); const h = page([], { remoteOpenStudies: open });
-    h.toolbar.getBoundingClientRect = () => ({ bottom: 122 });
-    (h.context.document as { getElementById(id: string): FakeNode }).getElementById("source-dicomweb").click();
-    expect(h.panel.hidden).toBe(false); expect(h.panel.style.top).toBe("130px");
-    expect(open).toHaveBeenCalledTimes(1);
+  it("keeps an owned frame's Source open and Show local reachable", async () => {
     const run = await published();
+    const source = (run.h.context.document as { getElementById(id: string): FakeNode }).getElementById("source-dicomweb");
     run.h.panel.hidden = true;
-    run.h.toolbar.getBoundingClientRect = () => ({ bottom: 122 });
+    source.setAttribute("aria-expanded", "false");
     run.h.call("showRemoteFrame", run.vp);
     expect(run.h.panel.hidden).toBe(false);
-    expect(run.h.panel.style).toEqual({ top: "130px", maxHeight: "658px" });
+    expect(source.getAttribute("aria-expanded")).toBe("true");
     expect(run.h.localButton.hidden).toBe(false);
+    source.click();
+    expect(run.h.panel.hidden).toBe(false);
+    expect(run.h.state.textContent).toContain("Show local first.");
+    run.h.localButton.click();
+    expect(run.vp.remoteDisplayed).toBe(false);
+    expect(run.h.context.remoteOwner).toBeNull();
+  });
+
+  it("relayout visits each viewport and keeps the dock and camera ownership", async () => {
+    const leavePointer = vi.fn();
+    const run = await published({ leavePointer });
+    const peer = fixtureViewport({ cell: 1, rotation: 37, scale: 3 });
+    (run.h.context.viewports as Record<string, unknown>[]).push(peer);
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    const camera = { ...(owner.camera as object) };
+    const renderMessages = run.pair.render.messages.length;
+    const h = run.h;
+    h.call("relayout");
+    expect(h.context.layoutViewport).toHaveBeenCalledWith(run.vp);
+    expect(h.context.layoutViewport).toHaveBeenCalledWith(peer);
+    expect(run.vp.layoutDirty).toBe(true);
+    expect(peer).toMatchObject({ layoutDirty: true, rotation: 37, scale: 3 });
+    expect(h.panel.hidden).toBe(false);
+    expect(h.localButton.hidden).toBe(false);
+    expect(h.context.remoteOwner).toBe(owner);
+    expect(owner.camera).toEqual(camera);
+    expect(run.pair.render.messages).toHaveLength(renderMessages);
+    expect(leavePointer).toHaveBeenCalledOnce();
   });
 });
-
 
 function pointerEvent(values: Record<string, unknown> = {}) {
   return { pointerId: 11, button: 0, ctrlKey: false, clientX: 300, clientY: 200, preventDefault: vi.fn(), ...values };
 }
 async function pointerCamera(dpr = 1, frames = 1) {
-  const run = await published({ fixtureFrames: frames, window: { devicePixelRatio: dpr, innerHeight: 800 } });
+  const run = await published({ fixtureFrames: frames, window: { devicePixelRatio: dpr } });
   domOf(run.vp).cell.getBoundingClientRect = () => ({ left: 100, top: 50, width: 800, height: 600, right: 900, bottom: 650 });
   return run;
 }
@@ -2953,7 +2957,7 @@ describe("remote source windows, catalogue and named refusals", () => {
     // C.11.2.1.2.2 permits, so the record carries no window and the
     // session refuses a window command while the table is installed.
     const run = await published({ fixtureFacts: { windowSource: 5, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff },
-      window: { devicePixelRatio: 1, innerHeight: 800 } });
+      window: { devicePixelRatio: 1 } });
     domOf(run.vp).cell.getBoundingClientRect = () => ({ left: 100, top: 50, width: 800, height: 600, right: 900, bottom: 650 });
     // The first presentation carries the camera and invert, no SetWindow.
     expect(new Uint8Array(lastRemoteMessage(run.pair.render, "commands").buffer as ArrayBuffer))

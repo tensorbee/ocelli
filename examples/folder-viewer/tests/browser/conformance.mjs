@@ -45,6 +45,7 @@
 // it by its PID, through tools/bench's pinned Playwright.
 // `bin/ocelli.sh gate viewer-browser` runs it after marks.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -260,7 +261,7 @@ const seen = (page) => page.evaluate(() => ({
 }));
 
 async function sheet(page) {
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
   await page.waitForFunction(() => document.querySelectorAll("#header-rows tr").length > 0);
   const result = await page.evaluate(() => ({

@@ -280,6 +280,7 @@ export async function probe(url, chromium, scratch) {
       await openImage(page, inputs.get("explicit_vr_le"), "explicit_vr_le.dcm");
       const before = await page.evaluate(() => ({ center: dragWindow(activeViewport()).center, width: dragWindow(activeViewport()).width }));
       const paintsBeforeRegion = await page.evaluate(() => window.__cspPaints.length);
+      await page.locator("#ribbon-tab-image").click();
       await page.locator("#tool-wlregion").click();
       await dragImage(page, [native.width / 4, native.height / 4], [native.width * 3 / 4, native.height * 3 / 4]);
       await page.waitForFunction((beforePaints) => activeViewport().overrideWindow?.from === "region" && window.__cspPaints.length > beforePaints, paintsBeforeRegion);
@@ -296,6 +297,7 @@ export async function probe(url, chromium, scratch) {
 
       await page.reload();
       await synthetic(page);
+      await page.locator("#sidebar-tab-annotations").click();
       await page.locator("#tool-rect").click();
       await dragImage(page, [20, 20], [40, 40]);
       await page.waitForFunction(() => [...notes.values()].flat().length === 1);

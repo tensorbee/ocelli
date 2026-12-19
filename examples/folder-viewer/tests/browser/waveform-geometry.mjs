@@ -4,6 +4,7 @@
 // time-grid columns at absolute record-origin multiples before and after a
 // zoom and a pan, repeated reset geometry, one redraw per animation frame
 // and other-cell isolation. No measurement, security or trap work.
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { Buffer } from 'node:buffer';
@@ -317,7 +318,7 @@ async function main() {
     same(await rows(), thin, 'rows unmoved by the batched time zoom');
     // Other viewports are untouched: a second cell holding the image keeps
     // its exact bitmap through an ECG control on the active cell.
-    await page.click('#layout');
+    await viewerAction(page.locator('#layout'), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     await page.locator('.cell[data-cell="1"]').click();
     await page.locator('#series-list button', { hasText: 'OT' }).click();

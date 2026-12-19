@@ -81,6 +81,7 @@
 // Playwright. The remote half uses the same binary the gate built, as
 // remote-display.mjs does.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import { createInterpolationObserver } from "./interpolation-case-receipts.mjs";
 import assert from "node:assert/strict";
@@ -661,7 +662,7 @@ async function choose(page, cell, mode) {
   // to its trigger after closing. Wait for that before moving focus.
   await page.waitForFunction((cell) => viewports[cell].dom.interpSelect.parentElement
     .querySelector('button[role="combobox"]') === document.activeElement, cell);
-  await page.locator("#tool-scroll").focus();
+  await viewerAction(page.locator("#tool-scroll"), "focus");
 }
 
 async function cornerWindow(page, cell) {
@@ -754,7 +755,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
     // The two series fill the first two cells of the two by two grid.
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
     await page.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
     await page.waitForTimeout(300);
@@ -992,7 +993,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // AC6, the linked zoom leg. The zoom link moves the second viewport's
     // view but never copies the mode: the first viewport re-derives its
     // target and the second keeps its source-size Nearest reply.
-    await page.locator("#link").click();
+    await viewerAction(page.locator("#link"), "click");
     await page.locator("#link-zoom").click();
     await page.keyboard.press("z");
     const zoomBefore = await cellState(page, 1, points);
@@ -1028,7 +1029,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
       assert.deepEqual(zoomPixels.pixels[index], [want, want, want, 255],
         `the zoomed raster blends at (${dx}, ${dx})`);
     }
-    await page.locator("#link").click();
+    await viewerAction(page.locator("#link"), "click");
     await page.locator("#link-zoom").click();
     await page.keyboard.press("Escape");
     observations.push({ case: "linked-zoom", zoomRequests: zoomRequests.length });
@@ -1172,7 +1173,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // refuses before any geometry changes: the linked cell keeps its own
     // scale, its backing and its last usable frame, the named refusal shows
     // in the sentence line, and no over-cap request is ever sent.
-    await page.locator("#link").click();
+    await viewerAction(page.locator("#link"), "click");
     await page.locator("#link-zoom").click();
     await page.keyboard.press("Escape");
     const linkBox = await page.evaluate(() => {
@@ -1232,7 +1233,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     assert.deepEqual(linkRequests, [], "no over-cap display request was sent by the link");
     observations.push({ case: "cap-refusal-link", linkStatus, targetScale: linkRun.targetScale });
     console.error("case done:", "cap-refusal-link");
-    await page.locator("#link").click();
+    await viewerAction(page.locator("#link"), "click");
     await page.locator("#link-zoom").click();
     await page.keyboard.press("Escape");
 
@@ -1512,7 +1513,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // drawn image alone, and the grey the reader is looking at stays in the
     // cache, because no neighbour reply evicted it.
     const pass9InvertMark = previews.headers.length;
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let pass9InvertPaint = null;
     for (let waited = 0; waited < 200; waited += 1) {
       pass9InvertPaint = await page.evaluate(() => ({
@@ -1556,7 +1557,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // row restores that state before the refusal rows act.
     await page.keyboard.press("ArrowUp");
     await waitSettled(page, 0);
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     await waitSettled(page, 0);
     // D1, review pass 10. The pass 9 extent keeps every neighbour out of
     // the budget, so it cannot see the band where the old per-neighbour
@@ -1588,7 +1589,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     assert.equal(pass10ZoomDraws.length, 2,
       "the zoom to the mid extent asks for the drawn grey and the one neighbour the budget holds, not three (review pass 10, D1)");
     const pass10InvertMark = previews.headers.length;
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let pass10InvertPaint = null;
     for (let waited = 0; waited < 200; waited += 1) {
       pass10InvertPaint = await page.evaluate(() => ({
@@ -1635,7 +1636,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     await page.keyboard.press("ArrowUp");
     await waitSettled(page, 0);
     await waitGateIdle(page);
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     await waitSettled(page, 0);
     await waitGateIdle(page);
     await page.evaluate((scale) => {
@@ -1887,7 +1888,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     const invertMark = previews.headers.length;
     const invertOwedControl = await page.evaluate(() => viewports[0].owedDraw);
     const keptPixels = (await cellState(page, 0, pass4Points)).pixels;
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     await page.waitForFunction(() => viewports[0].invert === true, null, { timeout: 20000 });
     await page.waitForTimeout(300);
     const invertRefused = await page.evaluate(() => ({
@@ -1976,7 +1977,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // render gate, and the press's own draw must not wait behind them, so
     // the gate is drained before the press.
     await waitGateIdle(page);
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let firstZoomRequest = null;
     for (let waited = 0; waited < 100; waited += 1) {
       firstZoomRequest = previews.headers.slice(pressMark)
@@ -2055,7 +2056,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // draws that ask for the drawn image alone the same way.
     const pass8FirstMark = previews.headers.length;
     const pass8FirstAsked = Date.now();
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let pass8FirstPaint = null;
     for (let waited = 0; waited < 200; waited += 1) {
       pass8FirstPaint = await page.evaluate(() => ({
@@ -2077,7 +2078,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     const pass8SecondMark = previews.headers.length;
     const pass8ServedBefore = previews.served;
     const pass8SecondAsked = Date.now();
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let pass8SecondPaint = null;
     for (let waited = 0; waited < 200; waited += 1) {
       pass8SecondPaint = await page.evaluate(() => ({
@@ -2098,7 +2099,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // 800 ms later as one ArrowDown, with no drain between them.
     const pass8ScrollMark = previews.headers.length;
     const pass8ScrollAsked = Date.now();
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let pass8ScrollPaint = null;
     for (let waited = 0; waited < 200; waited += 1) {
       pass8ScrollPaint = await page.evaluate(() => ({
@@ -2155,7 +2156,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     console.error("case measured:", "pass8-restore-up",
       JSON.stringify({ draws: pass8BackDraws.length }));
     const pass8ClearMark = previews.headers.length;
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     let pass8ClearPaint = null;
     for (let waited = 0; waited < 200; waited += 1) {
       pass8ClearPaint = await page.evaluate(() => ({
@@ -2228,7 +2229,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     const maskMark = previews.headers.length;
     const maskOwedControl = await page.evaluate(() => viewports[0].owedDraw);
     const maskKeptPixels = (await cellState(page, 0, pass4Points)).pixels;
-    await page.locator("#toggle-overlays").click();
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await page.waitForFunction((on) => showPresentationMask === !on, maskBefore, { timeout: 20000 });
     await page.waitForTimeout(300);
     const maskRefused = await page.evaluate(() => ({
@@ -2269,7 +2270,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
     // The clear's neighbour renders may still be queued at the render
     // gate, and the restore press's own draw must not wait behind them.
     await waitGateIdle(page);
-    await page.locator("#toggle-overlays").click();
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await page.waitForFunction((on) => showPresentationMask === on, maskBefore, { timeout: 20000 });
     let maskRestored = null;
     // The redraw is the toggle's own request, first in the page's dispatch
@@ -2369,7 +2370,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
         await onePage.locator("#folder").setInputFiles(oneFolder);
         await onePage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
         await onePage.waitForTimeout(300);
-        await onePage.locator("#one-to-one").click();
+        await viewerAction(onePage.locator("#one-to-one"), "click");
         await onePage.waitForTimeout(300);
         // The identity extents: 91 device columns over 128 stored columns
         // and one device row per stored row, PS3.3 10.7.1.3's spacing order.
@@ -2412,7 +2413,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
             `the Linear identity column resample draws at (${dx}, ${dy}) at ratio ${dprOfPage}`);
         }
         // The readout keeps source coordinates at the drawn raster's centre.
-        await onePage.locator("#toggle-cross").click();
+        await viewerAction(onePage.locator("#toggle-cross"), "click");
         const centre = await onePage.evaluate(() => {
           const ink = viewports[0].dom.ink.getBoundingClientRect();
           return { x: (ink.left + ink.width / 2), y: (ink.top + ink.height / 2) };
@@ -2453,7 +2454,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
       await gPage.goto(server.url);
       await gPage.locator("#folder").setInputFiles(oneFolder);
       await gPage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
-      await gPage.locator("#layout").click();
+      await viewerAction(gPage.locator("#layout"), "click");
       await gPage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
       await gPage.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth === 700),
         null, { timeout: 20000 });
@@ -2491,7 +2492,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
       // over-cap target refuses with the named sentence and keeps its own
       // mode, so a linked zoom refuses with its named sentence in the
       // documents' words.
-      await gPage.locator("#link").click();
+      await viewerAction(gPage.locator("#link"), "click");
       await gPage.locator("#link-zoom").click();
       await gPage.keyboard.press("Escape");
       await gPage.evaluate(() => setActive(0));
@@ -2644,7 +2645,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
       await orderPage.goto(server.url);
       await orderPage.locator("#folder").setInputFiles(folder);
       await orderPage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
-      await orderPage.locator("#layout").click();
+      await viewerAction(orderPage.locator("#layout"), "click");
       await orderPage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
       await orderPage.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
       await choose(orderPage, 0, 1);
@@ -2708,7 +2709,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
         }
       };
       for (let toggle = 0; toggle < 8; toggle += 1) {
-        await orderChange(`invert ${toggle + 1}`, () => orderPage.locator("#invert").click());
+        await orderChange(`invert ${toggle + 1}`, () => viewerAction(orderPage.locator("#invert"), "click"));
       }
       await orderChange("scroll down", () => orderPage.keyboard.press("ArrowDown"));
       await orderChange("scroll up", () => orderPage.keyboard.press("ArrowUp"));
@@ -2765,7 +2766,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations, receip
       await rezoomPage.goto(server.url);
       await rezoomPage.locator("#folder").setInputFiles(folder);
       await rezoomPage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
-      await rezoomPage.locator("#layout").click();
+      await viewerAction(rezoomPage.locator("#layout"), "click");
       await rezoomPage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
       await rezoomPage.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
       await choose(rezoomPage, 0, 1);

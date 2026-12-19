@@ -70,6 +70,7 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it beside the other suites.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -381,11 +382,11 @@ export async function observeTools(url, chromium) {
     );
     const seen = { served, buttons, sentences: {}, held: [] };
     for (const tool of ["circle", "height", "spline", "livewire", "etdrs", "dragprobe"]) {
-      await page.locator("#tool-" + tool).hover();
+      await viewerAction(page.locator("#tool-" + tool), "hover");
       seen.sentences[tool] = (await page.locator("#sentence").textContent()) || "";
     }
     // The circle.
-    await page.locator("#tool-circle").click();
+    await viewerAction(page.locator("#tool-circle"), "click");
     await drag(page, [64, 48], [67, 48]);
     // The two heights, the vertical then the diagonal. The diagonal starts
     // at (80,36), away from the vertical height's grips, the circle's
@@ -393,11 +394,11 @@ export async function observeTools(url, chromium) {
     // glyphs span about x 65.5 to 75.5 and y 38.2 to 41.4 at this scale
     // (the header comment carries the derivation), so it draws a second
     // height instead of pressing the label and moving the first mark.
-    await page.locator("#tool-height").click();
+    await viewerAction(page.locator("#tool-height"), "click");
     await drag(page, [64, 40], [64, 44]);
     await drag(page, [80, 36], [84, 40]);
     // The Catmull-Rom square, then Enter.
-    await page.locator("#tool-spline").click();
+    await viewerAction(page.locator("#tool-spline"), "click");
     for (const at of [[30, 30], [40, 30], [40, 40], [30, 40]]) await click(page, at);
     await page.keyboard.press("Enter");
     await settled(page);
@@ -462,19 +463,19 @@ export async function observeTools(url, chromium) {
     await page.keyboard.press("Enter");
     await settled(page);
     // The livewire, two anchors and Enter.
-    await page.locator("#tool-livewire").click();
+    await viewerAction(page.locator("#tool-livewire"), "click");
     await click(page, [60, 60]);
     await click(page, [70, 70]);
     await page.keyboard.press("Enter");
     await settled(page);
     seen.held = await marksOf(page);
     // The ETDRS refusal on the anisotropic synthetic.
-    await page.locator("#tool-etdrs").click();
+    await viewerAction(page.locator("#tool-etdrs"), "click");
     await click(page, [64, 48]);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").length > 0);
     seen.etdrs = await page.evaluate(() => document.getElementById("status").textContent);
     // The drag probe: press, move, read, release.
-    await page.locator("#tool-dragprobe").click();
+    await viewerAction(page.locator("#tool-dragprobe"), "click");
     const [px, py] = await client(page, 69, 48);
     const marksBefore = (await marksOf(page)).length;
     await page.mouse.move(px, py);
@@ -513,12 +514,12 @@ export async function observeSave(url, chromium) {
     await page.goto(url);
     await openSynthetic(page);
     const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok);
-    await page.locator("#tool-angle").click();
+    await viewerAction(page.locator("#tool-angle"), "click");
     await drag(page, [70, 30], [80, 30]);
     await click(page, [80, 40]);
-    await page.locator("#tool-circle").click();
+    await viewerAction(page.locator("#tool-circle"), "click");
     await drag(page, [20, 60], [23, 60]);
-    await page.locator("#save-marks").click();
+    await viewerAction(page.locator("#save-marks"), "click");
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").match(/^(Saved|Saving|Nothing)/u));
     const saved = await page.evaluate(() => document.getElementById("status").textContent);
     return { served, saved };
@@ -656,7 +657,7 @@ async function etdrsNotePlaced(page) {
 }
 
 async function placeEtdrsGrid(page, at) {
-  await page.locator("#tool-etdrs").click();
+  await viewerAction(page.locator("#tool-etdrs"), "click");
   await click(page, at);
   await page.waitForFunction(() => {
     const key = noteKey(displayedImage(activeViewport()));
@@ -666,7 +667,7 @@ async function placeEtdrsGrid(page, at) {
 
 async function etdrsRefusal(page, at) {
   const before = await page.evaluate(() => document.getElementById("status").textContent);
-  await page.locator("#tool-etdrs").click();
+  await viewerAction(page.locator("#tool-etdrs"), "click");
   await click(page, at);
   // A named wait: a grid that is not refused leaves the status unchanged,
   // so the row fails by its own name rather than through a bare timeout.
@@ -763,7 +764,7 @@ async function observeEtdrsPlacement(url, chromium, directory, receipt) {
     await page.waitForFunction(() => Boolean(activeViewport() && activeViewport().scale > 0));
     // The region readout rides the crosshair, so the toggle is switched on
     // once and stays on for every readout below.
-    await page.locator("#toggle-cross").click();
+    await viewerAction(page.locator("#toggle-cross"), "click");
     const centre = [32, 24];
     const seen = { served, cases: {} };
     const read = async (kind, label, at) => {
@@ -862,7 +863,7 @@ async function observeCircleRoi(url, chromium, folder, receipt) {
     });
     const before = await readOwner();
     await receipt.reach(page);
-    await page.locator("#tool-circle").click();
+    await viewerAction(page.locator("#tool-circle"), "click");
     assert.equal(await page.locator("#tool-circle").evaluate(button => button.classList.contains("active")), true);
     const response = page.waitForResponse(reply => {
       const request = reply.request(), headers = request.headers();

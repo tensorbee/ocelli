@@ -9839,3 +9839,74 @@ These archive records preserve upstream provenance. The workspace and
 two active standalone test graphs resolve their own audited locks. The
 build maintainer owns triage of the workspace maintenance notices. The
 codec maintainer owns triage before using a previously archived test graph.
+
+## F-328, Upstream opt-in PET stack smoothing, completed 2026-12-19
+
+**What was built.** The packaged Core and React stack APIs accept
+`petInterpolation: "linear"`. Each accepted monochrome PT frame carries
+its own sampler selection. The worker samples it at up to CSS
+resolution and publishes the same CSS-coordinate map. Other frames
+use nearest sampling at the configured device pixel ratio. A successful
+rollback restores the previous frame. On presentation loss, the public
+frame identity and CSS-coordinate map remain unavailable until a frame
+is successfully presented.
+
+**HLD sections implemented.** Sections 24, 26 and 27.2.
+**Deviations.** D-36 continues to govern the packaged stack workers.
+**Crates / packages modified.** @ocelli/core and @ocelli/react.
+**Tests added.** Test the option, cold and resident frame identity,
+modality transitions, resize recovery and React option forwarding.
+**Fixture provenance.** Existing presentation fixtures cite PS3.3 C.11.2.
+The paired browser checks used approved local anonymised PT, CT and MR.
+No new pixel arithmetic.
+**Verification.** Independent feature review pass 4 reported zero defects,
+smells and nitpicks. The focused suites passed 228 tests and the built-Wasm
+boundary suite passed 27. The CPU canvas check and external installed
+Core and React consumer passed. In 24 target-app test arms at DPR 1
+and 2, masking rectangles matched at fit, pan and zoom, with no
+full-image loading overlay observed. The target used its existing patch
+for the baseline and installed candidate packages for the comparison.
+The DPR 2 panned PET bitmap differed in its full hash, while all 12,995
+independent sample values and the mask geometry matched. The packaged
+mixed-frame run matched CT, MR and RGB bytes at both DPRs and showed the
+expected change for PT. Both default-path benchmark runs measured 30 fps
+and 131,072 cache bytes with 7 device pixels of peak transient overlay skew.
+**Corpus.** See the exact-tree feature receipt and the sprint comparison.
+**Tier coverage.** The packaged stack raster uses the CPU path on all tiers.
+**LLD updated.** Public API, viewport and migration.
+**User-facing documentation.** The root README and Core package guide
+show the option. The migration guide explains the installed path and
+the relationship between raster resolution and mask coordinates.
+**Deviations from the design plan.** None.
+
+## F-331, Folder viewer ribbon and sidebar, completed 2026-12-19
+
+**What was built.** The folder viewer has Navigate, Playback, Image,
+Compare and Inspect ribbon tabs. View, Annotations and Segmentation
+appear in the sidebar. Tool buttons retain their original command
+handlers and eligibility. The frame rail stays below the image.
+Pointer and keyboard interactions expose each group and keep focus on
+a visible control when a menu or sidebar closes. The DICOMweb source
+uses the Series column and leaves the comparison canvases clear.
+
+**HLD sections implemented.** Sections 24 and 26 govern the existing
+worker boundary and render loop.
+**Deviations.** None.
+**Crates / packages modified.** Folder viewer and its browser checks,
+with the benchmark drivers updated to use the visible controls.
+**Tests added.** Browser checks exercise visible ribbon and sidebar
+controls, keyboard focus, stable viewport geometry and uninterrupted
+cine while changing tabs. The existing browser cases enter control
+groups through the ribbon and sidebar.
+**Fixture provenance.** Existing linked-geometry browser fixtures cite
+PS3.3 C.7.4.1.1.1, C.7.6.2.1.1 and 10.7.1.3. No pixel arithmetic.
+**Verification.** Independent pass 20 reported no defects, smells or
+nitpicks. See the feature receipt and equipped viewer gate for execution.
+**Corpus.** See the feature receipt and sprint comparison.
+**Tier coverage.** The same toolbar and sidebar run on tiers A, B and C.
+The existing viewer determines command availability for each tier.
+**LLD updated.** Feature availability describes how the standing
+browser cases open and exercise controls.
+**User-facing documentation.** README and the folder viewer Use and
+More pages explain the control locations and keyboard navigation.
+**Deviations from the design plan.** None.

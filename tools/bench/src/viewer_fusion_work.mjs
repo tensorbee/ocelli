@@ -89,6 +89,7 @@ async function preparePair(page, url, folder) {
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
   await page.locator("#series-list button").nth(1).waitFor();
+  await page.locator("#ribbon-tab-compare").click();
   await page.locator("#layout").click();
   await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
   await fixture.selectSeries(page, 1, 2);

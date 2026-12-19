@@ -103,6 +103,8 @@ export interface StackViewOptions {
   readonly pool: StackDecodePool;
   /** A u32 byte budget for the render worker's frame cache. Default 134217728. */
   readonly frameBudgetBytes?: number;
+  /** Opt in to linear sampling at up to CSS resolution for monochrome PT. */
+  readonly petInterpolation?: "linear";
   /**
    * Builds the render worker, a test and CSP hook. The worker must come from
    * the same `@ocelli/core` build as the pool's decode workers, because the
@@ -452,6 +454,10 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
   if (typeof budget !== "number" || !Number.isInteger(budget) || budget < 0 || budget > U32_MAX) {
     throw new OcelliError("InvalidValue", "frameBudgetBytes is not a u32");
   }
+  const { petInterpolation } = options;
+  if (petInterpolation !== undefined && petInterpolation !== "linear") {
+    throw new OcelliError("InvalidValue", "petInterpolation is not linear");
+  }
   if (options.renderWorker !== undefined && typeof options.renderWorker !== "function") {
     throw new OcelliError("InvalidValue", "renderWorker is not a function");
   }
@@ -663,8 +669,24 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       for (const settle of pending) settle({ kind: "trap" });
       return;
     }
+    if (data.kind === "presentation-lost") {
+      shownIndex = -1;
+      shownEpoch = 0;
+      shownFacts = null;
+      dropMap();
+      return;
+    }
     if (data.lutActive === true) dispatchError("voi-lut-active");
     if (data.kind === "cleared") blanking = false;
+    if (data.kind === "presentation-restored") {
+      if (data.ok === true && data.epoch === epoch && data.index !== undefined && data.facts !== undefined) {
+        shownIndex = data.index;
+        shownEpoch = epoch;
+        shownFacts = data.facts;
+        takeReadback(data);
+      }
+      return;
+    }
     takeReadback(data);
     if (typeof data.id !== "number") return;
     const settle = waiters.get(data.id);
@@ -754,7 +776,10 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       const box = measure();
       sentBox = box;
       const ready = await request(
-        { kind: "bind", canvas: offscreen, width: box.width, height: box.height, dpr: box.dpr, budget },
+        {
+          kind: "bind", canvas: offscreen, width: box.width, height: box.height, dpr: box.dpr, budget,
+          ...(petInterpolation === undefined ? {} : { petInterpolation }),
+        },
         [offscreen],
       );
       // A destroy while the bind was answered has already cleaned up, and a
@@ -1251,9 +1276,14 @@ export function createStackView(host: HTMLElement, options: StackViewOptions): S
       request({ kind: "resize", width: box.width, height: box.height, dpr: box.dpr })
         .then((reply) => {
           if (reply.ok === true) seam.dispatch({ name: "viewport.resized" });
-          else dispatchError(String(reply.code ?? "refused"));
+          else {
+            if (sentBox === box) sentBox = null;
+            dispatchError(String(reply.code ?? "refused"));
+          }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (sentBox === box) sentBox = null;
+        });
     });
   }
 

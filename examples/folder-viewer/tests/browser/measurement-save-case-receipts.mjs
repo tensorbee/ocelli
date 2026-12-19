@@ -1,4 +1,5 @@
 /* global noteKey, sourceMode */
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -119,9 +120,9 @@ export async function createMeasurementSaveReceipt({ runId, viewerUrl, binary, a
       assert.equal(reports.length, 1);
       witness.artifact = await readMeasurementSr(reports[0]);
       witness.loadMenuControl = await observeImagesControl(page, viewerUrl, page, "#documents summary");
-      await page.locator("#documents summary").click();
+      await viewerAction(page.locator("#documents summary"), "click");
       witness.loadControl = await observeImagesControl(page, viewerUrl, page, "#load-marks");
-      const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.locator("#load-marks").click()]);
+      const [chooser] = await Promise.all([page.waitForEvent("filechooser"), viewerAction(page.locator("#load-marks"), "click")]);
       witness.chooserInput = await chooser.element().getAttribute("id");
       await chooser.setFiles(paths);
       witness.opened = await Promise.all(paths.map(async path => ({ name: basename(path), sha256: hash(await readFile(path)) })));

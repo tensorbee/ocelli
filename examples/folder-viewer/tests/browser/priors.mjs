@@ -1,6 +1,7 @@
 /* global remoteDisplayTarget, remoteOwnerAt, remoteOwners, remotePairs, volumeRemoteCohorts */
 // F-257. Run the real study picker through QIDO and the native projection.
 // The inputs are generated DICOM JSON and synthetic Part 10 images.
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -322,6 +323,14 @@ async function twoReadingCells(page, upstream, receipts) {
   await page.locator("#prior-next-page").click();
   await openReadingCell(page, "Prior", PRIOR, () => receipts?.reach(page, "prior-two-cells"));
   await canvas.nth(1).waitFor();
+  assert.ok(await page.locator("#remote").isVisible(), "the DICOMweb controls remain open with both frames");
+  for (const pane of await canvas.all()) {
+    const centerIsCanvas = await pane.evaluate((node) => {
+      const { left, top, width, height } = node.getBoundingClientRect();
+      return document.elementFromPoint(left + width / 2, top + height / 2) === node;
+    });
+    assert.ok(centerIsCanvas, "DICOMweb controls and both remote canvas centers must be reachable");
+  }
   assert.deepEqual(await pixelIn(page, canvas.first()), [48, 48, 48, 255]);
   assert.deepEqual(await pixelIn(page, canvas.nth(1)), [192, 192, 192, 255]);
   const provider = await observeCpuWorkers(page, 2);
@@ -330,12 +339,12 @@ async function twoReadingCells(page, upstream, receipts) {
   const box = await canvas.nth(1).boundingBox();
   assert.ok(box);
   await page.mouse.click(box.x + box.width * 0.42, box.y + box.height / 2);
-  await page.locator("#link").click();
+  await viewerAction(page.locator("#link"), "click");
   await page.locator("#link-scroll").click();
   assert.equal(await page.locator("#link-scroll").getAttribute("aria-checked"), "false");
   assert.equal(await page.locator("#remote-state").textContent(),
     "Scroll linking is not available when a viewport shows a remote frame.");
-  await page.locator("#link").click();
+  await viewerAction(page.locator("#link"), "click");
   await page.mouse.click(box.x + box.width * 0.42, box.y + box.height / 2);
   for (const [key, frame, grey] of [["ArrowRight", 1, 80], ["ArrowLeft", 0, 192]]) {
     await page.keyboard.press(key);
@@ -346,7 +355,7 @@ async function twoReadingCells(page, upstream, receipts) {
     assert.deepEqual(await pixelIn(page, canvas.first()), [48, 48, 48, 255]);
     assert.deepEqual(await pixelIn(page, canvas.nth(1)), [grey, grey, grey, 255]);
   }
-  await page.locator("#invert").click();
+  await viewerAction(page.locator("#invert"), "click");
   await page.waitForFunction(() => {
     const owner = remoteOwnerAt(activeViewport());
     const pair = owner && remotePairs.get(owner.spawn);
@@ -398,7 +407,7 @@ async function distinctLocalCurrent(page, upstream, origin, receipts) {
     const box = await prior.boundingBox();
     assert.ok(box);
     await page.mouse.click(box.x + box.width * 0.42, box.y + box.height / 2);
-    await page.locator("#mpr-preset").click();
+    await viewerAction(page.locator("#mpr-preset"), "click");
     await page.waitForFunction((study) => viewports[1].mprRemote?.shown
       && viewports[1].mprRemote.source.identity.studyUid === study, CURRENT.study);
     assert.equal(await page.evaluate(() => Boolean(viewports[0].mprRemote)), false);
@@ -603,14 +612,14 @@ async function preserveCurrentMpr(page, receipts) {
   assert.ok(currentBox && priorBox);
   const focusCurrent = () => page.mouse.click(currentBox.x + currentBox.width * 0.42, currentBox.y + currentBox.height / 2);
   await focusCurrent();
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   await page.waitForFunction(() => viewports[0].mprRemote?.shown && viewports[0].mprShownSnap?.mode === "axial");
   await page.waitForFunction(() => viewports[1].mprMode === null && remoteOwnerAt(viewports[1])?.identity.studyUid === "2.25.257026");
   assert.deepEqual(await pixelIn(page, prior), [192, 192, 192, 255]);
   const afterPreset = await currentFacts();
   const axialPhysical = await pixelIn(page, plane);
 
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   await page.waitForFunction((study) => checks.remote?.study === study && Boolean(checks.remote.report), CURRENT.study);
   await page.evaluate(() => { window.__f257CurrentChecks = checks.remote; });
   await page.locator("#close-headers").click();
@@ -620,7 +629,7 @@ async function preserveCurrentMpr(page, receipts) {
   assert.ok(alignedCurrent && alignedPrior);
   const focusPrior = () => page.mouse.click(alignedPrior.x + alignedPrior.width * 0.42, alignedPrior.y + alignedPrior.height / 2);
   await focusPrior();
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   await page.locator("#header-rows tr").filter({ hasText: PRIOR.instance }).first().waitFor();
   await page.waitForFunction((study) => checks.remote?.study === study && Boolean(checks.remote.report), PRIOR.study);
   await page.locator("#close-headers").click();
@@ -667,7 +676,7 @@ async function preserveCurrentMpr(page, receipts) {
   const nextBox = await current.boundingBox();
   assert.ok(nextBox);
   await page.mouse.click(nextBox.x + nextBox.width * 0.42, nextBox.y + nextBox.height / 2);
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   await witnessDerivedSource();
   await receipts?.reach(page, "prior-derived-mpr-ownership");
   await page.locator("#remote-local").click();

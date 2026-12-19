@@ -478,6 +478,7 @@ function decodeAndPost(target: FrameTarget): { facts: ArrayBuffer; frames: numbe
     facts: record,
     aspect,
   };
+  if (current.modality.trim() === "PT") message.pet = true;
   const transfer: Transferable[] = [samples, record];
   if (voiLut !== null) {
     message.voiLut = voiLut;

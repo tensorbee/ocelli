@@ -7124,6 +7124,25 @@
       "notes": "Operator requested the upstream story during S53.1 closure. Port the target app's tested frontend/scripts/ocelli-pet.patch.txt from dicom-tools commit 7715244e to the current Ocelli source. Keep smoothing opt-in and limited to monochrome PT, with linear sampling at CSS resolution. Preserve the PT marker across decode, prefetched and resident frames, the presented pixel map used by masks, and the existing CT, MR and RGB path. Compare the supported routes and playback against the patched target with approved anonymised DICOM, including cold and resident cine and mask alignment at fit, pan and zoom. Prove an installed package can replace the target app's build patch. One engineer-week is provisional. The operator moved this work to the Mac in S54.2 after Windows-only S54.1. Include the two-pane Assurance route."
     },
     {
+      "fid": "F-331",
+      "eid": "E38.90",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "story": "Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs",
+      "sprint": "S54.2",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M21",
+      "depends_eids": [
+        "E38.57"
+      ],
+      "depends_fids": [
+        "F-262"
+      ],
+      "notes": "Operator approved the revised Ocelli-only ribbon and sidebar. Preserve existing controls, shortcuts, workflows and contextual capability states. Use a provisional one-week estimate."
+    },
+    {
       "fid": "F-329",
       "eid": "E19.19",
       "phase": "P1",

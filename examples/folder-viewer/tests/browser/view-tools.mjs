@@ -7,7 +7,7 @@
 // reads the MPR source exclusion and the mode-change clearing beside it.
 //
 // The page globals the scenarios drive are the viewer's own top-level names.
-/* global assignText, countLinkSources, drawLine, getComputedStyle, setReference, scheduleLink, remoteOwner, remotePairs, mag, linkState */
+/* global assignText, countLinkSources, drawLine, getComputedStyle, setReference, scheduleLink, remoteOwner, remotePairs, mag, linkState, HTMLCanvasElement, tool, playing, playToken */
 //
 // The synthetic folder holds four series in one Frame of Reference, PS3.3
 // C.7.4.1.1.1: series 1 axial at z = 0 to 3, series 2 coronal, series 3
@@ -28,6 +28,7 @@
 // goes red. The other rows assert the nodes the reply reached, the reasons
 // beside the toggled viewport's notices and the status line.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { choosePicker } from "./select-picker.mjs";
 import { createFolderRotationReceipt, observeFolderRotationFrame, observeFolderRotationPreview } from "./folder-rotation-case-receipts.mjs";
@@ -347,7 +348,7 @@ async function openLocal(page, url, folder, columns, rows, cells, seriesCount = 
       })));
       throw error;
     });
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator(`#layout-picker [aria-label="${columns} by ${rows}"]`).click();
   for (const [cell, series] of cells) {
     await clickCell(page, cell);
@@ -383,12 +384,98 @@ const VOLUME_OUT_COUNTER = () => {
   };
 };
 
+// F-331. Open the same workbench controls a reader sees. The tab
+// transitions alone must neither change the active cell nor repaint it.
+async function viewerTabs(page, url, folder) {
+  await openLocal(page, url, folder, 1, 1, [[0, 1]]);
+  const initial = await page.evaluate(() => {
+    const vp = activeViewport();
+    if (!vp.paintedImage || !(vp.dom.canvas instanceof HTMLCanvasElement)) {
+      throw new Error("The active viewport has no painted image canvas.");
+    }
+    window.ribbonTestFrame = vp.paintedImage;
+    window.ribbonTestCanvas = vp.dom.canvas;
+    return { cell: activeCell, index: vp.viewIndex, scale: vp.scale, tool,
+      position: imageToClient(vp, { x: 0, y: 0 }),
+      box: vp.dom.cell.getBoundingClientRect().toJSON() };
+  });
+  const selectors = [
+    ["navigate", "#fit"], ["playback", "#play"], ["image", "#tool-wl"],
+    ["compare", "#layout"], ["inspect", "#headers"],
+  ];
+  for (const [tab, control] of selectors) {
+    await page.locator("#ribbon-tab-" + tab).click();
+    assert.ok(await page.locator(control).isVisible(), control);
+    assert.ok(await page.locator("#scrub").isVisible());
+  }
+  assert.equal(await page.locator("#fit").isVisible(), false);
+  await page.locator("#ribbon-tab-inspect").press("Home");
+  assert.ok(await page.locator("#ribbon-tab-navigate").evaluate(node => node === document.activeElement));
+  await page.locator("#ribbon-tab-navigate").press("ArrowRight");
+  assert.ok(await page.locator("#play").isVisible());
+  await page.locator("#ribbon-tab-playback").press("End");
+  assert.ok(await page.locator("#headers").isVisible());
+  await page.locator("#sidebar-tab-annotations").click();
+  assert.ok(await page.locator("#tool-length").isVisible());
+  assert.equal(await page.locator("#histogram").isVisible(), false);
+  await page.locator("#sidebar-tab-annotations").press("ArrowRight");
+  assert.equal(await page.locator("#sidebar-tab-segmentation").getAttribute("aria-selected"), "true");
+  await page.locator("#ribbon-tab-image").click();
+  await page.locator("#window-presets").click();
+  assert.ok(await page.locator("#histogram").isVisible());
+  const final = await page.evaluate(() => {
+    const vp = activeViewport();
+    const matched = vp.paintedImage === window.ribbonTestFrame && vp.dom.canvas === window.ribbonTestCanvas;
+    delete window.ribbonTestFrame;
+    delete window.ribbonTestCanvas;
+    return { cell: activeCell, index: vp.viewIndex, scale: vp.scale, tool, matched,
+      position: imageToClient(vp, { x: 0, y: 0 }),
+      box: vp.dom.cell.getBoundingClientRect().toJSON() };
+  });
+  assert.deepEqual(final, { ...initial, matched: true });
+  await page.locator("#window-presets").focus();
+  await page.keyboard.press("l");
+  assert.ok(await page.locator("#tool-length").isVisible());
+  assert.equal(await page.evaluate(() => tool), "length");
+  await page.locator("#tool-length").focus();
+  await page.keyboard.press("a");
+  assert.ok(await page.locator("#sidebar-tab-view").evaluate(node => node === document.activeElement));
+
+  const toolsPanel = page.locator("#toggle-inspector");
+  for (const control of ["#sidebar-tab-view", "#toggle-corners"]) {
+    await page.locator(control).press("]");
+    assert.equal(await page.locator(control).isVisible(), false);
+    assert.ok(await toolsPanel.evaluate(node => node === document.activeElement));
+    await toolsPanel.click();
+    assert.ok(await page.locator(control).isVisible());
+  }
+  for (const [control, popup] of [["#layout", "#layout-picker"], ["#link", "#link-menu"]]) {
+    await viewerAction(page.locator(control), "click");
+    const menu = page.locator(popup);
+    assert.ok(await menu.evaluate(node => node.contains(document.activeElement)));
+    await page.keyboard.press("w");
+    assert.equal(await menu.isVisible(), false);
+    assert.equal(await page.locator(control).getAttribute("aria-expanded"), "false");
+    assert.ok(await page.locator("#ribbon-tab-image").evaluate(node => node === document.activeElement));
+  }
+
+  await viewerAction(page.locator("#play"), "click");
+  await page.waitForFunction((index) => playing && activeViewport().viewIndex !== index, initial.index);
+  const cine = await page.evaluate(() => ({ token: playToken, frame: activeViewport().viewIndex }));
+  await page.locator("#ribbon-tab-inspect").click();
+  await page.locator("#sidebar-tab-segmentation").click();
+  await page.waitForFunction(({ token, frame }) =>
+    playing && playToken === token && activeViewport().viewIndex !== frame, cine);
+  await viewerAction(page.locator("#play"), "click");
+  assert.equal(await page.evaluate(() => playing), false);
+}
+
 /** AC3 rows 1 and 4: one toggled axial cell, the cut, ref and parallel rows. */
 async function oneHolder(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   const body = link.bodies.at(-1);
   const cell0 = await observe(page, 0);
@@ -405,7 +492,7 @@ async function oneHolder(page, url, folder) {
   // Row 4, AC3: with the reference lines at their default and the toggle on
   // in the outlined viewport, the reference line and the cut both draw.
   row.row4 = await observe(page, 1);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction((cell) => {
     const map = viewports[cell].dom.cutLines;
     return !map || ![...map.values()].some((nodes) => nodes[0].style.display !== "none");
@@ -448,7 +535,7 @@ async function cutGeometry(page, url, folder, receipt) {
   const rows = {};
   const click = async (purpose) => {
     const isCut = purpose === "cut";
-    await page.locator(isCut ? "#toggle-sliceinter" : "#toggle-overlaygrid").click();
+    await viewerAction(page.locator(isCut ? "#toggle-sliceinter" : "#toggle-overlaygrid"), "click");
     await page.waitForFunction(isCut ? cutVisible : gridVisible, 0, { timeout: 10000 });
     rows[purpose] = await observe(page, 0);
   };
@@ -473,9 +560,9 @@ async function twoHolders(page, url, folder) {
   await page.waitForFunction(() => viewports.slice(0, 4).every((vp) =>
     vp.paintedImage && vp.paintedImage === currentImage(vp)), null, { timeout: 15000 });
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await clickCell(page, 1);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   await page.waitForFunction(cutVisible, 1, { timeout: 10000 });
   await page.waitForFunction(() => !linkState.busy && !linkState.want, null, { timeout: 10000 });
@@ -497,13 +584,13 @@ async function replyDrivenMove(page, url, folder) {
   await page.waitForFunction(() => viewports.slice(0, 4).every((vp) =>
     vp.paintedImage && vp.paintedImage === currentImage(vp)), null, { timeout: 15000 });
   // Linked scroll on, and the toggle on in cells 1 and 2.
-  await page.locator("#link").click();
+  await viewerAction(page.locator("#link"), "click");
   await page.locator("#link-scroll").click();
-  await page.locator("#link").click();
+  await viewerAction(page.locator("#link"), "click");
   await clickCell(page, 1);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await clickCell(page, 2);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 2, { timeout: 10000 });
   await page.waitForFunction(() => !linkState.busy && !linkState.want, null, { timeout: 10000 });
   const before = await observe(page, 2);
@@ -537,7 +624,7 @@ async function overlayGrid(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   const body = [...link.bodies].reverse().find((candidate) => candidate.includes(" grid ")) ?? link.bodies.at(-1);
   const cell0 = await observe(page, 0);
@@ -581,7 +668,7 @@ async function hidePaths(page, url, folder) {
   // ref entry for cell 2 is parallel, line null.
   await clickCell(page, 0);
   await clickCell(page, 2);
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 2, { timeout: 10000 });
   const drawn = await observe(page, 2);
   // drawLine(vp, null) on that cell: the reference pair hides, the grid
@@ -590,7 +677,7 @@ async function hidePaths(page, url, folder) {
   const afterNull = await observe(page, 2);
   // Reference lines off with slice intersection on keeps the cuts.
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   const withCuts = await observe(page, 0);
   await page.evaluate(() => setReference(false));
@@ -617,7 +704,7 @@ async function remoteRefusals(page, url, folder) {
   // frame owns the axial cell 3.
   await openLocal(page, url, folder, 2, 2, []);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   // The remote frame is displayed in the outlined cell 3.
   await clickCell(page, 3);
@@ -646,17 +733,17 @@ async function remoteRefusals(page, url, folder) {
   // The toggles refuse by name on #remote-state, the toggle state is
   // unchanged, and the local cells are unchanged.
   await clickCell(page, 3);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   const sliceWords = await remoteStateText(page);
   const sliceState = await observe(page, 1);
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   const gridWords = await remoteStateText(page);
   // F-283 slice B, approach step 4: the lens button and the planar rotate
   // tool refuse by name on #remote-state while the remote frame owns the
   // cell, and neither changes the cell's state.
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const lensWords = await remoteStateText(page);
-  await page.locator("#tool-rotate-planar").click();
+  await viewerAction(page.locator("#tool-rotate-planar"), "click");
   const rotateWords = await remoteStateText(page);
   // AC18: with the remote-owned cell active, the cuts from the local cell 0
   // stay, and the body omits only the ref line.
@@ -686,7 +773,7 @@ async function imagelessActive(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   await clickCell(page, 5);
   // A request the toggle's reply or a late paint schedules can still be in
@@ -726,7 +813,7 @@ async function imagelessActive(page, url, folder) {
 async function mprSourceAndClear(page, url, folder) {
   await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   const stack = await observe(page, 0);
   // Cell 1 enters the acquired plane through the cell's own Plane select.
@@ -742,7 +829,7 @@ async function mprSourceAndClear(page, url, folder) {
   // The overlay grid beside the MPR cell: cell 0 is the sole holder, so no
   // grid line can draw, and the notice keeps naming the MPR exclusion.
   await clickCell(page, 0);
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForTimeout(600);
   const gridBeside = await observe(page, 0);
   // The toggled cell itself enters an MPR mode through its own Plane
@@ -780,7 +867,7 @@ async function mprSourceAndClear(page, url, folder) {
 async function excludedOnlySource(page, url, folder, kind) {
   await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   const before = await observe(page, 0);
   await clickCell(page, 1);
@@ -811,9 +898,9 @@ async function excludedOnlySource(page, url, folder, kind) {
 async function remoteToggleReschedules(page, url, folder) {
   await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   const before = await observe(page, 0);
   // Cell 1 is outlined, then fetches and displays the remote instance the
@@ -874,12 +961,12 @@ async function remoteToggleReschedules(page, url, folder) {
 async function oneCellHidesSources(page, url, folder) {
   await openLocal(page, url, folder, 3, 1, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   const before = await observe(page, 0);
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator('#layout-picker [aria-label="1 by 1"]').click();
   // The wait is soft: a kept node is problems()' report, not a timeout,
   // so the row reads what the page actually shows.
@@ -904,13 +991,13 @@ async function toggleOffKeepsNote(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   const withBoth = await observe(page, 0);
   link.holdAfter(link.bodies.length);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForTimeout(300);
   const held = await observe(page, 0);
   await link.release();
@@ -932,7 +1019,7 @@ async function capClearsWhenUnwanted(page, url, folder) {
   const link = intercept(page);
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   link.holdAfter(link.bodies.length);
   const drive = () => page.evaluate(() => {
@@ -942,11 +1029,11 @@ async function capClearsWhenUnwanted(page, url, folder) {
   });
   const words = await drive();
   await page.evaluate(() => setReference(false));
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForTimeout(300);
   const afterToggleOff = await page.evaluate(() => document.getElementById("status").textContent);
   const again = await drive();
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator('#layout-picker [aria-label="1 by 1"]').click();
   await page.waitForTimeout(300);
   const oneCell = await page.evaluate(() => document.getElementById("status").textContent);
@@ -965,7 +1052,7 @@ async function capClearsWhenUnwanted(page, url, folder) {
 async function noteClearsCorner(page, url, folder) {
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction((cell) => {
     const note = viewports[cell].dom.linkNote;
     return Boolean(note && !note.hidden && note.textContent);
@@ -989,14 +1076,14 @@ async function greyIdentity(page, url, folder) {
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
   const before = await greyOf(page, 1);
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   const during = await greyOf(page, 1);
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   const gridDuring = await greyOf(page, 1);
-  await page.locator("#toggle-sliceinter").click();
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   await page.waitForTimeout(400);
   const after = await greyOf(page, 1);
   const same = (a, b) => a.length === b.length && a.every((byte, at) => byte === b[at]);
@@ -1030,7 +1117,7 @@ async function planarRotate(page, url, folder, receipt, packets) {
   await page.waitForTimeout(400);
   const before = receipt && await observeFolderRotationFrame(page);
   // A pre-rotation length whose label must survive the turn unchanged.
-  await page.locator("#tool-length").click();
+  await viewerAction(page.locator("#tool-length"), "click");
   const centre = await page.evaluate(() => {
     const rect = viewports[0].dom.cell.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1050,7 +1137,7 @@ async function planarRotate(page, url, folder, receipt, packets) {
     return words.find((one) => one && one.trim()) ?? "";
   });
   await receipt?.reach(page);
-  await page.locator("#tool-rotate-planar").click();
+  await viewerAction(page.locator("#tool-rotate-planar"), "click");
   // The AC1 drag, relative to the cell centre so the sweep is the AC's
   // (473, 200) to (473, 100) around (300, 200), that is (+173, 0) to
   // (+173, -100), whatever the cell's on-screen place. Hand arithmetic:
@@ -1079,7 +1166,7 @@ async function planarRotate(page, url, folder, receipt, packets) {
   const wheeled = await page.evaluate(() => ({ rotation: viewports[0].rotation, viewIndex: viewports[0].viewIndex }));
   const settledWheel = receipt && await observeFolderRotationFrame(page);
   // One to one refuses at 350, a non-quadrant angle, with the named sentence.
-  await page.locator("#one-to-one").click();
+  await viewerAction(page.locator("#one-to-one"), "click");
   await page.waitForTimeout(150);
   const refused = await page.evaluate(() => ({ mode: viewports[0].zoomMode, reason: viewports[0].zoomRefusal }));
   // One burst reaches the quadrant 0 and the mode enters. The button click
@@ -1089,7 +1176,7 @@ async function planarRotate(page, url, folder, receipt, packets) {
   await page.mouse.wheel(0, 120);
   await page.waitForTimeout(150);
   const atQuadrant = await page.evaluate(() => viewports[0].rotation);
-  await page.locator("#one-to-one").click();
+  await viewerAction(page.locator("#one-to-one"), "click");
   await page.waitForTimeout(200);
   const held = await page.evaluate(() => ({ mode: viewports[0].zoomMode, backing: viewports[0].oneBacking }));
   // The AC1 drag again: the held mode exits to Fit at the non-quadrant
@@ -1111,7 +1198,7 @@ async function planarRotate(page, url, folder, receipt, packets) {
   await page.mouse.up();
   await page.waitForTimeout(200);
   const at270 = await page.evaluate(() => ({ rotation: viewports[0].rotation }));
-  await page.locator("#one-to-one").click();
+  await viewerAction(page.locator("#one-to-one"), "click");
   await page.waitForTimeout(200);
   const reentered = await page.evaluate(() => ({
     mode: viewports[0].zoomMode, rotation: viewports[0].rotation, backing: viewports[0].oneBacking,
@@ -1131,7 +1218,7 @@ async function planarRotate(page, url, folder, receipt, packets) {
     layoutViewport(vp);
     return vp.rotation;
   });
-  await page.locator("#one-to-one").click();
+  await viewerAction(page.locator("#one-to-one"), "click");
   await page.waitForTimeout(200);
   const directEntered = await page.evaluate(() => ({
     mode: viewports[0].zoomMode, rotation: viewports[0].rotation, backing: viewports[0].oneBacking,
@@ -1176,7 +1263,7 @@ async function magRotated(page, url) {
     vp.rotation = 30;
     layoutViewport(vp);
   });
-  await page.locator("#toggle-mag").click();
+  await viewerAction(page.locator("#toggle-mag"), "click");
   const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 64, y: 48 }));
   await page.mouse.move(at.x, at.y);
   await page.waitForTimeout(200);
@@ -1241,7 +1328,7 @@ export async function lensLinear(page, url) {
   await page.waitForTimeout(200);
   // The arming press refuses by name in a Linear cell and arms nothing.
   await choose(1);
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const armed = await page.evaluate(() => ({
     words: document.getElementById("status").textContent,
     armed: activeViewport().lensArmed === true,
@@ -1251,7 +1338,7 @@ export async function lensLinear(page, url) {
   // the disc draws from the source-size grey.
   await choose(0);
   await choosePicker(page, page.locator("#lens-factor"), "2");
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   // Move the picture under the selector. Opening the picker must leave the
   // lens armed even when the same coordinates could place it on the image.
   const previousScale = await page.evaluate(() => {
@@ -1394,9 +1481,9 @@ async function lensFixture(page, url) {
     vp.scale = 1;
     layoutViewport(vp);
   });
-  await page.locator("#tool-length").click();
+  await viewerAction(page.locator("#tool-length"), "click");
   await choosePicker(page, page.locator("#lens-factor"), "2");
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const armed = await page.evaluate(() => ({
     pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
     active: document.getElementById("toggle-lens").classList.contains("active"),
@@ -1464,7 +1551,7 @@ async function lensFixture(page, url) {
   // ring at grey 255 before the invert, equals the picture's own texel
   // there after it, which the inverted reply draws at 0. A disc one reply
   // behind reads the old 255 against the picture's 0.
-  await page.locator("#invert").click();
+  await viewerAction(page.locator("#invert"), "click");
   await page.waitForFunction(() => activeViewport().dom.canvas.getContext("2d").getImageData(76, 48, 1, 1).data[0] !== 255, null, { timeout: 10000 });
   await page.waitForTimeout(150);
   const inverted = await page.evaluate(() => ({
@@ -1569,7 +1656,7 @@ async function lensFixture(page, url) {
   // D1. The removal row starts from the placed lens with no armed leftover:
   // the placing click consumed the arming, so one press removes the lens
   // and leaves the button unpressed.
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const removed = await page.evaluate(() => ({
     lens: activeViewport().lens,
     hidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
@@ -1579,11 +1666,11 @@ async function lensFixture(page, url) {
   // predicate this slice implements is driven on a real cell. The press
   // arms, so the refusal is the arming path's own.
   await page.evaluate(() => { activeViewport().mprMode = true; });
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const mprWords = await page.evaluate(() => document.getElementById("status").textContent);
   await page.evaluate(() => { activeViewport().mprMode = false; });
   // Arm again with no lens on screen for the outside-picture row.
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   await page.mouse.click(outside.x, outside.y);
   await page.waitForTimeout(150);
   const outsideRow = await page.evaluate(() => {
@@ -1605,7 +1692,7 @@ async function lensTileHide(page, url) {
   await page.locator("#source-synthetic").click();
   await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
   await page.waitForTimeout(400);
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const centre = await page.evaluate(() => {
     const rect = viewports[0].dom.cell.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1616,7 +1703,7 @@ async function lensTileHide(page, url) {
     lens: Boolean(activeViewport().lens),
     hidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
   }));
-  await page.locator("#tile-mode").click();
+  await viewerAction(page.locator("#tile-mode"), "click");
   await page.waitForTimeout(300);
   const hidden = await page.evaluate(() => ({
     lens: activeViewport().lens,
@@ -1625,26 +1712,26 @@ async function lensTileHide(page, url) {
     pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
   }));
   // The refusal by name while the cell is in tile mode.
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const refused = await page.evaluate(() => document.getElementById("status").textContent);
   // Back out of tile mode, arm and place again, and enter tile mode once
   // more: the hide path runs from a placed lens, not only from the entry
   // state. The entry removed the lens and the placement had already
   // consumed the arming, so arm it again first.
-  await page.locator("#tile-mode").click();
+  await viewerAction(page.locator("#tile-mode"), "click");
   await page.waitForTimeout(300);
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   await page.mouse.click(centre.x, centre.y);
   await page.waitForTimeout(150);
   const replaced = await page.evaluate(() => ({ lens: Boolean(activeViewport().lens) }));
-  await page.locator("#tile-mode").click();
+  await viewerAction(page.locator("#tile-mode"), "click");
   await page.waitForTimeout(300);
   const hiddenAgain = await page.evaluate(() => ({
     lens: activeViewport().lens,
     nodeHidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
     words: document.getElementById("status").textContent,
   }));
-  await page.locator("#tile-mode").click();
+  await viewerAction(page.locator("#tile-mode"), "click");
   return { before, hidden, refused, replaced, hiddenAgain };
 }
 
@@ -1664,14 +1751,14 @@ async function mprControls(page, url, folder) {
   const link = intercept(page);
   await page.addInitScript(VOLUME_OUT_COUNTER);
   await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
   await clickCell(page, 0);
   const workersOut = () => page.evaluate(() => window.__volumeOut);
   // The planar rotate tool is chosen on the MPR cell and the AC1 drag
   // turns the drawn plane.
-  await page.locator("#tool-rotate-planar").click();
+  await viewerAction(page.locator("#tool-rotate-planar"), "click");
   const centre = await page.evaluate(() => {
     const rect = viewports[0].dom.cell.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1705,7 +1792,7 @@ async function mprControls(page, url, folder) {
   // wheel turns it and the scroll tool's wheel moves its still index.
   const sagittal = { before: await page.evaluate(() => viewports[1].viewIndex) };
   await clickCell(page, 1);
-  await page.locator("#tool-rotate-planar").click();
+  await viewerAction(page.locator("#tool-rotate-planar"), "click");
   const sagittalCentre = await page.evaluate(() => {
     const rect = viewports[1].dom.cell.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1722,7 +1809,7 @@ async function mprControls(page, url, folder) {
   // plane's own axis and leaves the turn alone. The tool click moved the
   // pointer to the toolbar, so the wheel's viewport is brought back under
   // the pointer first, the way the AC1 row does.
-  await page.locator("#tool-scroll").click();
+  await viewerAction(page.locator("#tool-scroll"), "click");
   await page.mouse.move(sagittalCentre.x, sagittalCentre.y);
   await page.mouse.wheel(0, 120);
   await page.waitForTimeout(300);
@@ -1746,7 +1833,7 @@ async function mprControls(page, url, folder) {
   const requestsBefore = link.bodies.length;
   const workersBefore = await workersOut();
   await page.waitForTimeout(400);
-  await page.locator("#toggle-lens").click();
+  await viewerAction(page.locator("#toggle-lens"), "click");
   const lensWords = await page.evaluate(() => document.getElementById("status").textContent);
   const lensState = await page.evaluate(() => ({
     armed: viewports[0].lensArmed,
@@ -1754,7 +1841,7 @@ async function mprControls(page, url, folder) {
   }));
   await page.waitForTimeout(400);
   const afterLens = { requests: link.bodies.length, workers: await workersOut() };
-  await page.locator("#toggle-sliceinter").click();
+  await viewerAction(page.locator("#toggle-sliceinter"), "click");
   const sliceWords = await page.evaluate(() => document.getElementById("status").textContent);
   const sliceState = await page.evaluate(() => ({
     held: viewports[0].sliceInter,
@@ -1762,7 +1849,7 @@ async function mprControls(page, url, folder) {
   }));
   await page.waitForTimeout(400);
   const afterSlice = { requests: link.bodies.length, workers: await workersOut() };
-  await page.locator("#toggle-overlaygrid").click();
+  await viewerAction(page.locator("#toggle-overlaygrid"), "click");
   const gridWords = await page.evaluate(() => document.getElementById("status").textContent);
   const gridState = await page.evaluate(() => ({
     held: viewports[0].overlayGrid,
@@ -1817,13 +1904,13 @@ async function wheelTo(page, cell, target) {
 // "C 48  R 32", with the worker's probe values 200 and 670.
 async function mprTurnRows(page, url, folder) {
   await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
   await clickCell(page, 0);
-  await page.locator("#tool-rotate-planar").click();
+  await viewerAction(page.locator("#tool-rotate-planar"), "click");
   // The cross and its readout show only while the cross toggle holds.
-  await page.locator("#toggle-cross").click();
+  await viewerAction(page.locator("#toggle-cross"), "click");
   const centre = await page.evaluate(() => {
     const rect = viewports[0].dom.cell.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1895,13 +1982,13 @@ async function mprTurnRows(page, url, folder) {
 async function mprTurnCarry(page, url, folder) {
   await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
   await clickCell(page, 0);
-  await page.locator("#rotate").click();
+  await viewerAction(page.locator("#rotate"), "click");
   await page.waitForTimeout(300);
   const stack = await page.evaluate(() => ({
     rotation: viewports[0].rotation,
     stage: viewports[0].dom.stage.style.transform,
   }));
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
   const entered = await page.evaluate(() => ({
@@ -1935,14 +2022,14 @@ async function mprTurnCarry(page, url, folder) {
 // control.
 async function mprTurnFitRows(page, url, folder) {
   await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
   await page.waitForTimeout(800);
   // The axial cell turned to 30 degrees: three wheel bursts with the
   // rotate tool, the pointer brought back over the cell after the tool
   // click moved it to the toolbar.
   await clickCell(page, 0);
-  await page.locator("#tool-rotate-planar").click();
+  await viewerAction(page.locator("#tool-rotate-planar"), "click");
   const axialCentre = await page.evaluate(() => {
     const rect = viewports[0].dom.cell.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1970,7 +2057,7 @@ async function mprTurnFitRows(page, url, folder) {
   const fits = {};
   for (const cell of [1, 2]) {
     await clickCell(page, cell);
-    await page.locator("#tool-rotate-planar").click();
+    await viewerAction(page.locator("#tool-rotate-planar"), "click");
     const centre = await page.evaluate((c) => {
       const rect = viewports[c].dom.cell.getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -2632,7 +2719,7 @@ async function folderLens() {
       layoutViewport(vp);
     });
     const ready = await observeFolderLens(page, "ready");
-    await page.locator("#tool-length").click();
+    await viewerAction(page.locator("#tool-length"), "click");
     await choosePicker(page, page.locator("#lens-factor"), "2");
     const control = await observeImagesControl(page, viewer.url, page, folderLensControl);
     await page.locator(folderLensControl).click();
@@ -2641,7 +2728,7 @@ async function folderLens() {
     const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 14.5, y: 16.5 }));
     await page.mouse.click(Math.round(at.x), Math.round(at.y));
     const placed = await observeFolderLens(page, "placed");
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     const inverted = await observeFolderLens(page, "inverted", placed);
     await page.locator(folderLensControl).click();
     const removed = await observeFolderLens(page, "removed", inverted);
@@ -2718,6 +2805,7 @@ async function main() {
         await page.close();
       }
     };
+    await run((page) => viewerTabs(page, localServer.url, folder));
     rows.oneHolder = await run((page) => oneHolder(page, localServer.url, folder));
     console.log(`AC3 rows 1 and 4: body ref ${rows.oneHolder.body.ref}, cut sources ${rows.oneHolder.body.cutCells}, cell0 ref ${rows.oneHolder.cell0.ref} cut ${rows.oneHolder.cell0.cut} layer ${rows.oneHolder.cell0.layer}`);
     rows.twoHolders = await run((page) => twoHolders(page, localServer.url, folder));

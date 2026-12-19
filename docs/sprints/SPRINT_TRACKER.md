@@ -325,3 +325,5 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-122 | Residency budget, prefetch and eviction policy | S54 | 8w | not measured | 2026-12-19 |
 | F-330 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | S54 | 6w | not measured | 2026-12-19 |
 | F-329 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | S54 | 2w | not measured | 2026-12-19 |
+| F-328 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | S54.2 | 1w | not measured | 2026-12-19 |
+| F-331 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | S54.2 | 1w | not measured | 2026-12-19 |

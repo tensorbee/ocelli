@@ -33,6 +33,7 @@ const URL_B = "https://viewer.test/files/a/b/d.dcm?view=orig&_cb=7";
 const FETCH_CAP = 64 * 1024 * 1024;
 
 interface FakeOptions {
+  modality?: (uid: string) => string;
   /** Every decode writes a VOI LUT item and code 5. */
   voiLut?: boolean;
   /**
@@ -121,7 +122,7 @@ function fakeDecode(options: FakeOptions = {}): FakeDecode {
       return `2.25.1\\2.25.2\\${staged.uid}`;
     },
     stage_kind: () => 0,
-    stage_modality: () => "CT",
+    stage_modality: () => options.modality?.(staged?.uid ?? "") ?? "CT",
     release_body: () => {
       calls.push("release_body");
       staged = null;
@@ -375,6 +376,23 @@ describe("F-299 AC8, a frame of a Part 10 file by URL", () => {
     expect(fetched.inits[0]?.cache).toBe("default");
     expect(fetched.inits[0]?.signal).toBeInstanceOf(AbortSignal);
   });
+});
+
+it("F-328 marks the staged PET instance on demand and prefetch without marking the next CT instance", async () => {
+  const fake = fakeDecode({ modality: (uid) => uid === "2.25.3" ? "PT " : "CT" });
+  const send = await boot(fake);
+  const frames = connect(send, 1);
+  fetchStub(async (url) => new Response(part10(url === URL_A ? "2.25.3" : "2.25.4", 3)));
+  send(fetchMessage(1, 1, URL_A, 0));
+  expect((await reply(1)).ok).toBe(true);
+  send({ kind: "fetch", id: 2, portId: 1, generation: 2, url: URL_A, frame: 1, index: 1, epoch: 1, prefetch: true });
+  expect((await reply(2)).ok).toBe(true);
+  send(fetchMessage(3, 1, URL_B, 0));
+  expect((await reply(3)).ok).toBe(true);
+  await vi.waitFor(() => expect(frames).toHaveLength(3));
+  expect(frames[0]).toMatchObject({ pet: true });
+  expect(frames[1]).toMatchObject({ pet: true, prefetch: true });
+  expect(frames[2]).not.toHaveProperty("pet");
 });
 
 // `decode_staged`'s documented refusals (`remote.rs`, `RemoteError`):

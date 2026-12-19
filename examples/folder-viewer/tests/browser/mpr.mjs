@@ -96,6 +96,7 @@
    OffscreenCanvas, requestAnimationFrame, PerformanceObserver,
    cells, residencyHandleOf, requireExport */
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { newRemoteObservationPage } from "./dicomweb.mjs";
 import { expectVolumeCapture } from "./documents.mjs";
 import { choosePicker } from "./select-picker.mjs";
@@ -533,11 +534,11 @@ async function betweenSlicesToolAdmission(page, cell, position) {
   assert.equal(await planeFingerprint(page, 0), held);
   assert.equal((await log(page)).some(({ dir, m }) => dir === "out" && ["plane", "slab"].includes(m.kind)), false);
 
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.getByRole("menuitem", { name: "2 by 1" }).click();
   await pickSeries(page, 1, 1);
   await page.waitForFunction(() => Boolean(viewports[1]?.paintedImage));
-  await page.locator("#toggle-cursor").click();
+  await viewerAction(page.locator("#toggle-cursor"), "click");
   await clearLog(page);
   const source = await page.locator('.cell[data-cell="1"] canvas.view').boundingBox();
   assert.ok(source);
@@ -549,7 +550,7 @@ async function betweenSlicesToolAdmission(page, cell, position) {
   assert.equal(await note.textContent(), "A between-slice plane does not follow the cursor.");
   assert.equal(await position.inputValue(), "0.5");
   await waitBetweenSlicesByte(page, 191);
-  await page.locator("#toggle-cursor").click();
+  await viewerAction(page.locator("#toggle-cursor"), "click");
 
   // The preset reads the outlined whole-frame series. Its different
   // fractional peer must keep the current layout, owner and bitmap.
@@ -570,7 +571,7 @@ async function betweenSlicesToolAdmission(page, cell, position) {
   assert.equal(heldPeer.spatialIndex, 0.5);
   const heldPeerPixels = await planeFingerprint(page, 0);
   await clearLog(page);
-  await page.locator("#mpr-preset").click();
+  await viewerAction(page.locator("#mpr-preset"), "click");
   assert.equal(await statusText(page), namedRefusal);
   assert.deepEqual(await addressed(), heldPeer);
   assert.equal(await position.inputValue(), "0.5");
@@ -580,7 +581,7 @@ async function betweenSlicesToolAdmission(page, cell, position) {
   console.log("F-261 preset preserved the inactive fractional peer's layout, residency and physical bitmap");
 
   await clearLog(page);
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.getByRole("menuitem", { name: "1 by 1" }).click();
   await waitVolumeStatus(page, "resize", true);
   await waitBetweenSlicesByte(page, 191);
@@ -673,7 +674,7 @@ async function betweenSlicesLifecycle(page, cell, toggle, position, observe = nu
   const resized = observe && await observe.state();
 
   await clearLog(page);
-  await page.locator("#tool-wl").click();
+  await viewerAction(page.locator("#tool-wl"), "click");
   const center = await canvasCenter(page, 0);
   await page.mouse.move(Math.floor(center.x), Math.floor(center.y));
   await page.mouse.down();
@@ -881,7 +882,7 @@ async function betweenSlicesGpuRollback(page, cell, position, tier, gpu) {
   // The resize must likewise use the same held plane. No explicit plane
   // request is allowed to repair accidentally retained candidate textures.
   await clearLog(page);
-  await page.locator("#tool-wl").click();
+  await viewerAction(page.locator("#tool-wl"), "click");
   const center = await canvasCenter(page, 0);
   await page.mouse.move(Math.floor(center.x), Math.floor(center.y));
   await page.mouse.down();
@@ -976,7 +977,7 @@ async function betweenSlicesCpuResize(page, cell, toggle, position, gpu) {
   const viewport = page.viewportSize();
   const oldWidth = await cell.evaluate((element) => element.style.width);
   await page.setViewportSize({ width: 1500, height: 900 });
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.getByRole("menuitem", { name: "2 by 1" }).click();
   await pickSeries(page, 1, 1);
   await mode(page, 1, "acquired");
@@ -1065,7 +1066,7 @@ async function betweenSlicesCpuResize(page, cell, toggle, position, gpu) {
   assert.equal(await readout.textContent(), heldReadout);
   assert.equal(await bitmap(), resized);
   assert.equal(await planeFingerprint(page, 1), peer);
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await cell.evaluate((element, width) => { element.style.width = width; }, oldWidth);
   await page.getByRole("menuitem", { name: "1 by 1" }).click();
   await page.locator('.cell[data-cell="1"]').waitFor({ state: "hidden" });
@@ -1085,7 +1086,7 @@ function expectFractionalCapture(page, output, seriesNumber, instances) {
 
 async function refuseFractionalCapture(page) {
   const button = page.getByRole("button", { name: "Capture rendered image" });
-  if (!(await button.isVisible())) await page.locator("#documents summary").click();
+  if (!(await button.isVisible())) await viewerAction(page.locator("#documents summary"), "click");
   let downloads = 0;
   const countDownload = () => { downloads += 1; };
   page.on("download", countDownload);
@@ -1115,7 +1116,7 @@ async function refuseFractionalCapture(page) {
 }
 
 async function betweenSlicesLostResize(page, cell, position, gpu, captureOutput) {
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.getByRole("menuitem", { name: "2 by 1" }).click();
   await pickSeries(page, 1, 1);
   await mode(page, 1, "acquired");
@@ -1165,7 +1166,7 @@ async function betweenSlicesLostResize(page, cell, position, gpu, captureOutput)
   if (captureOutput) await refuseFractionalCapture(page);
   await clearLog(page);
   const invert = page.locator("#invert");
-  await invert.click();
+  await viewerAction(invert, "click");
   const window = await waitVolumeStatus(page, "window", true);
   await waitPlaneReport(page, { mode: 5, index: 0.5, horizontal: 0, vertical: 0 });
   await waitBetweenSlicesByte(page, 109);
@@ -1190,7 +1191,7 @@ async function betweenSlicesLostResize(page, cell, position, gpu, captureOutput)
   const copyStart = gpu.length;
   await clearLog(page);
   await armFractionalPublicationRefusal(page, { kind: "refuse addressed window", extent: target });
-  await invert.click();
+  await viewerAction(invert, "click");
   await waitVolumeStatus(page, "window", false, "graph-refused");
   assert.equal(gpu.slice(copyStart).filter((line) =>
     line === "[gpucount] refused addressed fractional window copy").length, 1);
@@ -1493,7 +1494,7 @@ async function betweenSlicesSpatialOrder(url, chromium, tier = "C", captureOutpu
         await expectFractionalCapture(page, captureOutput, 1, FRACTIONAL_SPATIAL_INSTANCES);
         console.log("F-258 acquired and fractional captures matched the canvas and distinguished single-instance from same-study provenance.");
       }
-      if (series === 1) await page.locator("#toggle-cross").click();
+      if (series === 1) await viewerAction(page.locator("#toggle-cross"), "click");
       await clearLog(page);
       const box = await canvas.boundingBox();
       assert.ok(box);
@@ -1587,7 +1588,7 @@ async function observePresetAndLayout(url, chromium, folder, receiptRun = null) 
     await pickSeries(page, 0, 1);
     await clearLog(page);
     const entry = presetReceipt && await reachMprPreset(page, presetReceipt, "local");
-    await page.locator("#mpr-preset").click();
+    await viewerAction(page.locator("#mpr-preset"), "click");
     await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0),
       null, { timeout: 30000 });
     await page.waitForTimeout(800);
@@ -2084,9 +2085,10 @@ async function observeTier(url, chromium, folder, receiptRun = null) {
  * k 19.1, whose stencil touches slice 20 outside the 20-slice volume, and
  * row 96 reads k -0.1 below it, and columns 0 and 48 read outside the
  * 48-column grid, so the absent census is 49 + 49 + 95 + 95 = 288, the
- * facts reply's own number. The held extent is the coronal box 340 by 709
- * at dpr 1, so the fit scale is min(340 / 49, 709 / 97) = 6.939 device px
- * per mm and the plane rect is 340 by 673 with its top edge at y 18. The
+ * facts reply's own number. At DPR 1, fit the fixture's 48 by 100 mm
+ * coronal plane into the measured cell to get the held bitmap extent.
+ * Fit the 49 by 97 mm oblique plane into that held extent and center it
+ * vertically. The
  * rows above the rect and below its bottom edge are the clear byte 0, and
  * image rows 1 to 33 read 387 - 4r or more, past the 239 saturation of the
  * cell's 40 / 400 LINEAR window, so that band is display byte 255 beside
@@ -2112,8 +2114,12 @@ async function observePlaneCamera(url, chromium, folder) {
       const canvas = viewports[c].mprCanvas;
       return { w: canvas.width, h: canvas.height };
     }, 0);
-    assert.deepEqual([held.w, held.h], [340, 709],
-      "the coronal plane settled at its fitted 340 by 709 bitmap before the switch");
+    const { cell: [cellWidth, cellHeight] } = await planeBox(page, 0);
+    // The fixture spans 48 one-mm columns and 20 five-mm rows.
+    const coronalFit = Math.min(cellWidth / 48, cellHeight / 100);
+    const coronalExtent = [Math.floor(48 * coronalFit), Math.floor(100 * coronalFit)];
+    assert.deepEqual([held.w, held.h], coronalExtent,
+      "the coronal plane settled at the physical fixture extent fitted to its cell");
 
     // The hold: the resize sender is the page's one resize path, so a
     // no-op holds the refit while the first draw stands. The row restores
@@ -2172,10 +2178,10 @@ async function observePlaneCamera(url, chromium, folder) {
     }, [0, top, bottom, scale, held.h]);
     assert.ok(bands.topClear,
       "the rows above the held plane rect are the clear byte 0, the first-draw "
-      + "camera letterboxed the 49 by 97 mm plane into the 340 by 709 bitmap");
+      + "camera letterboxed the 49 by 97 mm plane into the held coronal bitmap");
     assert.ok(bands.bottomClear,
       "the rows below the held plane rect are the clear byte 0, the rect's "
-      + "bottom edge at y 691");
+      + "computed bottom edge");
     assert.ok(bands.head255 && bands.head0,
       "the first image rows' band is display byte 255 at the saturated "
       + "387 - 4r values beside the absent columns' 0, PS3.3 C.11.2.1.2");
@@ -2292,7 +2298,7 @@ async function observeObliqueAngles(url, chromium, folder) {
     // appears.
     await page.waitForFunction(() => Boolean(viewports[0] && viewports[0].scale),
       null, { timeout: 30000 });
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     const stackBox = await page.locator('.cell[data-cell="0"]').boundingBox();
     await page.mouse.move(stackBox.x + stackBox.width / 3, stackBox.y + stackBox.height / 3);
     await page.mouse.down();
@@ -2549,7 +2555,7 @@ async function observeFocusAndMarks(url, chromium, folder) {
       null, { timeout: 30000 });
     // The mark the MPR cell does not draw, N2: one rectangle on the stack
     // image, left selected.
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     const stackBox = await page.locator('.cell[data-cell="0"]').boundingBox();
     await page.mouse.move(stackBox.x + stackBox.width / 3, stackBox.y + stackBox.height / 3);
     await page.mouse.down();
@@ -2605,7 +2611,7 @@ async function observeFocusAndMarks(url, chromium, folder) {
     await mode(page, 0, "coronal");
     await waitFacts(page, 0, 45000);
     const indexBefore = (await state(page, 0)).index;
-    await page.locator("#tool-scroll").focus();
+    await viewerAction(page.locator("#tool-scroll"), "focus");
     await page.keyboard.press("ArrowDown");
     await page.waitForFunction((index) => viewports[0].mprIndex === index + 1,
       indexBefore, { timeout: 30000 });
@@ -2725,7 +2731,7 @@ async function observeTrap(url, chromium, folder) {
   try {
     const page = await openPage(browser, url, { folder, query: "?ocelli-test-trap-volume" });
     await pickSeries(page, 0, 1);
-    await page.locator("#mpr-preset").click();
+    await viewerAction(page.locator("#mpr-preset"), "click");
     await page.waitForFunction(() => volumeWorker === null
       && [0, 1, 2].every((c) => !viewports[c].dom.fault.hidden), null, { timeout: 30000 });
     assert.match(await statusText(page), /The volume worker hit a trap/,
@@ -3143,7 +3149,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
     await page.waitForFunction(() => viewports[0].remoteDisplayed);
     assert.equal(await page.evaluate(() => viewports[0].mprMode), null,
       "remote activation retired the local MPR source");
-    await page.locator("#tool-pan").click();
+    await viewerAction(page.locator("#tool-pan"), "click");
     const activeTool = () => page.locator(".icon.active[id^='tool-']").getAttribute("id");
     assert.equal(await activeTool(), "tool-pan");
     const stackPresentation = () => page.evaluate(() => ({
@@ -3236,14 +3242,14 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
     console.log("F-261 remote: committed progress and physical probe remained on the admitted DICOMweb series");
 
     const initialPlanePixels = await planeFingerprint(page, 0);
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     assert.equal(await page.locator("#invert").evaluate(button => button.classList.contains("active")), true);
     assert.ok((await log(page)).some(entry => entry.dir === "out" && entry.m.kind === "window"
       && entry.m.invert === 1 && entry.m.viewport === 0),
     "Invert applies the initial plane window through the volume worker");
     await pollRemote(async () => (await planeFingerprint(page, 0)) !== initialPlanePixels,
       "Invert changes the visible remote MPR pixels");
-    await page.locator("#reset").click();
+    await viewerAction(page.locator("#reset"), "click");
     await pollRemote(async () => (await planeFingerprint(page, 0)) === initialPlanePixels,
       "Reset restores the initial MPR window and presentation");
     assert.equal(await page.locator("#invert").evaluate(button => button.classList.contains("active")), false);
@@ -3253,10 +3259,10 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
       ["#flip-v", /Flip is not available in an MPR mode/],
       ["#one-to-one", /1:1 is not available in an MPR mode/],
     ]) {
-      await page.locator(selector).click();
+      await viewerAction(page.locator(selector), "click");
       assert.match(await statusText(page), message);
     }
-    await page.locator("#fit").click();
+    await viewerAction(page.locator("#fit"), "click");
     assert.deepEqual(await stackPresentation(), heldStack,
       "plane presentation controls preserve the acquired stack");
     const bone = await page.evaluate(() => remoteOwner.presets.find(row => row.id === "bone"));
@@ -3267,8 +3273,8 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
     assert.ok((await log(page)).some(entry => entry.dir === "out" && entry.m.kind === "window"
       && entry.m.viewport === 0 && entry.m.centre === boneWindow.center && entry.m.width === boneWindow.width),
     "the remote preset applies its reported window to the visible plane");
-    await page.locator("#reset").click();
-    await page.locator("#tool-wl").click();
+    await viewerAction(page.locator("#reset"), "click");
+    await viewerAction(page.locator("#tool-wl"), "click");
     assert.equal(await activeTool(), "tool-wl");
     const beforeWindow = await page.evaluate(() => ({ ...viewports[0].mprWindow }));
     const beforePixels = await planeFingerprint(page, 0);
@@ -3290,7 +3296,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
     assert.equal(await page.evaluate(() => viewports[0].remoteDisplayed), true,
       "ordinary plane W/L preserves the remote owner");
     assert.equal((await state(page, 0)).residency, acquired.residency);
-    await page.locator("#tool-scroll").click();
+    await viewerAction(page.locator("#tool-scroll"), "click");
     assert.equal(await activeTool(), "tool-scroll");
     const scrub = page.locator("#scrub");
     assert.equal(await scrub.getAttribute("max"), "3", "the scrubber follows the visible acquired plane axis");
@@ -3368,7 +3374,7 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
     assert.equal(requested.filter(uid => uid === selected).length, 1, "all refusal retries reuse the displayed snapshot");
     await mode(page, 0, "stack");
     const presetEntry = presetReceipt && await reachMprPreset(page, presetReceipt, "dicomweb");
-    await page.click("#mpr-preset");
+    await viewerAction(page.locator("#mpr-preset"), "click");
     for (const cell of [0, 1, 2]) await waitFacts(page, cell);
     const preset = await page.evaluate(() => viewports.slice(0, 3).map(vp => ({
       shown: vp.dom.cell.getClientRects().length > 0, mode: vp.mprMode,
