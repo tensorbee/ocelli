@@ -13,6 +13,7 @@
 // Chromium through tools/bench's pinned Playwright, and stops the viewer by
 // its PID. `bin/ocelli.sh gate viewer-browser` runs it.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -91,7 +92,7 @@ export async function measureAspects(url, chromium) {
     }
     await page.keyboard.press("Shift+G");
 
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
     const row = page.locator("#series-list button").first();
     for (let cell = 1; cell < 4; cell += 1) {

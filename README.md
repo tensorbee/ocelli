@@ -79,9 +79,9 @@ OCELLI_VIEWER_WADO_URI_URL=https://pacs.example/wado \
 npm run dev
 ```
 
-Choose **DICOMweb**, select a study, series and instance, and choose
-**Display remote frame** after the fetch completes. The service must allow
-requests from the viewer's origin.
+Choose **DICOMweb** to open the browser in the left **Series** column. Select
+a study, series and instance, then choose **Display remote frame** after the
+fetch completes. The service must allow requests from the viewer's origin.
 
 To read two studies side by side, enter an exact **Patient ID** and an
 optional **Study date or range** in the DICOMweb panel. Choose **Current**
@@ -100,8 +100,8 @@ with `bin/ocelli.sh wasm-decode`.
 
 For a local segmentation, open the image series and its segmentation object
 from the same folder. Use **Stack** in Nearest mode or a local MPR plane at
-zero slab thickness. Choose the object in **Segmentation overlay** next to
-the series list, select a display style and choose **Apply overlay**.
+zero slab thickness. In the **Segmentation** sidebar tab, choose the object
+under **Segmentation overlay**, select a display style and choose **Apply overlay**.
 **Opaque 3D surface** is available for admitted Surface Segmentation objects
 from a local MPR plane on a compatible GPU. While a local MPR plane is
 shown, you can fetch a compatible segmentation object in **DICOMweb** and

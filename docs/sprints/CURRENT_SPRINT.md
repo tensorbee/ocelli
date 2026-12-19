@@ -8,13 +8,13 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | done |
-| F-331 | E38.90 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w | pending |
+| F-331 | E38.90 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w | done |
 
 ## What this sprint is
 
 F-328 brings the target app's opt-in PET interpolation into the Core and
 React stack APIs. F-331 gives the Ocelli folder viewer a ribbon and
-contextual sidebar. Run both stories serially on the equipped Mac.
+contextual sidebar. Run the equipped browser checks serially on the Mac.
 
 ## What is carried in
 

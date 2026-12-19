@@ -21,7 +21,8 @@
     --faint: #6a6a6a;
     --on: #e6e6e6;
     --on-ink: #141414;
-    --left: 232px;
+    --series-width: 232px;
+    --left: var(--series-width);
     --right: 264px;
   }
   * { box-sizing: border-box; }
@@ -42,6 +43,7 @@
     transition: grid-template-columns 0.18s ease;
   }
   body.no-series { --left: 0px; }
+  body.no-series:has(#remote:not([hidden])) { --left: var(--series-width); }
   body.no-inspector { --right: 0px; }
   button, input { font: inherit; color: inherit; }
   button { cursor: pointer; }
@@ -108,7 +110,18 @@
   .segment button.active, .segment button.active:hover { background: var(--on); color: var(--on-ink); border-color: var(--on); }
   nav { display: flex; gap: 14px; padding: 0 4px; }
   nav a { color: var(--muted); text-decoration: none; }
-  #remote { position: fixed; top: 0; right: 12px; width: min(360px, calc(100vw - 24px)); max-height: 100vh; overflow: auto; z-index: 6; background: var(--raised); border: 1px solid var(--edge); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+  #remote {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: 60%;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    background: var(--raised);
+    border-bottom: 1px solid var(--line);
+    padding: 8px 10px;
+  }
+  body.no-series #remote { max-height: none; }
+  #remote-reading-target { min-width: 0; }
   #remote h2 { margin: 0 0 4px; font-size: 13px; }
   #remote p { margin: 4px 0; color: var(--muted); }
   #remote ol { margin: 4px 0 0; padding-left: 18px; color: var(--muted); }
@@ -140,13 +153,17 @@
   #series {
     grid-column: 1;
     grid-row: 2 / -1;
-    overflow: hidden auto;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
     background: var(--panel);
     border-right: 1px solid var(--line);
     min-height: 0;
     min-width: 0;
   }
-  body.no-series #series { border-right: 0; }
+  body.no-series #series:not(:has(#remote:not([hidden]))) { border-right: 0; }
+  #local-series { flex: 1 1 auto; min-height: 0; overflow: hidden auto; }
+  body.no-series #local-series { display: none; }
   .panel-head {
     height: 44px;
     display: flex;
@@ -197,26 +214,83 @@
   .toolbar {
     grid-column: 2;
     grid-row: 2;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px;
-    min-height: 44px;
-    /* A wrapped toolbar can outgrow the window, which would let its auto
-       grid row consume the whole viewport and collapse the view row below
-       to zero. Cap the row and scroll the overflow instead, as #series and
-       #inspector already do. The cap is the viewport less the body grid's
-       fixed rows, 44px, 40px and 28px, the 24px status row, and a 64px
-       minimum for the view row, so a row added to the grid moves it. */
-    max-height: calc(100vh - 44px - 40px - 28px - 24px - 64px);
+    display: grid;
+    grid-template-rows: 32px 54px;
     overflow: hidden auto;
-    padding: 6px;
+    max-height: max(0px, calc(100vh - 44px - 40px - 28px - 24px - 64px));
     background: var(--panel);
     border-bottom: 1px solid var(--line);
     min-width: 0;
   }
-  .toolbar .sep { width: 1px; height: 20px; background: var(--edge); margin: 0 6px; flex: none; }
-  .toolbar .spacer { flex: 1; min-width: 8px; }
+  .viewer-tablist {
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    padding-inline: 6px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .viewer-tablist button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    flex: 0 0 auto;
+    padding: 3px 8px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    background: transparent;
+    white-space: nowrap;
+  }
+  .viewer-tablist button[aria-selected="true"] {
+    border-bottom-color: var(--on);
+    color: var(--ink);
+    background: var(--raised);
+  }
+  .viewer-tablist button:hover { background: var(--hover); }
+  .viewer-tablist button:focus-visible { outline-offset: -3px; }
+  .viewer-tablist .i { width: 15px; height: 15px; }
+  .ribbon-panel {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding: 4px 8px;
+  }
+  .ribbon-panel .icon {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    gap: 2px;
+    justify-content: center;
+    width: auto;
+    min-width: 36px;
+    height: 42px;
+    padding: 2px 6px;
+    white-space: nowrap;
+  }
+  .ribbon-panel .icon .sr {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    font-size: 11px;
+  }
+  .ribbon-fps { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  #inspector .viewer-tablist { position: sticky; top: 0; z-index: 2; }
+  #inspector .viewer-tablist button { flex-grow: 1; flex-direction: column; gap: 2px; padding: 5px 4px; font-size: 11px; }
+  #inspector .viewer-tablist .i { width: 16px; height: 16px; }
+  .sidebar-actions, .annotation-tools { display: flex; flex-wrap: wrap; gap: 3px; }
+  .annotation-tools { margin-bottom: 8px; }
+  #segmentation-empty { margin: 10px 12px; }
+  #sidebar-panel-segmentation:has(#seg-editor:not([hidden]), #acquired-seg) #segmentation-empty { display: none; }
   #lens-factor, [data-picker-for="lens-factor"] { align-self: center; height: 28px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--edge); background: var(--raised); color: var(--ink); font: inherit; font-size: 12px; }
   #ecg-controls { display: flex; flex-wrap: wrap; gap: 8px; }
   #ecg-controls input[type="number"] { width: 64px; }
@@ -666,7 +740,7 @@
     min-height: 0;
     min-width: 0;
   }
-  body.no-inspector #inspector { border-left: 0; }
+  body.no-inspector #inspector { border-left: 0; visibility: hidden; }
   #inspector section { padding: 4px 12px 10px; border-bottom: 1px solid var(--line); min-width: 232px; }
   #inspector h2 {
     margin: 10px 0 6px;
@@ -1009,13 +1083,19 @@
   #tip span { display: block; margin-top: 3px; }
   #tip span:empty { display: none; }
   @media (prefers-reduced-motion: reduce) { body { transition: none; } }
-  @media (max-width: 1439px) { :root { --left: 196px; --right: 236px; } }
+  @media (max-width: 1439px) { :root { --series-width: 196px; --right: 236px; } }
 .symbol-definitions { position: absolute; }
 </style>
 </head>
 <body>
 <svg width="0" height="0" class="symbol-definitions" aria-hidden="true">
   <symbol id="i-scroll" viewBox="0 0 24 24"><path d="M12 3l9 4.5-9 4.5-9-4.5z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></symbol>
+  <symbol id="i-hand" viewBox="0 0 24 24"><path d="M8 13V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a6 6 0 0 1-6 6h-2a5 5 0 0 1-4-2l-4-5a1.6 1.6 0 0 1 2.5-2z"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10"/><path d="M9 4v4m5 2v4m-8 2v4"/></symbol>
+  <symbol id="i-split-panes" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M5 15 16 4l4 4L9 19l-5 1zM14 6l4 4"/></symbol>
+  <symbol id="i-segments" viewBox="0 0 24 24"><circle cx="9" cy="12" r="6"/><circle cx="15" cy="12" r="6"/></symbol>
   <symbol id="i-pan" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/><path d="M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></symbol>
   <symbol id="i-zoom" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21M10.5 7.5v6M7.5 10.5h6"/></symbol>
   <symbol id="i-wl" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></symbol>
@@ -1084,72 +1164,40 @@
   <button type="button" class="theme-switch" data-theme-switch role="switch" aria-label="Light theme" aria-checked="false" title="Switch to light theme" hidden><span class="theme-switch-icon" aria-hidden="true"></span><span data-theme-label aria-hidden="true">Dark</span></button>
   <button type="button" class="icon" id="toggle-inspector" aria-label="Tools panel" data-key="]"><svg class="i"><use href="#i-right"/></svg></button>
 </header>
-<section id="remote" hidden aria-label="DICOMweb studies">
-  <h2>DICOMweb studies</h2>
-  <p id="remote-state" role="status"></p>
-  <button type="button" id="remote-browse-studies">Browse studies</button>
-  <form id="prior-study-filter" autocomplete="off">
-    <label for="prior-patient-id">Patient ID</label>
-    <input id="prior-patient-id" type="text" spellcheck="false">
-    <label for="prior-study-date">Study date or range</label>
-    <input id="prior-study-date" type="text" placeholder="YYYYMMDD or YYYYMMDD-YYYYMMDD" spellcheck="false">
-    <button type="submit" id="prior-search">Search studies</button>
-  </form>
-  <fieldset id="remote-reading-target">
-    <legend>Reading cell</legend>
-    <label><input type="radio" name="reading-cell" value="active" checked> Active cell</label>
-    <label><input type="radio" name="reading-cell" value="current"> Current</label>
-    <label><input type="radio" name="reading-cell" value="prior"> Prior</label>
-  </fieldset>
-  <div id="remote-actions" hidden>
-    <button type="button" id="remote-display" disabled>Display remote frame</button>
-    <button type="button" id="remote-fusion" hidden>Use as fusion overlay</button>
-    <button type="button" id="remote-segmentation" hidden>Outline remote segmentation</button>
-    <button type="button" id="remote-segmentation-clear" hidden>Clear remote segmentation</button>
-    <button type="button" id="remote-local" hidden>Show local</button>
-  </div>
-  <ol id="remote-list"></ol>
-  <button type="button" id="prior-next-page" hidden>Next page</button>
-  <div id="remote-presets" hidden aria-label="Remote source presets"></div>
-</section>
 <aside id="series">
-  <div class="panel-head">SERIES</div>
-  <div id="series-list"></div>
-  <p id="series-empty">No study is open.</p>
-  <details id="seg-editor" hidden>
-    <summary>Edit segmentation</summary>
-    <p id="seg-editor-limit"></p>
-    <fieldset aria-label="Segmentation editing">
-      <label class="profile-row">Editing tool <select id="seg-edit-tool">
-        <option value="">None</option>
-        <option value="brush">Brush</option>
-        <option value="erase">Erase</option>
-        <option value="flood-fill">Flood fill</option>
-        <option value="paint-fill">Paint fill</option>
-        <option value="threshold">Threshold</option>
-        <option value="polygon">Polygon contour</option>
-        <option value="select">Select segment at pointer</option>
-      </select></label>
-      <label class="profile-row">Shape <select id="seg-shape">
-        <option value="circle">Circle</option><option value="sphere">Sphere</option><option value="rectangle">Rectangle</option>
-      </select></label>
-      <label class="profile-row">Radius in source pixels <input id="seg-radius" type="number" min="0" value="1"></label>
-      <label class="profile-row">Segment number <input id="seg-segment" type="number" min="1" max="65535" value="1"></label>
-      <label class="profile-row">Threshold minimum <input id="seg-threshold-start" type="number" step="any" value="0"></label>
-      <label class="profile-row">Threshold maximum <input id="seg-threshold-end" type="number" step="any" value="100"></label>
-      <label class="profile-row">Segment label <input id="seg-label" type="text" maxlength="64"></label>
-      <label class="profile-row">Segment colour <select id="seg-colour">
-        <option value="">Keep current</option><option value="white">White</option>
-        <option value="red">Red</option><option value="green">Green</option>
-        <option value="none">No colour</option>
-      </select></label>
-      <button type="button" id="seg-label-apply">Apply segment label</button>
-      <button type="button" id="seg-interpolate">Interpolate between slices</button>
-      <label><input id="seg-show-edit" type="checkbox" disabled> Show working segmentation</label>
-      <button type="button" id="seg-export" disabled>Export DICOM SEG</button>
+  <section id="remote" hidden aria-label="DICOMweb studies">
+    <h2>DICOMweb studies</h2>
+    <p id="remote-state" role="status"></p>
+    <button type="button" id="remote-browse-studies">Browse studies</button>
+    <form id="prior-study-filter" autocomplete="off">
+      <label for="prior-patient-id">Patient ID</label>
+      <input id="prior-patient-id" type="text" spellcheck="false">
+      <label for="prior-study-date">Study date or range</label>
+      <input id="prior-study-date" type="text" placeholder="YYYYMMDD or YYYYMMDD-YYYYMMDD" spellcheck="false">
+      <button type="submit" id="prior-search">Search studies</button>
+    </form>
+    <fieldset id="remote-reading-target">
+      <legend>Reading cell</legend>
+      <label><input type="radio" name="reading-cell" value="active" checked> Active cell</label>
+      <label><input type="radio" name="reading-cell" value="current"> Current</label>
+      <label><input type="radio" name="reading-cell" value="prior"> Prior</label>
     </fieldset>
-    <p id="seg-edit-status" role="status"></p>
-  </details>
+    <div id="remote-actions" hidden>
+      <button type="button" id="remote-display" disabled>Display remote frame</button>
+      <button type="button" id="remote-fusion" hidden>Use as fusion overlay</button>
+      <button type="button" id="remote-segmentation" hidden>Outline remote segmentation</button>
+      <button type="button" id="remote-segmentation-clear" hidden>Clear remote segmentation</button>
+      <button type="button" id="remote-local" hidden>Show local</button>
+    </div>
+    <ol id="remote-list"></ol>
+    <button type="button" id="prior-next-page" hidden>Next page</button>
+    <div id="remote-presets" hidden aria-label="Remote source presets"></div>
+  </section>
+  <div id="local-series">
+    <div class="panel-head">SERIES</div>
+    <div id="series-list"></div>
+    <p id="series-empty">No study is open.</p>
+  </div>
 </aside>
 <template id="acquired-seg-template">
   <section id="acquired-seg" aria-label="Segmentation overlay">
@@ -1160,62 +1208,58 @@
     <p id="acquired-seg-status" role="status"></p>
   </section>
 </template>
-<div class="toolbar" role="toolbar" aria-label="Image tools">
-  <button type="button" class="icon" id="tool-scroll" aria-label="Scroll" data-key="S"><svg class="i"><use href="#i-scroll"/></svg><span class="sr">Scroll</span></button>
-  <button type="button" class="icon" id="tool-pan" aria-label="Pan" data-key="P"><svg class="i"><use href="#i-pan"/></svg><span class="sr">Pan</span></button>
-  <button type="button" class="icon" id="tool-zoom" aria-label="Zoom" data-key="Z"><svg class="i"><use href="#i-zoom"/></svg><span class="sr">Zoom</span></button>
-  <button type="button" class="icon" id="tool-wl" aria-label="Window level" data-key="W"><svg class="i"><use href="#i-wl"/></svg><span class="sr">W/L</span></button>
-  <button type="button" class="icon" id="tool-wlregion" aria-label="Region window" data-key="Y"><svg class="i"><use href="#i-wl-region"/></svg><span class="sr">Region window</span></button>
-  <span class="sep"></span>
-  <button type="button" class="icon" id="tool-length" aria-label="Length" data-key="L"><svg class="i"><use href="#i-length"/></svg><span class="sr">Length</span></button>
-  <button type="button" class="icon" id="tool-angle" aria-label="Angle" data-key="Q"><svg class="i"><use href="#i-angle"/></svg><span class="sr">Angle</span></button>
-  <button type="button" class="icon" id="tool-cobb" aria-label="Cobb angle" data-key="J"><svg class="i"><use href="#i-cobb"/></svg><span class="sr">Cobb</span></button>
-  <button type="button" class="icon" id="tool-bidirectional" aria-label="Bidirectional" data-key="B"><svg class="i"><use href="#i-bidir"/></svg><span class="sr">Bidirectional</span></button>
-  <button type="button" class="icon" id="tool-rect" aria-label="Rectangle" data-key="R"><svg class="i"><use href="#i-rect"/></svg><span class="sr">Rectangle</span></button>
-  <button type="button" class="icon" id="tool-ellipse" aria-label="Ellipse" data-key="E"><svg class="i"><use href="#i-ellipse"/></svg><span class="sr">Ellipse</span></button>
-  <button type="button" class="icon" id="tool-contour" aria-label="Freeform" data-key="F"><svg class="i"><use href="#i-contour"/></svg><span class="sr">Freeform</span></button>
-  <button type="button" class="icon" id="tool-arrow" aria-label="Arrow" data-key="U"><svg class="i"><use href="#i-arrow"/></svg><span class="sr">Arrow</span></button>
-  <button type="button" class="icon" id="tool-probe" aria-label="Probe" data-key="X"><svg class="i"><use href="#i-probe"/></svg><span class="sr">Probe</span></button>
-  <button type="button" class="icon" id="tool-circle" aria-label="Circle ROI"><svg class="i"><use href="#i-circle"/></svg><span class="sr">Circle</span></button>
-  <button type="button" class="icon" id="tool-height" aria-label="Height"><svg class="i"><use href="#i-height"/></svg><span class="sr">Height</span></button>
-  <button type="button" class="icon" id="tool-spline" aria-label="Spline ROI"><svg class="i"><use href="#i-spline"/></svg><span class="sr">Spline</span></button>
-  <button type="button" class="icon" id="tool-livewire" aria-label="Livewire contour"><svg class="i"><use href="#i-livewire"/></svg><span class="sr">Livewire</span></button>
-  <button type="button" class="icon" id="tool-etdrs" aria-label="ETDRS grid"><svg class="i"><use href="#i-etdrs"/></svg><span class="sr">ETDRS grid</span></button>
-  <button type="button" class="icon" id="tool-dragprobe" aria-label="Drag probe"><svg class="i"><use href="#i-dragprobe"/></svg><span class="sr">Drag probe</span></button>
-  <button type="button" class="icon" id="tool-eraser" aria-label="Eraser"><svg class="i"><use href="#i-eraser"/></svg><span class="sr">Eraser</span></button>
-  <button type="button" class="icon" id="tool-sculpt" aria-label="Sculptor"><svg class="i"><use href="#i-sculpt"/></svg><span class="sr">Sculptor</span></button>
-  <button type="button" class="icon" id="tool-text" aria-label="Text" data-key="T"><svg class="i"><use href="#i-text"/></svg><span class="sr">Text</span></button>
-  <span class="sep"></span>
-  <button type="button" class="icon" id="invert" aria-label="Invert" data-key="I"><svg class="i"><use href="#i-invert"/></svg><span class="sr">Invert</span></button>
-  <button type="button" class="icon" id="rotate" aria-label="Rotate 90" data-key="O"><svg class="i"><use href="#i-rotate"/></svg><span class="sr">Rotate 90</span></button>
-  <button type="button" class="icon" id="tool-rotate-planar" aria-label="Rotate planar"><svg class="i"><use href="#i-rotate-planar"/></svg><span class="sr">Rotate planar</span></button>
-  <button type="button" class="icon" id="flip-h" aria-label="Flip horizontal" data-key="H"><svg class="i"><use href="#i-flip-h"/></svg><span class="sr">Flip horizontal</span></button>
-  <button type="button" class="icon" id="flip-v" aria-label="Flip vertical" data-key="V"><svg class="i"><use href="#i-flip-v"/></svg><span class="sr">Flip vertical</span></button>
-  <span class="sep"></span>
-  <button type="button" class="icon" id="toggle-cross" aria-label="Pointer cross" data-key="C"><svg class="i"><use href="#i-cross"/></svg><span class="sr">Pointer cross</span></button>
-  <button type="button" class="icon" id="toggle-mag" aria-label="Magnifier" data-key="M"><svg class="i"><use href="#i-mag"/></svg><span class="sr">Magnifier</span></button>
-  <button type="button" class="icon" id="toggle-lens" aria-label="Magnify lens" aria-pressed="false"><svg class="i"><use href="#i-lens"/></svg><span class="sr">Magnify lens</span></button>
-  <viewer-select><select id="lens-factor" aria-label="Lens factor"><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3" selected>3×</option><option value="3.5">3.5×</option><option value="4">4×</option><option value="4.5">4.5×</option><option value="5">5×</option></select></viewer-select>
-  <button type="button" class="icon active" id="toggle-corners" aria-label="Corners" data-key="A"><svg class="i"><use href="#i-corners"/></svg><span class="sr">Corners</span></button>
-  <button type="button" class="icon active" id="toggle-overlays" aria-label="Overlays and shutter"><svg class="i"><use href="#i-overlay"/></svg><span class="sr">Overlays and shutter</span></button>
-  <button type="button" class="icon active" id="toggle-letters" aria-label="Orientation letters" data-key="N"><svg class="i"><use href="#i-letters"/></svg><span class="sr">Orientation letters</span></button>
-  <span class="sep"></span>
-  <button type="button" class="icon" id="layout" aria-label="Layout" data-key="G" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-layout"/></svg><span class="sr">Layout</span></button>
-  <button type="button" class="icon" id="tile-mode" aria-label="Four images" data-key="Shift G"><svg class="i"><use href="#i-grid-2"/></svg><span class="sr">Four images</span></button>
-  <button type="button" class="icon" id="mpr-preset" aria-label="MPR preset"><svg class="i"><use href="#i-layout"/></svg><span class="sr">MPR</span></button>
-  <button type="button" class="icon" id="link" aria-label="Link viewports" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-link"/></svg><span class="sr">Link viewports</span></button>
-  <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
-  <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
-  <button type="button" class="icon" id="toggle-overlaygrid" aria-label="Overlay grid" aria-pressed="false"><svg class="i"><use href="#i-overlaygrid"/></svg><span class="sr">Overlay grid</span></button>
-  <button type="button" class="icon" id="toggle-cursor" aria-label="Linked cursor" aria-pressed="false"><svg class="i"><use href="#i-cursor"/></svg><span class="sr">Linked cursor</span></button>
-  <span class="spacer"></span>
-  <button type="button" class="icon" id="key-image" aria-label="Key image" data-key="K"><svg class="i"><use href="#i-key"/></svg><span class="sr">Key image</span></button>
-  <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
-  <span class="sep"></span>
-  <button type="button" class="icon" id="fit" aria-label="Fit" data-key="0"><svg class="i"><use href="#i-fit"/></svg><span class="sr">Fit</span></button>
-  <button type="button" class="icon" id="one-to-one" aria-label="One to one" data-key="\"><svg class="i"><use href="#i-one"/></svg><span class="sr">One to one</span></button>
-  <button type="button" class="icon" id="reset" aria-label="Reset" data-key="Shift R"><svg class="i"><use href="#i-reset"/></svg><span class="sr">Reset</span></button>
-  <button type="button" class="icon" id="fullscreen" aria-label="Full screen" data-key="Shift F"><svg class="i"><use href="#i-full"/></svg><span class="sr">Full screen</span></button>
+<div class="toolbar" aria-label="Image tools">
+  <div class="viewer-tablist" role="tablist" aria-label="Image tools">
+    <button type="button" role="tab" id="ribbon-tab-navigate" aria-controls="ribbon-panel-navigate" aria-selected="true" tabindex="0"><svg class="i" aria-hidden="true"><use href="#i-hand"/></svg><span>Navigate</span></button>
+    <button type="button" role="tab" id="ribbon-tab-playback" aria-controls="ribbon-panel-playback" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg><span>Playback</span></button>
+    <button type="button" role="tab" id="ribbon-tab-image" aria-controls="ribbon-panel-image" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg><span>Image</span></button>
+    <button type="button" role="tab" id="ribbon-tab-compare" aria-controls="ribbon-panel-compare" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-split-panes"/></svg><span>Compare</span></button>
+    <button type="button" role="tab" id="ribbon-tab-inspect" aria-controls="ribbon-panel-inspect" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-headers"/></svg><span>Inspect</span></button>
+  </div>
+  <div role="tabpanel" id="ribbon-panel-navigate" aria-labelledby="ribbon-tab-navigate" class="ribbon-panel">
+    <button type="button" class="icon" id="tool-scroll" aria-label="Scroll" data-key="S"><svg class="i"><use href="#i-scroll"/></svg><span class="sr">Scroll</span></button>
+    <button type="button" class="icon" id="tool-pan" aria-label="Pan" data-key="P"><svg class="i"><use href="#i-pan"/></svg><span class="sr">Pan</span></button>
+    <button type="button" class="icon" id="tool-zoom" aria-label="Zoom" data-key="Z"><svg class="i"><use href="#i-zoom"/></svg><span class="sr">Zoom</span></button>
+    <button type="button" class="icon" id="fit" aria-label="Fit" data-key="0"><svg class="i"><use href="#i-fit"/></svg><span class="sr">Fit</span></button>
+    <button type="button" class="icon" id="one-to-one" aria-label="One to one" data-key="\"><svg class="i"><use href="#i-one"/></svg><span class="sr">One to one</span></button>
+    <button type="button" class="icon" id="reset" aria-label="Reset" data-key="Shift R"><svg class="i"><use href="#i-reset"/></svg><span class="sr">Reset</span></button>
+    <button type="button" class="icon" id="fullscreen" aria-label="Full screen" data-key="Shift F"><svg class="i"><use href="#i-full"/></svg><span class="sr">Full screen</span></button>
+  </div>
+  <div role="tabpanel" id="ribbon-panel-playback" aria-labelledby="ribbon-tab-playback" class="ribbon-panel" hidden>
+    <button type="button" class="icon" id="play" aria-label="Play" data-key="Space"><svg class="i"><use href="#i-play"/></svg><span class="sr">Play</span></button>
+    <label class="ribbon-fps">FPS <input id="fps" type="range" min="1" max="30" value="10"></label>
+    <span id="fps-value">10</span>
+  </div>
+  <div role="tabpanel" id="ribbon-panel-image" aria-labelledby="ribbon-tab-image" class="ribbon-panel" hidden>
+    <button type="button" class="icon" id="tool-wl" aria-label="Window level" data-key="W"><svg class="i"><use href="#i-wl"/></svg><span class="sr">W/L</span></button>
+    <button type="button" class="icon" id="tool-wlregion" aria-label="Region window" data-key="Y"><svg class="i"><use href="#i-wl-region"/></svg><span class="sr">Region window</span></button>
+    <button type="button" class="icon" id="invert" aria-label="Invert" data-key="I"><svg class="i"><use href="#i-invert"/></svg><span class="sr">Invert</span></button>
+    <button type="button" class="icon" id="rotate" aria-label="Rotate 90" data-key="O"><svg class="i"><use href="#i-rotate"/></svg><span class="sr">Rotate 90</span></button>
+    <button type="button" class="icon" id="tool-rotate-planar" aria-label="Rotate planar"><svg class="i"><use href="#i-rotate-planar"/></svg><span class="sr">Rotate planar</span></button>
+    <button type="button" class="icon" id="flip-h" aria-label="Flip horizontal" data-key="H"><svg class="i"><use href="#i-flip-h"/></svg><span class="sr">Flip horizontal</span></button>
+    <button type="button" class="icon" id="flip-v" aria-label="Flip vertical" data-key="V"><svg class="i"><use href="#i-flip-v"/></svg><span class="sr">Flip vertical</span></button>
+    <button type="button" class="icon" id="toggle-mag" aria-label="Magnifier" data-key="M"><svg class="i"><use href="#i-mag"/></svg><span class="sr">Magnifier</span></button>
+    <button type="button" class="icon" id="toggle-lens" aria-label="Magnify lens" aria-pressed="false"><svg class="i"><use href="#i-lens"/></svg><span class="sr">Magnify lens</span></button>
+    <viewer-select><select id="lens-factor" aria-label="Lens factor"><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3" selected>3×</option><option value="3.5">3.5×</option><option value="4">4×</option><option value="4.5">4.5×</option><option value="5">5×</option></select></viewer-select>
+    <button type="button" class="icon" id="window-presets" aria-label="Window presets and histogram" aria-controls="sidebar-panel-view"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg><span class="sr">Presets and histogram</span></button>
+  </div>
+  <div role="tabpanel" id="ribbon-panel-compare" aria-labelledby="ribbon-tab-compare" class="ribbon-panel" hidden>
+    <button type="button" class="icon" id="layout" aria-label="Layout" data-key="G" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-layout"/></svg><span class="sr">Layout</span></button>
+    <button type="button" class="icon" id="tile-mode" aria-label="Four images" data-key="Shift G"><svg class="i"><use href="#i-grid-2"/></svg><span class="sr">Four images</span></button>
+    <button type="button" class="icon" id="mpr-preset" aria-label="MPR preset"><svg class="i"><use href="#i-layout"/></svg><span class="sr">MPR</span></button>
+    <button type="button" class="icon" id="link" aria-label="Link viewports" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-link"/></svg><span class="sr">Link viewports</span></button>
+    <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
+    <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
+    <button type="button" class="icon" id="toggle-overlaygrid" aria-label="Overlay grid" aria-pressed="false"><svg class="i"><use href="#i-overlaygrid"/></svg><span class="sr">Overlay grid</span></button>
+    <button type="button" class="icon" id="toggle-cursor" aria-label="Linked cursor" aria-pressed="false"><svg class="i"><use href="#i-cursor"/></svg><span class="sr">Linked cursor</span></button>
+  </div>
+  <div role="tabpanel" id="ribbon-panel-inspect" aria-labelledby="ribbon-tab-inspect" class="ribbon-panel" hidden>
+    <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
+    <button type="button" class="icon" id="toggle-cross" aria-label="Pointer cross" data-key="C"><svg class="i"><use href="#i-cross"/></svg><span class="sr">Pointer cross</span></button>
+    <button type="button" class="icon" id="tool-probe" aria-label="Probe" data-key="X"><svg class="i"><use href="#i-probe"/></svg><span class="sr">Probe</span></button>
+    <button type="button" class="icon" id="tool-dragprobe" aria-label="Drag probe"><svg class="i"><use href="#i-dragprobe"/></svg><span class="sr">Drag probe</span></button>
+    <button type="button" class="icon" id="key-image" aria-label="Key image" data-key="K"><svg class="i"><use href="#i-key"/></svg><span class="sr">Key image</span></button>
+  </div>
 </div>
 <div id="layout-picker" role="menu" aria-label="Layout" hidden>
   <button type="button" role="menuitem" data-columns="1" data-rows="1" aria-label="1 by 1"></button>
@@ -1374,9 +1418,6 @@
   <input id="note" hidden placeholder="Type a note, then press Enter">
 </div>
 <div class="scrubber">
-  <button type="button" class="icon" id="play" aria-label="Play" data-key="Space"><svg class="i"><use href="#i-play"/></svg></button>
-  <label>FPS <input id="fps" type="range" min="1" max="30" value="10"></label>
-  <span id="fps-value">10</span>
   <button type="button" id="use-slider" aria-pressed="false" hidden>Use the slider</button>
   <span id="cine-line"></span>
   <input id="scrub" type="range" min="0" max="0" value="0" disabled aria-label="Image in series">
@@ -1385,7 +1426,13 @@
 <p id="sentence"></p>
 <p id="prefs-note" class="note-text" hidden></p>
 <aside id="inspector">
+  <div class="viewer-tablist" role="tablist" aria-label="Tools panel">
+    <button type="button" role="tab" id="sidebar-tab-view" aria-controls="sidebar-panel-view" aria-selected="true" tabindex="0"><svg class="i" aria-hidden="true"><use href="#i-eye"/></svg><span>View</span></button>
+    <button type="button" role="tab" id="sidebar-tab-annotations" aria-controls="sidebar-panel-annotations" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-pen"/></svg><span>Annotations</span></button>
+    <button type="button" role="tab" id="sidebar-tab-segmentation" aria-controls="sidebar-panel-segmentation" aria-selected="false" tabindex="-1"><svg class="i" aria-hidden="true"><use href="#i-segments"/></svg><span>Segmentation</span></button>
+  </div>
   <section id="ecg-controls" hidden aria-label="Waveform controls"></section>
+  <div role="tabpanel" id="sidebar-panel-view" aria-labelledby="sidebar-tab-view" class="sidebar-panel">
   <section>
     <h2>WINDOW</h2>
     <div id="window-list"></div>
@@ -1409,7 +1456,68 @@
     <p id="histogram-note" class="note-text"></p>
   </section>
   <section>
+    <h2>VISIBILITY</h2>
+    <div class="sidebar-actions" role="group" aria-label="Image visibility">
+    <button type="button" class="icon active" id="toggle-corners" aria-label="Corners" data-key="A"><svg class="i"><use href="#i-corners"/></svg><span class="sr">Corners</span></button>
+    <button type="button" class="icon active" id="toggle-overlays" aria-label="Overlays and shutter"><svg class="i"><use href="#i-overlay"/></svg><span class="sr">Overlays and shutter</span></button>
+    <button type="button" class="icon active" id="toggle-letters" aria-label="Orientation letters" data-key="N"><svg class="i"><use href="#i-letters"/></svg><span class="sr">Orientation letters</span></button>
+    </div>
+  </section>
+  <section>
+    <h2>MOUSE</h2>
+    <label class="profile-row">Profile
+      <viewer-select><select id="mouse-profile" aria-label="Mouse profile" data-blur-after-pointer>
+        <option value="ocelli">Ocelli</option>
+        <option value="scroll-left">Scroll on left</option>
+        <option value="window-left">Window on left</option>
+      </select></viewer-select>
+    </label>
+    <div class="keys" id="mouse-keys"></div>
+    <div class="keys">
+      <kbd>Wheel</kbd><span>Next or previous image</span>
+      <kbd>Ctrl wheel</kbd><span>Zoom at the pointer</span>
+      <kbd>Pinch</kbd><span>Zoom at the pointer</span>
+    </div>
+    <p class="note-text" id="mouse-unsaved" hidden>This browser did not keep the choice. It applies until you reload.</p>
+    <p class="note-text">This browser keeps the profile, the play rate, the two side columns and the default preset for this address, so they return after a restart only on the same OCELLI_PORT. Any other choice the browser did not keep, or a choice it could not use, says so in the line under the image. A profile change the browser did not keep is named in the MOUSE section.</p>
+  </section>
+  <section>
+    <h2>KEYS</h2>
+    <div class="keys">
+      <kbd>↑ ↓</kbd><span>Previous or next image</span>
+      <kbd>Space</kbd><span>Play or pause</span>
+      <kbd>= −</kbd><span>Zoom in or out</span>
+      <kbd>1 to 9</kbd><span>Window row</span>
+      <kbd>0</kbd><span>Fit</span>
+      <kbd>\</kbd><span>One to one</span>
+      <kbd>Del</kbd><span>Remove the selected mark</span>
+      <kbd>Esc</kbd><span>Clear the selection</span>
+      <kbd>[ ]</kbd><span>Hide or show a side panel</span>
+    </div>
+    <p class="note-text">Point at any tool to see its key.</p>
+  </section>
+  </div>
+  <div role="tabpanel" id="sidebar-panel-annotations" aria-labelledby="sidebar-tab-annotations" class="sidebar-panel" hidden>
+  <section>
     <h2>MARKS</h2>
+    <div class="annotation-tools" role="group" aria-label="Annotation tools">
+    <button type="button" class="icon" id="tool-length" aria-label="Length" data-key="L"><svg class="i"><use href="#i-length"/></svg><span class="sr">Length</span></button>
+    <button type="button" class="icon" id="tool-angle" aria-label="Angle" data-key="Q"><svg class="i"><use href="#i-angle"/></svg><span class="sr">Angle</span></button>
+    <button type="button" class="icon" id="tool-cobb" aria-label="Cobb angle" data-key="J"><svg class="i"><use href="#i-cobb"/></svg><span class="sr">Cobb</span></button>
+    <button type="button" class="icon" id="tool-bidirectional" aria-label="Bidirectional" data-key="B"><svg class="i"><use href="#i-bidir"/></svg><span class="sr">Bidirectional</span></button>
+    <button type="button" class="icon" id="tool-rect" aria-label="Rectangle" data-key="R"><svg class="i"><use href="#i-rect"/></svg><span class="sr">Rectangle</span></button>
+    <button type="button" class="icon" id="tool-ellipse" aria-label="Ellipse" data-key="E"><svg class="i"><use href="#i-ellipse"/></svg><span class="sr">Ellipse</span></button>
+    <button type="button" class="icon" id="tool-contour" aria-label="Freeform" data-key="F"><svg class="i"><use href="#i-contour"/></svg><span class="sr">Freeform</span></button>
+    <button type="button" class="icon" id="tool-arrow" aria-label="Arrow" data-key="U"><svg class="i"><use href="#i-arrow"/></svg><span class="sr">Arrow</span></button>
+    <button type="button" class="icon" id="tool-circle" aria-label="Circle ROI"><svg class="i"><use href="#i-circle"/></svg><span class="sr">Circle</span></button>
+    <button type="button" class="icon" id="tool-height" aria-label="Height"><svg class="i"><use href="#i-height"/></svg><span class="sr">Height</span></button>
+    <button type="button" class="icon" id="tool-spline" aria-label="Spline ROI"><svg class="i"><use href="#i-spline"/></svg><span class="sr">Spline</span></button>
+    <button type="button" class="icon" id="tool-livewire" aria-label="Livewire contour"><svg class="i"><use href="#i-livewire"/></svg><span class="sr">Livewire</span></button>
+    <button type="button" class="icon" id="tool-etdrs" aria-label="ETDRS grid"><svg class="i"><use href="#i-etdrs"/></svg><span class="sr">ETDRS grid</span></button>
+    <button type="button" class="icon" id="tool-eraser" aria-label="Eraser"><svg class="i"><use href="#i-eraser"/></svg><span class="sr">Eraser</span></button>
+    <button type="button" class="icon" id="tool-sculpt" aria-label="Sculptor"><svg class="i"><use href="#i-sculpt"/></svg><span class="sr">Sculptor</span></button>
+    <button type="button" class="icon" id="tool-text" aria-label="Text" data-key="T"><svg class="i"><use href="#i-text"/></svg><span class="sr">Text</span></button>
+    </div>
     <p class="note-text">Marks stay in this browser until you save them. Save marks downloads a DICOM SR TID 1500 file, and a Key Object Selection file for key images. Nothing is written into the opened folder. Put the downloaded files in the folder and open it again to see the marks. Colour and text size are not saved.</p>
     <div class="row" id="marks-files">
       <button type="button" id="undo-button" disabled>Undo</button>
@@ -1452,39 +1560,45 @@
       </div>
     </div>
   </section>
-  <section>
-    <h2>MOUSE</h2>
-    <label class="profile-row">Profile
-      <viewer-select><select id="mouse-profile" aria-label="Mouse profile" data-blur-after-pointer>
-        <option value="ocelli">Ocelli</option>
-        <option value="scroll-left">Scroll on left</option>
-        <option value="window-left">Window on left</option>
-      </select></viewer-select>
-    </label>
-    <div class="keys" id="mouse-keys"></div>
-    <div class="keys">
-      <kbd>Wheel</kbd><span>Next or previous image</span>
-      <kbd>Ctrl wheel</kbd><span>Zoom at the pointer</span>
-      <kbd>Pinch</kbd><span>Zoom at the pointer</span>
-    </div>
-    <p class="note-text" id="mouse-unsaved" hidden>This browser did not keep the choice. It applies until you reload.</p>
-    <p class="note-text">This browser keeps the profile, the play rate, the two side columns and the default preset for this address, so they return after a restart only on the same OCELLI_PORT. Any other choice the browser did not keep, or a choice it could not use, says so in the line under the image. A profile change the browser did not keep is named in the MOUSE section.</p>
-  </section>
-  <section>
-    <h2>KEYS</h2>
-    <div class="keys">
-      <kbd>↑ ↓</kbd><span>Previous or next image</span>
-      <kbd>Space</kbd><span>Play or pause</span>
-      <kbd>= −</kbd><span>Zoom in or out</span>
-      <kbd>1 to 9</kbd><span>Window row</span>
-      <kbd>0</kbd><span>Fit</span>
-      <kbd>\</kbd><span>One to one</span>
-      <kbd>Del</kbd><span>Remove the selected mark</span>
-      <kbd>Esc</kbd><span>Clear the selection</span>
-      <kbd>[ ]</kbd><span>Hide or show a side panel</span>
-    </div>
-    <p class="note-text">Point at any tool to see its key.</p>
-  </section>
+  </div>
+  <div role="tabpanel" id="sidebar-panel-segmentation" aria-labelledby="sidebar-tab-segmentation" class="sidebar-panel" hidden>
+    <p class="note-text" id="segmentation-empty">Open an image stack to use segmentation tools.</p>
+    <div id="segmentation-overlays"></div>
+  <details id="seg-editor" hidden>
+    <summary>Edit segmentation</summary>
+    <p id="seg-editor-limit"></p>
+    <fieldset aria-label="Segmentation editing">
+      <label class="profile-row">Editing tool <select id="seg-edit-tool">
+        <option value="">None</option>
+        <option value="brush">Brush</option>
+        <option value="erase">Erase</option>
+        <option value="flood-fill">Flood fill</option>
+        <option value="paint-fill">Paint fill</option>
+        <option value="threshold">Threshold</option>
+        <option value="polygon">Polygon contour</option>
+        <option value="select">Select segment at pointer</option>
+      </select></label>
+      <label class="profile-row">Shape <select id="seg-shape">
+        <option value="circle">Circle</option><option value="sphere">Sphere</option><option value="rectangle">Rectangle</option>
+      </select></label>
+      <label class="profile-row">Radius in source pixels <input id="seg-radius" type="number" min="0" value="1"></label>
+      <label class="profile-row">Segment number <input id="seg-segment" type="number" min="1" max="65535" value="1"></label>
+      <label class="profile-row">Threshold minimum <input id="seg-threshold-start" type="number" step="any" value="0"></label>
+      <label class="profile-row">Threshold maximum <input id="seg-threshold-end" type="number" step="any" value="100"></label>
+      <label class="profile-row">Segment label <input id="seg-label" type="text" maxlength="64"></label>
+      <label class="profile-row">Segment colour <select id="seg-colour">
+        <option value="">Keep current</option><option value="white">White</option>
+        <option value="red">Red</option><option value="green">Green</option>
+        <option value="none">No colour</option>
+      </select></label>
+      <button type="button" id="seg-label-apply">Apply segment label</button>
+      <button type="button" id="seg-interpolate">Interpolate between slices</button>
+      <label><input id="seg-show-edit" type="checkbox" disabled> Show working segmentation</label>
+      <button type="button" id="seg-export" disabled>Export DICOM SEG</button>
+    </fieldset>
+    <p id="seg-edit-status" role="status"></p>
+  </details>
+  </div>
 </aside>
 <div id="tip" role="tooltip" hidden><strong></strong><kbd></kbd><span></span></div>
 <input id="folder" type="file" webkitdirectory directory multiple hidden>
@@ -1748,7 +1862,7 @@ const SENTENCE = {
   "source-folder": "Open a folder of DICOM files. The files stay where they are.",
   "source-dicomweb": "Search the configured DICOMweb service. The open local study stays as it is.",
   "toggle-series": "Hide or show the series list.",
-  "toggle-inspector": "Hide or show the window list, marks and key list."
+  "toggle-inspector": "Hide or show the View, Annotations and Segmentation tabs."
 };
 // The window list. Every name and number in it comes from the local
 // process's inspect reply. The page stores choices only through the
@@ -5196,20 +5310,6 @@ function remoteSettleReply(pair, owner, reply, generation, intent, frame, choice
   if (!owner.done) { owner.done = true; owner.deferred.resolve(true); }
 }
 
-// The one activation point. The remote wrapper covers the cell, the remote
-// panel returns so Show local stays reachable, and the remote status and
-// scrub extent are initialized from the record directly, never through
-// commitLabels or showIndex. The remote camera uses its own packed Fit.
-// The toolbar wraps with the actual layout. Keep the forced-visible source
-// panel below its live edge instead of assuming a fixed toolbar height.
-function positionRemotePanel() {
-  const panel = document.getElementById("remote");
-  if (panel.hidden) return;
-  const top = Math.max(0, document.querySelector(".toolbar").getBoundingClientRect().bottom) + 8;
-  panel.style.top = top + "px";
-  panel.style.maxHeight = Math.max(0, window.innerHeight - top - 12) + "px";
-}
-
 // F-247. The remote route applies the file's overlay planes and display
 // shutter through the same decision the local route calls: the decode route
 // builds the frame's mask from the kept parse, the render session accepts
@@ -5239,6 +5339,8 @@ function remotePresentationNotice(vp) {
 // At first activation only, a held local one-to-one mode returns to local
 // Fit without cancelling Display or propagating zoom to another cell.
 // Local free cameras, window, selection, rotation and flips stay intact.
+// The remote wrapper covers the cell. Its DICOMweb source remains open
+// alongside the viewports so the Show local action stays reachable.
 function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
   const pair = owner ? remotePairs.get(owner.spawn) : null;
   if (!remoteStillOwner(owner, pair) || owner.vp !== vp || !pair.canvas) return;
@@ -5306,7 +5408,6 @@ function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
     panel.hidden = false;
     document.getElementById("source-dicomweb").setAttribute("aria-expanded", "true");
   }
-  positionRemotePanel();
   remoteSyncViewportChrome(vp);
   if (owner.sourceKind === 1) syncSignalControls();
   if (owner.sourceKind === 1) remoteLayoutWaveform(vp);
@@ -5573,7 +5674,6 @@ document.getElementById("source-dicomweb").addEventListener("click", () => {
   if (!section.hidden && remoteDisplayTarget?.retry && remoteDisplayTarget.vp === active
       && remoteOwnerAt(active) !== remoteDisplayTarget.owner) remoteCancelDisplay(active);
   section.hidden = !section.hidden;
-  positionRemotePanel();
   document.getElementById("source-dicomweb").setAttribute("aria-expanded", section.hidden ? "false" : "true");
   if (!section.hidden && !document.getElementById("remote-list").childElementCount && !remoteBrowseOwner?.pending) {
     const page = remoteStudyPage;
@@ -6047,12 +6147,11 @@ window.addEventListener("storage", (event) => {
     fpsInput.value = String(values.cineFps);
     fpsValue.textContent = fpsInput.value;
   }
-  if (!prefs.writeFailures.hideSeries) document.body.classList.toggle("no-series", values.hideSeries);
+  if (!prefs.writeFailures.hideSeries) setPanelHidden("no-series", values.hideSeries);
   if (!prefs.writeFailures.hideInspector) {
     const hidden = document.body.classList.contains("no-inspector");
-    document.body.classList.toggle("no-inspector", values.hideInspector);
-    // F-248. The restore writes the class directly, so it carries its own
-    // one-line ask for the moment it clears the class.
+    setPanelHidden("no-inspector", values.hideInspector);
+    // F-248. Refresh the histogram when another tab reopens the inspector.
     if (hidden && !values.hideInspector) scheduleHistogram();
   }
   if (!prefs.writeFailures.hideSeries || !prefs.writeFailures.hideInspector) syncPanels();
@@ -6131,6 +6230,61 @@ noteInput.addEventListener("keydown", (event) => {
   }
 });
 noteInput.addEventListener("blur", () => { if (!noteInput.hidden) commitNote(); });
+function selectViewerTab(tab, focus = false) {
+  const tablist = tab.closest('[role="tablist"]');
+  for (const sibling of tablist.querySelectorAll('[role="tab"]')) {
+    const selected = sibling === tab;
+    const panel = document.getElementById(sibling.getAttribute("aria-controls"));
+    if (!selected && panel.contains(document.activeElement)) focus = true;
+    sibling.setAttribute("aria-selected", String(selected));
+    sibling.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+  }
+  if (tab.id.startsWith("ribbon-tab-") && tab.id !== "ribbon-tab-compare") {
+    if (layoutPicker.contains(document.activeElement) || linkMenu.contains(document.activeElement)) focus = true;
+    closeLayoutPicker();
+    closeLinkMenu();
+  }
+  if (focus) tab.focus();
+  if (tab.id === "sidebar-tab-view") scheduleHistogram();
+}
+
+function revealViewerControl(control) {
+  const panel = control?.closest('[role="tabpanel"]');
+  if (panel?.hidden && !(panel.closest("#inspector") && document.body.classList.contains("no-inspector"))) {
+    selectViewerTab(document.getElementById(panel.getAttribute("aria-labelledby")));
+  }
+}
+
+for (const tablist of document.querySelectorAll(".viewer-tablist")) {
+  const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => selectViewerTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      const index = tabs.indexOf(tab);
+      const target = {
+        ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        ArrowRight: (index + 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1,
+      }[event.key];
+      if (typeof target === "number") {
+        event.preventDefault();
+        event.stopPropagation();
+        selectViewerTab(tabs[target], true);
+      } else if (event.key === " " || event.key === "Enter") {
+        event.stopPropagation();
+      } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
+  }
+}
+document.getElementById("window-presets").addEventListener("click", () => {
+  if (document.body.classList.contains("no-inspector")) togglePanel("no-inspector");
+  selectViewerTab(document.getElementById("sidebar-tab-view"), true);
+});
 window.addEventListener("keydown", onKey);
 window.addEventListener("resize", relayout);
 const cellResize = new ResizeObserver(relayout);
@@ -6142,7 +6296,6 @@ cellResize.observe(wrap);
 // until the next pointer move places them again.
 function relayout() {
   for (const owner of remoteOwners.values()) remoteLayoutWaveform(owner.vp);
-  positionRemotePanel();
   leavePointer();
   for (const vp of shownViewports()) {
     vp.layoutDirty = true;
@@ -6449,9 +6602,18 @@ async function postHeaders(file) {
   return response;
 }
 
+function setPanelHidden(name, hidden) {
+  const localSeries = name === "no-series";
+  const region = localSeries ? "#local-series" : "#inspector";
+  if (hidden && document.activeElement?.closest(region)) {
+    document.getElementById(localSeries ? "toggle-series" : "toggle-inspector").focus();
+  }
+  document.body.classList.toggle(name, hidden);
+}
+
 function togglePanel(name) {
   const on = !document.body.classList.contains(name);
-  document.body.classList.toggle(name, on);
+  setPanelHidden(name, on);
   savePreference(name === "no-series" ? "hideSeries" : "hideInspector", on);
   syncPanels();
   // F-248. The panel asks once when the inspector becomes visible, whether
@@ -7588,7 +7750,7 @@ function showAcquiredSegPicker(rows) {
   });
   apply.addEventListener("click", () => changeAcquiredSeg());
   clear.addEventListener("click", () => changeAcquiredSeg(true));
-  seriesEl.after(panel);
+  document.getElementById("segmentation-overlays").append(panel);
   syncAcquiredSegPicker();
 }
 
@@ -16859,6 +17021,7 @@ function onKey(event) {
     else if (remoteLocalAction(vp) && !volumeBetweenStep(vp, -1)) showIndex(vp, vp.viewIndex - 1);
   } else if (event.key === " ") {
     event.preventDefault();
+    revealViewerControl(playButton);
     togglePlay();
   } else if (event.key === "Delete" || event.key === "Backspace") {
     if (selected != null) {
@@ -16905,12 +17068,18 @@ function onKey(event) {
     const target = clicks[event.key.toLowerCase()];
     if (target && event.key.length === 1) {
       const button = document.getElementById(target);
-      if (!button.disabled) button.click();
+      if (!button.disabled) {
+        revealViewerControl(button);
+        button.click();
+      }
       return;
     }
     const map = { s: "scroll", p: "pan", z: "zoom", w: "wl", y: "wlregion", f: "contour", r: "rect", e: "ellipse", t: "text", l: "length", q: "angle", j: "cobb", b: "bidirectional", u: "arrow", x: "probe" };
     const next = map[event.key.toLowerCase()];
-    if (next && event.key.length === 1) setTool(next);
+    if (next && event.key.length === 1) {
+      revealViewerControl(document.getElementById(toolId(next)));
+      setTool(next);
+    }
   }
 }
 
@@ -16954,7 +17123,7 @@ function startPlay() {
   const vp = activeViewport();
   if (!currentImage(vp)) return;
   playing = true;
-  playButton.innerHTML = ICON_PAUSE;
+  playButton.innerHTML = ICON_PAUSE + '<span class="sr">Pause</span>';
   playButton.setAttribute("aria-label", "Pause");
   playButton.classList.add("active");
   const token = ++playToken;
@@ -16996,7 +17165,7 @@ function startPlay() {
 function stopPlay() {
   playing = false;
   playToken += 1;
-  playButton.innerHTML = ICON_PLAY;
+  playButton.innerHTML = ICON_PLAY + '<span class="sr">Play</span>';
   playButton.setAttribute("aria-label", "Play");
   playButton.classList.remove("active");
   playLate = false;
@@ -18966,6 +19135,7 @@ function markPicker(columns, rows) {
 }
 
 function openLayoutPicker() {
+  revealViewerControl(layoutButton);
   const box = layoutButton.getBoundingClientRect();
   layoutPicker.hidden = false;
   layoutPicker.style.left = clamp(box.left, 6, window.innerWidth - layoutPicker.offsetWidth - 6) + "px";

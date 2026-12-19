@@ -14,6 +14,7 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it after readout.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -154,7 +155,7 @@ export async function observeEmptySource(url, chromium, folder) {
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [aria-label="3 by 3"]').click();
     await clickCell(page, 1);
     await page.locator("#series-list button", { hasText: "#2" }).click();

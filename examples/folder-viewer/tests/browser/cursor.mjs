@@ -59,6 +59,7 @@
 // counted through the page's network, and the volume worker's cursor
 // messages through a Worker hook the init script installs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -297,7 +298,7 @@ async function openViewer(page, url, folder) {
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
   await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator('#layout-picker [aria-label="2 by 1"]').click();
   await page.locator('.cell[data-cell="0"]').click();
   await page.locator("#series-list button", { hasText: "#1" }).click();
@@ -356,7 +357,7 @@ async function observeOffState(url, chromium, folder) {
     // and no worker cursor message is queued and no plane steps off the
     // axis centres 2, 16, 16, the head comment's volume facts.
     await page.locator('.cell[data-cell="0"]').click();
-    await page.locator("#mpr-preset").click();
+    await viewerAction(page.locator("#mpr-preset"), "click");
     await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
     await page.waitForTimeout(300);
     const offCentres = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex));
@@ -410,7 +411,7 @@ async function observeStackToStack(url, chromium, folder, receipts = null) {
     const seen = watchCursor(page);
     await openViewer(page, url, folder);
     await receipts?.reach(page);
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     const pressed = await page.locator("#toggle-cursor").getAttribute("aria-pressed");
     if (pressed !== "true") problems.push(`after the click the toggle's aria-pressed is ${pressed}, not true`);
     // AC13: the pointer over the source cell asks once, the target draws
@@ -512,7 +513,7 @@ async function observeStackToStack(url, chromium, folder, receipts = null) {
     }
     // AC12, second half: off again, every layer clears. A later pointer
     // move posts nothing.
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.waitForTimeout(100);
     const cleared = await cursorLayers(page);
     if (cleared.some((layer) => !layer.hidden && layer.children > 0)) problems.push("after off a cursor layer stayed drawn");
@@ -537,11 +538,11 @@ async function observeStackToStack(url, chromium, folder, receipts = null) {
     // the parallel axial series 3, so its link note names the parallel
     // refusal, and with the cursor on a drawn answer and the pointer's
     // departure, whose clear sweeps every layer, leave the note alone.
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.locator('.cell[data-cell="1"]').click();
     await page.locator("#series-list button", { hasText: "#3" }).click();
     await page.waitForFunction(() => viewports[1].paintedImage && viewports[1].viewIndex === 0, null, { timeout: 10000 });
-    await page.locator("#toggle-sliceinter").click();
+    await viewerAction(page.locator("#toggle-sliceinter"), "click");
     await page.waitForFunction(() => {
       const note = viewports[1] && viewports[1].dom && viewports[1].dom.linkNote;
       return Boolean(note && !note.hidden && note.textContent.includes("the planes are parallel"));
@@ -634,7 +635,7 @@ async function observeLifecycle(url, chromium, folder) {
     await page.addInitScript(WORKER_HOOK);
     const seen = watchCursor(page);
     await openViewer(page, url, folder);
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     const box = await page.locator('.cell[data-cell="0"]').boundingBox();
     // Hold the first reply so pointer frames run faster than it.
     let release = null;
@@ -723,11 +724,11 @@ async function observeLifecycle(url, chromium, folder) {
       }
       await route.fulfill({ response });
     });
-    await page.locator("#toggle-cursor").click();
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
     await waitFor(() => seen.requests.length > 3, "the fourth exchange");
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     release3();
     await page.waitForTimeout(500);
     const droppedShown = await page.evaluate(() => viewports[1].viewIndex);
@@ -760,11 +761,11 @@ async function observeLifecycle(url, chromium, folder) {
         // so a lost hold or fulfil is not a row's answer.
       }
     });
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.5);
     await waitFor(() => seen.requests.length > 4, "the fifth exchange");
-    await page.locator("#toggle-cursor").click();
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     release4();
     await page.waitForTimeout(500);
     // The row means something only if the held reply names a move: the
@@ -816,8 +817,8 @@ async function observeLifecycle(url, chromium, folder) {
     const s2a = await page.evaluate(() => imageToClient(viewports[0], { x: 16.5, y: 16.5 }));
     await page.mouse.move(s2a.x, s2a.y);
     await waitFor(() => seen.requests.length > s2Count, "the exchange whose ticket dies");
-    await page.locator("#toggle-cursor").click();
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.mouse.move(draw1.x, draw1.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="0"] .cursor-layer');
@@ -910,7 +911,7 @@ async function observeMprPreset(url, chromium, folder, receipts) {
     const seen = watchCursor(page);
     await openViewer(page, url, folder);
     await page.locator('.cell[data-cell="0"]').click();
-    await page.locator("#mpr-preset").click();
+    await viewerAction(page.locator("#mpr-preset"), "click");
     await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
     await page.waitForTimeout(500);
     // AC21: the tier the run resolves, taken from the worker's own bind
@@ -926,7 +927,7 @@ async function observeMprPreset(url, chromium, folder, receipts) {
       problems.push(`the preset opened the planes at ${JSON.stringify(centres)}, not the axis centres 2, 16, 16`);
     }
     await receipts?.reachMpr(page);
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     const initial = receipts && await collectNamedMprPlanes(page, false);
     const offsets = receipts && await page.evaluate(() => [window.__cursorWorkerLog.length, window.__volumeInLog.length]);
     const nativeStart = seen.requests.length;
@@ -985,14 +986,14 @@ async function observeMprPreset(url, chromium, folder, receipts) {
     // The turn is the cell's own display transform, so the drawn point
     // must read back through volumePoint's undoing of it.
     await page.locator('.cell[data-cell="1"]').click();
-    await page.locator("#tool-rotate-planar").click();
+    await viewerAction(page.locator("#tool-rotate-planar"), "click");
     const box1 = await page.locator('.cell[data-cell="1"]').boundingBox();
     await page.mouse.move(box1.x + box1.width / 2, box1.y + box1.height / 2);
     for (let i = 0; i < 9; i += 1) {
       await page.mouse.wheel(0, 40);
       await page.waitForTimeout(30);
     }
-    await page.locator("#tool-scroll").click().catch(() => {});
+    await viewerAction(page.locator("#tool-scroll"), "click").catch(() => {});
     await page.waitForFunction(() => viewports[1].rotation === 90, null, { timeout: 10000 });
     await page.waitForTimeout(500);
     // The positioning move over the sagittal cell made it the source, and
@@ -1202,8 +1203,8 @@ async function observeMprPreset(url, chromium, folder, receipts) {
     const d1First = await planeClientOf(page, 0, 10.7, 20.7);
     await page.mouse.move(d1First.x, d1First.y);
     await page.waitForFunction(() => window.__cursorHeld.length > 0, null, { timeout: 15000 });
-    await page.locator("#toggle-cursor").click();
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     const d1Second = await planeClientOf(page, 0, 12.7, 20.7);
     await page.mouse.move(d1Second.x, d1Second.y);
     await page.waitForFunction(() => window.__cursorHeld.length > 1, null, { timeout: 15000 });
@@ -1251,8 +1252,8 @@ async function observeMprPreset(url, chromium, folder, receipts) {
     const d1p1 = await planeClientOf(page, 0, 10.7, 20.7);
     await page.mouse.move(d1p1.x, d1p1.y);
     await waitFor(() => postResolvers.length > 0, "the first held post");
-    await page.locator("#toggle-cursor").click();
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     const d1p2 = await planeClientOf(page, 0, 12.7, 20.7);
     await page.mouse.move(d1p2.x, d1p2.y);
     await waitFor(() => postResolvers.length > 1, "the second held post");
@@ -1374,7 +1375,7 @@ async function observeMixed(url, chromium, folder) {
     await page.addInitScript(WORKER_HOOK);
     const seen = watchCursor(page);
     await openViewer(page, url, folder);
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [aria-label="2 by 2"]').click();
     for (const cell of [1, 2, 3]) {
       await page.locator(`.cell[data-cell="${cell}"]`).click();
@@ -1387,7 +1388,7 @@ async function observeMixed(url, chromium, folder) {
     await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
     await page.waitForFunction(() => viewports[3].viewIndex === 0, null, { timeout: 10000 });
     await page.waitForTimeout(300);
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     // AC16, MPR source: the pointer at plane page (6.7, 9.7) on the axial
     // cell probes pixel (6, 9), patient (6, 9, 2) by the plane equation,
     // PS3.3 C.7.6.2.1.1, the axial plane at its entry centre 2. The stack
@@ -1522,7 +1523,7 @@ async function observeMixed(url, chromium, folder) {
     // the note holder becoming the source, whose sweep clears its layer,
     // each leave the note alone.
     await page.locator('.cell[data-cell="3"]').click();
-    await page.locator("#toggle-sliceinter").click();
+    await viewerAction(page.locator("#toggle-sliceinter"), "click");
     await page.waitForFunction(() => {
       const note = viewports[3] && viewports[3].dom && viewports[3].dom.linkNote;
       return Boolean(note && !note.hidden && note.textContent.includes("an MPR mode draws its plane in the volume worker"));
@@ -1537,12 +1538,12 @@ async function observeMixed(url, chromium, folder) {
     if (!refusalNote.includes("an MPR mode draws its plane in the volume worker")) {
       problems.push(`the mpr refusal note did not survive the drawn answer: ${JSON.stringify(refusalNote)}`);
     }
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     refusalNote = await noteOf(page, 3);
     if (!refusalNote.includes("an MPR mode draws its plane in the volume worker")) {
       problems.push(`the mpr refusal note did not survive the toggle's clear: ${JSON.stringify(refusalNote)}`);
     }
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.mouse.move(refAt.x, refAt.y);
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
@@ -1644,8 +1645,8 @@ async function observeMixed(url, chromium, folder) {
     const postCount = seen.requests.length;
     await page.mouse.move(refAt.x, refAt.y);
     await waitFor(() => seen.requests.length > postCount, "the held post");
-    await page.locator("#toggle-cursor").click();
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     releasePost();
     await page.waitForTimeout(800);
     const postReply = await seen.responses[seen.responses.length - 1].json();

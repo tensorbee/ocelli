@@ -23,6 +23,10 @@ against a fresh render. See `docs/RELEASE.md`.
 - Core and React stack views can opt into linear sampling for monochrome
   PET while preserving CSS-pixel overlay coordinates.
 
+- The folder viewer groups tools into ribbon tabs and adds View,
+  Annotations and Segmentation tabs at the side. The frame scrubber
+  stays below the image during playback and tool changes.
+
 - Updated compatible locked dependencies for build and test tools. The
   packaged document reader and writer remain independent of `dcmjs`
   and `adm-zip`.

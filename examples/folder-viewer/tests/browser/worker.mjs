@@ -56,6 +56,7 @@
 //
 // Browser globals inside page.evaluate callbacks.
 /* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self, OffscreenCanvas, requestAnimationFrame, getComputedStyle, remoteNextRpcId, remotePost */
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
@@ -1341,7 +1342,7 @@ async function main() {
     // publishes of the retried frame 0: off draws the chain bytes
     // unmasked, on re-applies the retried mask, so the settled draw, not
     // only the first publish, carries the frame's own mask.
-    await page.click("#toggle-overlays");
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await page.waitForFunction(() => {
       const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
       const copy = document.createElement("canvas");
@@ -1353,7 +1354,7 @@ async function main() {
     }, undefined, { timeout: 30000 });
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "the retried frame draws unmasked with the overlay toggle off");
-    await page.click("#toggle-overlays");
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await page.waitForFunction(() => {
       const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
       const copy = document.createElement("canvas");
@@ -1374,7 +1375,7 @@ async function main() {
       document.getElementById("toggle-overlays").classList.contains("active"));
     await maskReceipt?.paint(page);
     await maskReceipt?.reach(page);
-    await page.click("#toggle-overlays");
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await page.waitForFunction(() => {
       const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
       const copy = document.createElement("canvas");
@@ -1406,7 +1407,7 @@ async function main() {
     // read on before the AC15 arm below, so that case's re-display is a
     // masked stage whose drawn pixels answer the armed tamper, not the
     // toggle left off.
-    await page.click("#toggle-overlays");
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await page.waitForFunction(() => {
       const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
       const copy = document.createElement("canvas");
@@ -1532,7 +1533,7 @@ async function main() {
       await vpage.goto(origin);
       await vpage.click("#source-synthetic");
       await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
-      await vpage.click("#key-image");
+      await viewerAction(vpage.locator("#key-image"), "click");
       const localStructure = () => vpage.evaluate(() => ({ seriesKey: activeViewport().seriesKey,
         viewIndex: activeViewport().viewIndex, scale: activeViewport().scale,
         panX: activeViewport().panX, panY: activeViewport().panY,
@@ -1599,7 +1600,7 @@ async function main() {
       assert.deepEqual(await localStructure(), structureBefore, "the release disturbed the local series");
       await vpage.keyboard.press("\\");
       assert.equal(await vpage.evaluate(() => activeViewport().zoomMode), "one", "the key did not re-enter the mode");
-      await vpage.click("#fit");
+      await viewerAction(vpage.locator("#fit"), "click");
       assert.equal(await vpage.evaluate(() => activeViewport().zoomMode), "fit");
       console.log("AC35: the held one-to-one mode drops to fit, the key refuses, the release restores and re-entry works");
 
@@ -1679,10 +1680,10 @@ async function main() {
       await state(vpage, SHOWN);
       await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
         && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
-      await vpage.click("#toggle-corners");
-      await vpage.click("#toggle-corners");
-      await vpage.click("#toggle-cross");
-      await vpage.click("#toggle-mag");
+      await viewerAction(vpage.locator("#toggle-corners"), "click");
+      await viewerAction(vpage.locator("#toggle-corners"), "click");
+      await viewerAction(vpage.locator("#toggle-cross"), "click");
+      await viewerAction(vpage.locator("#toggle-mag"), "click");
       const remoteBox = await vpage.locator(".cell.active .remote-wrap canvas").boundingBox();
       await vpage.mouse.move(remoteBox.x + remoteBox.width / 2, remoteBox.y + remoteBox.height / 2);
       await vpage.evaluate(() => new Promise((resolve) =>
@@ -1772,7 +1773,7 @@ async function main() {
       await state(vpage, IDLE);
       await vpage.keyboard.press("Shift+G");
       await vpage.waitForFunction(() => !activeViewport().tileMode, null, { timeout: 10000 });
-      await vpage.locator("#layout").click();
+      await viewerAction(vpage.locator("#layout"), "click");
       await vpage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
       await vpage.waitForFunction(() => viewports.length === 4, null, { timeout: 10000 });
       await vpage.locator('.cell[data-cell="3"]').click();

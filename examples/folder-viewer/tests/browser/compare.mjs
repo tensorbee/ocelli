@@ -53,6 +53,7 @@
 
 /* global Response, allImages, histogram, PAGE_TOKEN, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, closeModal, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -383,7 +384,7 @@ const REHELD = JSON.stringify({ count: 1, changedA: true, changedB: true, gone: 
 // Opens the sheet, then the Compare section, which starts collapsed so the
 // headers table keeps its room.
 async function openSheet(page) {
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   await page.waitForFunction(() => headerRows.length > 0 && document.querySelectorAll("#header-rows tr[data-kind]").length > 0);
   if (!(await page.evaluate(() => document.getElementById("compare").open))) await page.locator("#compare summary").click();
 }

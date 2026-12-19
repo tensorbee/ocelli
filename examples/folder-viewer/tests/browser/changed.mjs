@@ -40,6 +40,7 @@
 // it by its PID, through tools/bench's pinned Playwright.
 // `bin/ocelli.sh gate viewer-browser` runs it after forget.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -859,7 +860,7 @@ export async function observeProbePriority(url, chromium) {
         }
         if (switching) {
           if (name.startsWith("activated")) {
-            await page.locator("#layout").click();
+            await viewerAction(page.locator("#layout"), "click");
             await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
             await page.waitForFunction(() => document.querySelector('.cell[data-cell="1"] canvas.view').width === 8);
           }
@@ -1050,7 +1051,7 @@ export async function observeCells(url, chromium, set) {
     await until(() => sink.length >= set.count, "the folder's posts");
     await drawn;
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="3"][data-rows="1"]').click();
     await until(() => page.evaluate(() => {
       const view = document.querySelector('.cell[data-cell="1"] canvas.view');

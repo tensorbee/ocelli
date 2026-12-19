@@ -9,6 +9,7 @@
 // Literal bytes below are the approved plan's hand values, not viewer output.
 // Palette fallback and 12-bit descriptors are explicitly R1 interoperability
 // behavior. Current PS3.3 requires 8/16 and equal RGB descriptor depths.
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -272,7 +273,7 @@ async function readout(page, x, expected) {
   await page.waitForFunction((text) => !document.getElementById("cross-read").hidden && document.getElementById("cross-read").textContent.includes(text), expected);
 }
 async function colourRegion(page, spec) {
-  await page.locator("#tool-rect").click();
+  await viewerAction(page.locator("#tool-rect"), "click");
   const response = page.waitForResponse((entry) => new URL(entry.url()).pathname === "/measure" && entry.ok());
   await moveImage(page, [0.05, 0.05], [1.95, 1.2]);
   const result = await (await response).json();
@@ -306,7 +307,7 @@ export async function colourRegionWindow(page, spec, receipt) {
   assert.equal(source.frame, "0", "AC2 actual single-frame source");
   assert(source.id, "AC2 source is held by native viewer");
   if (receipt) await receipt.reach(page);
-  await page.locator("#tool-wlregion").click();
+  await viewerAction(page.locator("#tool-wlregion"), "click");
   await moveImage(page, [0.05, 0.05], [1.95, 1.95]);
   await page.waitForFunction(want => window.__colour.regions.slice(want.regionFloor).some(request => request.id === want.id && request.frame === want.frame && request.generation === want.generation && request.consumed), source);
   const regions = await page.evaluate(want => window.__colour.regions.slice(want.regionFloor).filter(request => request.id === want.id && request.frame === want.frame && request.generation === want.generation), source);
@@ -354,7 +355,7 @@ async function expectCell(page, spec, cell, rgb = spec.rgb) {
 }
 async function dragWidth(page, cell, pixels) {
   await page.locator(`.cell[data-cell="${cell}"]`).click();
-  await page.locator("#tool-wl").click();
+  await viewerAction(page.locator("#tool-wl"), "click");
   const box = await page.locator(`.cell[data-cell="${cell}"] canvas.view`).boundingBox();
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;
@@ -372,7 +373,7 @@ async function linkedWindows(page, data) {
   const first = await checkpoint(page);
   await page.locator("#folder").setInputFiles(data.mixed);
   await waitColourPaint(page, rgb, first);
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
   for (const [cell, spec] of [[1, rgb2], [2, ct], [3, ct2]]) {
     const before = await checkpoint(page);
@@ -384,7 +385,7 @@ async function linkedWindows(page, data) {
     await page.locator("#series-list button").filter({ has: page.getByText(spec.name, { exact: true }) }).click();
     await waitColourPaint(page, spec, before, {}, cell);
   }
-  await page.locator("#link").click();
+  await viewerAction(page.locator("#link"), "click");
   await page.locator("#link-window").click();
   await page.keyboard.press("Escape");
   assert.equal(await page.locator("#link-window").getAttribute("aria-checked"), "true", "AC28 window linking really enabled");
@@ -396,7 +397,7 @@ async function linkedWindows(page, data) {
   await expectCell(page, ct, 2);
   await expectCell(page, ct2, 3);
   assert.deepEqual(await page.evaluate(() => [2, 3].map((cell) => viewports[cell].overrideWindow)), [null, null], "colour window never changes either CT state");
-  await page.locator("#reset").click();
+  await viewerAction(page.locator("#reset"), "click");
   await expectCell(page, rgb, 0);
   await expectCell(page, rgb2, 1);
   assert.deepEqual(await page.evaluate(() => [0, 1].map((cell) => viewports[cell].overrideWindow)), [null, null], "colour reset propagates defaults");
@@ -411,7 +412,7 @@ async function linkedWindows(page, data) {
   await expectCell(page, rgb, 0);
   await expectCell(page, rgb2, 1);
   assert.deepEqual(await page.evaluate(() => [0, 1].map((cell) => viewports[cell].overrideWindow)), [null, null], "CT window never changes either RGB state");
-  await page.locator("#reset").click();
+  await viewerAction(page.locator("#reset"), "click");
   await expectCell(page, ct, 2);
   await expectCell(page, ct2, 3);
   // F-274 AC11. The Reset is copied numerically now: cell 2 returns to its
@@ -468,7 +469,7 @@ async function mixedTilesAndPrefetch(page, data) {
     return cacheKey(image, vp) === cacheKey(image, PLAIN_VIEW);
   }), true, "opposite-kind prefetch key is its own default window");
   await page.evaluate(() => dropCache());
-  await page.locator("#tile-mode").click();
+  await viewerAction(page.locator("#tile-mode"), "click");
   await expectTiles(page, [lung, RGB, lung, RGB]);
   const rgbRequests = await page.evaluate((since) => {
     const series = seriesOf(activeViewport());
@@ -490,7 +491,7 @@ async function multiframeColour(page, spec) {
   }
   await page.keyboard.press("ArrowDown"); // Loop to frame zero before Four images.
   await expectCell(page, spec, 0);
-  await page.locator("#tile-mode").click();
+  await viewerAction(page.locator("#tile-mode"), "click");
   await expectTiles(page, spec.frameRgbs);
 }
 
@@ -576,7 +577,7 @@ export async function observeHeldColourRegionThenReset(url, chromium, folder) {
     // epoch passing the value captured before Reset, the entry point's own
     // bump.
     const choiceBefore = await page.evaluate(() => activeViewport().windowChoice || 0);
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await page.waitForFunction((at) => (activeViewport().windowChoice || 0) > at, choiceBefore, { timeout: 8000 });
     hold.release();
     const terminals = await hold.receipts();
@@ -636,10 +637,10 @@ export async function observeColour(url, chromium, data, receipt) {
         await setWindow(page, spec, window);
         if (window.inverse) {
           const after = await checkpoint(page);
-          await page.locator("#invert").click();
+          await viewerAction(page.locator("#invert"), "click");
           await waitColourPaint(page, spec, after, { ...window, invert: true, rgb: window.inverse });
           const undo = await checkpoint(page);
-          await page.locator("#invert").click();
+          await viewerAction(page.locator("#invert"), "click");
           // A cache hit is permitted on undo. Its actual pixels must return.
           await page.waitForFunction(() => !activeViewport().invert);
           await page.waitForFunction((expected) => {
@@ -666,7 +667,7 @@ export async function observeColour(url, chromium, data, receipt) {
     await openFixture(page, windowCase);
     // Current viewer mouse contract: width/200 codes per CSS pixel, so
     // 256 -> 100 is -121.875 CSS pixels. No pixel expectation is read back.
-    await page.locator("#tool-wl").click();
+    await viewerAction(page.locator("#tool-wl"), "click");
     const box = await page.locator(".cell.active canvas.view").boundingBox();
     const x = box.x + box.width / 2;
     const y = box.y + box.height / 2;
@@ -692,7 +693,7 @@ export async function observeColour(url, chromium, data, receipt) {
       assert.equal(corner.includes("ICC profile was not applied"), Boolean(warning), `${name}: ICC state follows selection within mixed folder`);
       if (warning) assert(corner.includes(warning), `${name}: selected ICC kind`);
     }
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     const ct = data.fixtures.find((entry) => entry.mono);
     const afterCT = await checkpoint(page);

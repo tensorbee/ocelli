@@ -8,6 +8,7 @@
 // extra detached folder observations. --refusals and --lifetime select public
 // two-cell ownership and refusal controls.
 /* global openIds, remoteOwner, remoteStagedMeta, requestAnimationFrame, volumeFusionCurrent, volumeFusionSource, volumeWorker */
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { newRemoteObservationPage } from "./dicomweb.mjs";
 import { Buffer } from "node:buffer";
@@ -666,7 +667,7 @@ async function checkFusionProbe(page, applied, after = applied.request.id, expec
     return { x: box.left + (left + width * (column + 0.5) / 2) / canvas.width * box.width,
       y: box.top + (top + height * (row + 0.5) / 2) / canvas.height * box.height };
   }, [applied.reply.rect, expected.pixel]);
-  if (!await page.locator("#toggle-cross.active").count()) await page.locator("#toggle-cross").click();
+  if (!await page.locator("#toggle-cross.active").count()) await viewerAction(page.locator("#toggle-cross"), "click");
   await page.mouse.move(point.x, point.y);
   const probe = await waitExchange(page, { command: "fusion-probe", reply: "fusionProbe", after, probePixel: expected.pixel });
   assert.equal(probe.reply.ok, true, probe.reply.name);
@@ -989,7 +990,7 @@ async function fusedDisplay(browser, url, folder, { tier, direct, detachedRemote
   const baseIndex = absentOverlay ? 5 : 1;
   let front = null;
   if (!direct) {
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
     await selectSeries(page, 1, 2);
     front = await settleAcquired(page, 1, 0);

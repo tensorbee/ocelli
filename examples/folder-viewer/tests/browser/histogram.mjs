@@ -202,6 +202,7 @@
 // ending by confirming that none is still alive.
 // `bin/ocelli.sh gate viewer-browser` runs it after auto.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -1131,20 +1132,20 @@ async function observeMain(url, chromium, folder, named = null) {
     const frame0Counts = first.counts;
     // noreask. Seven triggers, no new request, the counts byte-identical.
     const before = seen.requests;
-    await page.locator("#invert").click();
-    await page.locator("#rotate").click();
-    await page.locator("#flip-h").click();
+    await viewerAction(page.locator("#invert"), "click");
+    await viewerAction(page.locator("#rotate"), "click");
+    await viewerAction(page.locator("#flip-h"), "click");
     await page.keyboard.press("=");
-    await page.locator("#tool-pan").click();
+    await viewerAction(page.locator("#tool-pan"), "click");
     await dragCanvas(page, [6, 6], [8, 7]);
-    await page.locator("#tool-wl").click();
+    await viewerAction(page.locator("#tool-wl"), "click");
     await dragCanvas(page, [6, 6], [8, 8]);
     await panelSettled(page);
     const dragged = await page.evaluate(panelState);
     if (seen.requests !== before) throw new Error(`the seven triggers sent ${seen.requests - before} asks`);
     if (dragged.counts !== frame0Counts) throw new Error("a trigger moved the bars");
     if (dragged.band === first.band) throw new Error("the W/L drag did not move the band");
-    await page.locator("#window-list button", { hasText: "Soft tissue" }).first().click();
+    await viewerAction(page.locator("#window-list button", { hasText: "Soft tissue" }).first(), "click");
     // The preset sends no ask and moves only the band, so nothing can be
     // waited for. The read is the explicit no-change read on the panel's
     // own quiescence.
@@ -1156,8 +1157,9 @@ async function observeMain(url, chromium, folder, named = null) {
     // deleted. A rectangle's reply is held while the mark is deleted.
     const regionStart = seen.replies.length;
     const regionControl = live && await observeImagesControl(page, url, page, regionHistogramControl);
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await dragCanvas(page, [2, 2], [8, 8]);
+    await page.locator("#sidebar-tab-view").click();
     const regionState = await waitForGraph(page, preset);
     if (!regionState.caption.startsWith("Rectangle,")) throw new Error(`the region caption read ${regionState.caption}`);
     if (live) {
@@ -1175,7 +1177,7 @@ async function observeMain(url, chromium, folder, named = null) {
     // and no region ask existed for the hold to catch. [10, 3] sits two
     // sixteenths right of the rectangle's edge, outside its 12-pixel hit
     // stroke, so the press begins a draft and the region ask goes out.
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await dragCanvas(page, [10, 3], [14, 7]);
     // seen.held counts every row's holds, so the wait is on the delta, the
     // drawn rectangle's ask caught by this row's own hold.
@@ -1187,6 +1189,7 @@ async function observeMain(url, chromium, folder, named = null) {
     // Delete the selected mark while its reply is in flight. The deletion
     // deselects, so the image token asks and commits.
     await page.keyboard.press("Delete");
+    await page.locator("#sidebar-tab-view").click();
     const imageState = await waitForGraph(page, regionState);
     if (!imageState.caption.startsWith("Image,")) throw new Error(`after delete the caption read ${imageState.caption}`);
     if (live) live.releasedImage = await paintedHistogram(page, 0);
@@ -1224,7 +1227,7 @@ async function observeMain(url, chromium, folder, named = null) {
     // selects it, and the panel asks for the rectangle, the failure this
     // placement avoids.
     const beforeLength = seen.requests;
-    await page.locator("#tool-length").click();
+    await viewerAction(page.locator("#tool-length"), "click");
     await dragCanvas(page, [12, 9], [15, 12]);
     await panelSettled(page);
     if (seen.requests !== beforeLength) throw new Error("a length mark asked for a histogram");
@@ -1256,7 +1259,7 @@ async function observeMain(url, chromium, folder, named = null) {
       issued: await page.evaluate(() => histogram.issued)
     };
     view.holdHistogram((request) => Boolean(request.postData() && request.postData().length > 0));
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await dragCanvas(page, [10, 3], [14, 7]);
     const rectAfter = {
       requests: seen.requests,
@@ -1315,7 +1318,7 @@ async function observeMain(url, chromium, folder, named = null) {
     // the two rectangles differ in area so the second's caption and counts
     // cannot be the first's.
     view.holdHistogram((request) => Boolean(request.postData() && request.postData().length > 0));
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await dragCanvas(page, [2, 10], [6, 13]);
     // seen.held counts every row's holds, so the wait is on the delta, the
     // first mark's ask caught by this row's own hold.
@@ -1413,7 +1416,7 @@ async function observeMain(url, chromium, folder, named = null) {
       heldMeasures.push(route);
     };
     await page.route("**/measure", holdMeasure);
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await dragCanvas(page, [7, 10], [9, 13]);
     const revived = await waitForGraph(page, recovered503);
     const forgetReplies = seen.replies.slice(forgetBaseline);
@@ -1526,7 +1529,7 @@ async function observeMain(url, chromium, folder, named = null) {
     if (seen.held <= settledHeldBefore) throw new Error("frame 1's ask was not held in flight");
     await page.keyboard.press("ArrowUp");
     view.holdPreview(1);
-    await page.locator("#tool-wl").click();
+    await viewerAction(page.locator("#tool-wl"), "click");
     await dragCanvas(page, [6, 6], [8, 8]);
     // F-280. The drag commits on its preview reply, not on the gesture, so
     // the scrub waits for the committed override before it lands.
@@ -1636,7 +1639,7 @@ async function observeBand(url, chromium, folder) {
     // commit redraw, both asynchronous, where a fixed settle races them.
     const before = await page.evaluate(panelState);
     const windowBefore = await page.evaluate(shownWindowState);
-    await page.locator("#tool-wl").click();
+    await viewerAction(page.locator("#tool-wl"), "click");
     await dragCanvas(page, [2, 0], [0, 0]);
     try {
       await page.waitForFunction((band) => {
@@ -1977,7 +1980,7 @@ async function observeRemote(url, chromium, folder) {
     // rectangle's wait below inherits.
     const beforeRect = await waitForGraph(page);
     view.holdHistogram((request) => Boolean(request.postData() && request.postData().length > 0));
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await dragCanvas(page, [2, 2], [8, 8]);
     await awaitHeld(page, seen, 2);
     const reqB = seen.requests;

@@ -26,6 +26,7 @@
 // OCELLI_PORT and stops it by its PID, through tools/bench's pinned Playwright.
 // bin/ocelli.sh registers this suite under viewer-browser, before launcher.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { moreSummary } from "./more-summary.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -425,9 +426,9 @@ async function main() {
     await page.waitForFunction(() => document.querySelectorAll("#series-list > *").length > 0);
     await page.waitForFunction(() => !(document.querySelector("#status")?.textContent ?? "").startsWith("Opening"));
     await page.waitForFunction(() => Boolean(activeViewport() && activeViewport().imageWidth && activeViewport().scale));
-    await page.click("#tool-rect");
+    await viewerAction(page.locator("#tool-rect"), "click");
     await drag(page, [10, 10], [20, 20]);
-    await page.click("#key-image");
+    await viewerAction(page.locator("#key-image"), "click");
 
     await page.waitForFunction(() => !checks.busy && checks.due === null && checks.reports.size > 0);
 
@@ -441,7 +442,7 @@ async function main() {
       saved.push(path);
       saving.push(download.saveAs(path).then(() => path));
     });
-    await page.click("#save-marks");
+    await viewerAction(page.locator("#save-marks"), "click");
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("Saved"));
     for (let wait = 0; wait < 50 && saved.length < 2; wait += 1) await page.waitForTimeout(100);
     if (saved.length < 2) {

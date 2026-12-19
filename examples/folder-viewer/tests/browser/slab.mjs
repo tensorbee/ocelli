@@ -133,6 +133,7 @@
 // one, so the page's onmessage handler receives it like a real reply.
 /* global volumeWorker, setLayout, setTool, volumeThicknessCommit, volumeFlush, volumeStagedPosition, OffscreenCanvas, requestAnimationFrame, MessageEvent */
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1537,7 +1538,7 @@ async function observeProbe(url, chromium, folder) {
     await waitFacts(page, 0, 45000);
     await waitPresented(page, 0);
     await waitPlaneSettled(page, 0);
-    await page.locator("#toggle-cross").click();
+    await viewerAction(page.locator("#toggle-cross"), "click");
     const box = await page.locator('.cell[data-cell="0"]').boundingBox();
 
     // At thickness 0 the probe is F-203's: the pointer's hover probes the
@@ -1905,7 +1906,7 @@ async function observeCursorSlab(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [aria-label="2 by 1"]').click();
     await pickSeries(page, 0, 1);
     await mode(page, 0, "axial");
@@ -1939,7 +1940,7 @@ async function observeCursorSlab(url, chromium, folder) {
     await page.evaluate(() => showIndex(viewports[1], 8));
     await page.waitForFunction(() => Boolean(viewports[1].paintedImage && viewports[1].viewIndex === 8),
       null, { timeout: 30000 });
-    await page.locator("#toggle-cursor").click();
+    await viewerAction(page.locator("#toggle-cursor"), "click");
     await page.waitForFunction(() => document.getElementById("toggle-cursor").getAttribute("aria-pressed") === "true",
       null, { timeout: 10000 });
 

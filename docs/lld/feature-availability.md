@@ -1,15 +1,17 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122
-**Last updated:** 2026-12-18
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331
+**Last updated:** 2026-12-19
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. The
 showcase catalogue in `examples/folder-viewer/tests/browser/workflows.json`
 links each delivered scope to its More row, Images control, source, tier
 disposition and named browser case. The browser gate checks the catalogue
-and the page served by the same release viewer. No runtime feature IDs or
-boundary payloads are added.
+and the page served by the same release viewer. Cases open the ribbon or
+sidebar tab that contains the control before exercising it. Selecting a tab
+changes visibility and focus. The existing command and mode eligibility
+still determine whether the control is available.
 
 HLD section 7 says every feature declares the tier it needs. Section 31 says a
 tier-A kernel declares a CPU or worker fallback, or marks its feature

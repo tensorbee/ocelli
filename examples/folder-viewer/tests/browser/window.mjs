@@ -69,6 +69,7 @@
 // Browser globals inside page.evaluate callbacks.
 /* global requestAnimationFrame, dragWindow */
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -876,7 +877,7 @@ export async function observeHeldPresetThenReset(url, chromium, folder) {
     hold = await holdRequests(page, tuple);
     await page.keyboard.press("2");
     await hold.admitted;
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await settleHeld(page, EXPECTED[3]);
     hold.release();
     const terminals = await hold.receipts();
@@ -1133,7 +1134,7 @@ export async function observeLinkedRegionDropsLabel(url, chromium, folder) {
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
     await settled(page);
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     await page.locator("#series-list button", { hasText: "#1" }).dragTo(page.locator('.cell[data-cell="1"]'));
     await page.locator('.cell[data-cell="1"]').click();
@@ -1142,7 +1143,7 @@ export async function observeLinkedRegionDropsLabel(url, chromium, folder) {
     await page.waitForFunction(() => currentImage(viewports[1])?.file.name === "ct-1.dcm" && !viewports[1].mainBusy);
     await page.locator('.cell[data-cell="0"]').click();
     await settleHeld(page, EXPECTED[3]);
-    await page.locator("#link").click();
+    await viewerAction(page.locator("#link"), "click");
     await page.locator("#link-window").click();
     await page.keyboard.press("Escape");
     const linked = await page.locator("#link-window").getAttribute("aria-checked");
@@ -1151,7 +1152,7 @@ export async function observeLinkedRegionDropsLabel(url, chromium, folder) {
     const requests = [], replies = [];
     page.on("request", request => { if (heldRequestMatches(request, tuple)) requests.push(request); });
     page.on("response", response => { if (requests.includes(response.request())) replies.push({ status: response.status(), headers: response.request().headers() }); });
-    await page.locator("#tool-wlregion").click();
+    await viewerAction(page.locator("#tool-wlregion"), "click");
     await dragImage(page, [8, 8], [24, 24]);
     await page.waitForFunction(() => viewports.slice(0, 2).every(vp => vp.overrideWindow?.center === -380 && vp.overrideWindow?.width === 840 && !vp.mainBusy));
     await settled(page);
@@ -1195,7 +1196,7 @@ export async function observeRegionGestureOwnership(url, chromium, folder, publi
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
     await settled(page);
-    await page.locator("#tool-wlregion").click();
+    await viewerAction(page.locator("#tool-wlregion"), "click");
     if (!(await page.evaluate(async () => Boolean(await loadLibrary())))) throw new Error("gesture control requires the real library");
     // Track completion of the actual function, rather than guessing how many
     // promise turns precede a forbidden request. No implementation is replaced.
@@ -1283,7 +1284,7 @@ export async function observeUndrawableRegion(url, chromium, folder) {
     await settled(page);
     await page.keyboard.press("ArrowDown");
     await page.waitForFunction(() => currentImage(activeViewport())?.file.name === "ct-1.dcm" && !activeViewport().dom.fault.hidden);
-    await page.locator("#tool-wlregion").click();
+    await viewerAction(page.locator("#tool-wlregion"), "click");
     const before = await page.evaluate(() => {
       const vp = activeViewport(), image = currentImage(vp);
       return { file: image.file.name, monochrome: image.info.monochrome, colour: image.info.colour,
@@ -1452,7 +1453,7 @@ export async function cellTuple(page, cell, extra = {}) {
 
 /** Two cells on ct-0 and ct-1 with the window link on. */
 async function openLinkedPair(page) {
-  await page.locator("#layout").click();
+  await viewerAction(page.locator("#layout"), "click");
   await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
   await page.locator("#series-list button", { hasText: "#1" }).dragTo(page.locator('.cell[data-cell="1"]'));
   await page.locator('.cell[data-cell="1"]').click();
@@ -1461,7 +1462,7 @@ async function openLinkedPair(page) {
   await page.waitForFunction(() => currentImage(viewports[1])?.file.name === "ct-1.dcm" && !viewports[1].mainBusy);
   await page.locator('.cell[data-cell="0"]').click();
   await settleHeld(page, EXPECTED[3]);
-  await page.locator("#link").click();
+  await viewerAction(page.locator("#link"), "click");
   await page.locator("#link-window").click();
   await page.keyboard.press("Escape");
   const linked = await page.locator("#link-window").getAttribute("aria-checked");
@@ -1558,7 +1559,7 @@ export async function observeHeldResetThenPreset(url, chromium, folder) {
     await page.evaluate(() => dropCache());
     const tuple = await cellTuple(page, 0, { preset: "", plain: true, windowIndex: "" });
     hold = await holdRequests(page, tuple);
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await hold.admitted;
     if (hold.entries.length !== 1) throw new Error(`the hold caught ${hold.entries.length} requests, wanted the one header-less reset trial`);
     await page.keyboard.press("2");
@@ -1578,7 +1579,7 @@ export async function observeHeldResetThenPreset(url, chromium, folder) {
       await route.continue();
     };
     await page.route("**/preview", abortRoute);
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     // The pointer rests on the Reset button after the click, and the
     // button's hover sentence outranks the refusal notice in showSentence
     // (hoverSentence first, then windowNotice). The page keeps both
@@ -2227,7 +2228,7 @@ export async function observeHeldChoiceAcrossSlice(url, chromium, folder, receip
     // 575 (D2).
     await page.keyboard.press("ArrowUp");
     await settled(page);
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await settleHeld(page, EXPECTED[3]);
     await settled(page);
     await receipt?.reach(page);
@@ -2514,7 +2515,7 @@ export async function observeKindTransitions(url, chromium, folder) {
     await page.keyboard.press("ArrowUp");
     await page.waitForFunction(() => !activeViewport().dom.fault.hidden, null, { timeout: 8000 });
     const beforeReset = await state(0);
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await settled(page);
     const afterReset = await state(0);
     return { colourOrigin, colourStart, undrawable1, colourEnd, colourBack,

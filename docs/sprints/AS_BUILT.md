@@ -9876,3 +9876,35 @@ and 131,072 cache bytes with 7 device pixels of peak transient overlay skew.
 show the option. The migration guide explains the installed path and
 the relationship between raster resolution and mask coordinates.
 **Deviations from the design plan.** None.
+
+## F-331, Folder viewer ribbon and sidebar, completed 2026-12-19
+
+**What was built.** The folder viewer has Navigate, Playback, Image,
+Compare and Inspect ribbon tabs. View, Annotations and Segmentation
+appear in the sidebar. Tool buttons retain their original command
+handlers and eligibility. The frame rail stays below the image.
+Pointer and keyboard interactions expose each group and keep focus on
+a visible control when a menu or sidebar closes. The DICOMweb source
+uses the Series column and leaves the comparison canvases clear.
+
+**HLD sections implemented.** Sections 24 and 26 govern the existing
+worker boundary and render loop.
+**Deviations.** None.
+**Crates / packages modified.** Folder viewer and its browser checks,
+with the benchmark drivers updated to use the visible controls.
+**Tests added.** Browser checks exercise visible ribbon and sidebar
+controls, keyboard focus, stable viewport geometry and uninterrupted
+cine while changing tabs. The existing browser cases enter control
+groups through the ribbon and sidebar.
+**Fixture provenance.** Existing linked-geometry browser fixtures cite
+PS3.3 C.7.4.1.1.1, C.7.6.2.1.1 and 10.7.1.3. No pixel arithmetic.
+**Verification.** Independent pass 20 reported no defects, smells or
+nitpicks. See the feature receipt and equipped viewer gate for execution.
+**Corpus.** See the feature receipt and sprint comparison.
+**Tier coverage.** The same toolbar and sidebar run on tiers A, B and C.
+The existing viewer determines command availability for each tier.
+**LLD updated.** Feature availability describes how the standing
+browser cases open and exercise controls.
+**User-facing documentation.** README and the folder viewer Use and
+More pages explain the control locations and keyboard navigation.
+**Deviations from the design plan.** None.

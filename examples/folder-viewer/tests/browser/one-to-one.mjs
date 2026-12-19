@@ -69,6 +69,7 @@
 // clipped by the cell, so the coverage and panned edge rows crop the opaque
 // box's visible part, inset one device pixel from the cell edges.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -611,7 +612,7 @@ export async function observeOrigins(url, chromium, folder) {
       await openFolder(page, url, folder);
       await fractionalCell(page, 128);
       await page.keyboard.press("\\");
-      await page.click("#toggle-corners");
+      await viewerAction(page.locator("#toggle-corners"), "click");
       await page.mouse.move(2, 2);
       readings.push({ name: "origin dpr 1 odd cell", fixture: "p", ...await view(page), crop: await capturePixels(page, 128, 96) });
     });
@@ -621,7 +622,7 @@ export async function observeOrigins(url, chromium, folder) {
         await showSeries(page, "#2", SHAPE.b);
         await fractionalCell(page, 129);
         await page.keyboard.press("\\");
-        await page.click("#toggle-corners");
+        await viewerAction(page.locator("#toggle-corners"), "click");
         await page.mouse.move(2, 2);
         readings.push({ name: `origin dpr ${ratio} fixture B`, fixture: "b", ...await view(page), crop: await capturePixels(page, 129, 65) });
       });
@@ -688,7 +689,7 @@ async function nativePaint(page, mode, after = 0) {
 async function observeSquarePixelAction(browser, url, folder) {
   return withPage(browser, 2, async page => {
     await openFolder(page, url, folder);
-    await page.click("#toggle-corners");
+    await viewerAction(page.locator("#toggle-corners"), "click");
     const before = await nativePaint(page, "fit");
     const control = await observeImagesControl(page, url, page, oneToOneControl);
     await page.getByRole("button", { name: "One to one", exact: true }).and(page.locator(oneToOneControl)).click();
@@ -725,7 +726,7 @@ export async function observePixels(url, chromium, folder, recordSquarePixels) {
             await showSeries(page, "#2", SHAPE.b);
           }
           await page.keyboard.press("\\");
-          await page.click("#toggle-corners");
+          await viewerAction(page.locator("#toggle-corners"), "click");
           await page.mouse.move(2, 2);
           const fixture = key === "b" ? FIXTURES.b : FIXTURES.p;
           readings.push({
@@ -739,7 +740,7 @@ export async function observePixels(url, chromium, folder, recordSquarePixels) {
       await openFolder(page, url, folder);
       await showSeries(page, "#2", SHAPE.b);
       await page.keyboard.press("\\");
-      await page.click("#toggle-corners");
+      await viewerAction(page.locator("#toggle-corners"), "click");
       await page.keyboard.press("p");
       const box = await page.locator('.cell[data-cell="0"] canvas.view').boundingBox();
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -975,7 +976,7 @@ export async function observeCoverage(url, chromium, folder) {
         await showSeries(page, "#6", SHAPE.e);
         await floorMissCell(page, "either");
         await page.keyboard.press("\\");
-        await page.click("#toggle-corners");
+        await viewerAction(page.locator("#toggle-corners"), "click");
         await page.mouse.move(2, 2);
         readings.push({
           name: `coverage dpr ${ratio} fixture E`,
@@ -1107,7 +1108,7 @@ export async function observeMiddleCell(url, chromium, folder) {
   try {
     return await withPage(browser, 2, async (page) => {
       await openFolder(page, url, folder);
-      await page.locator("#layout").click();
+      await viewerAction(page.locator("#layout"), "click");
       await page.locator('#layout-picker [data-columns="3"][data-rows="3"]').click();
       await page.locator("#series-list button", { hasText: "#6" }).first().dragTo(page.locator('.cell[data-cell="4"]'));
       await page.waitForFunction(() => viewports[4].imageWidth === 2048, null, { timeout: 20000 });
@@ -1160,7 +1161,7 @@ export async function observeBottomEdge(url, chromium, folder) {
   try {
     return await withPage(browser, 1.25, async (page) => {
       await openFolder(page, url, folder);
-      await page.locator("#layout").click();
+      await viewerAction(page.locator("#layout"), "click");
       await page.locator('#layout-picker [data-columns="3"][data-rows="3"]').click();
       await page.locator("#series-list button", { hasText: "#1" }).first().dragTo(page.locator('.cell[data-cell="4"]'));
       await page.waitForFunction(() => viewports[4].imageWidth === 128, null, { timeout: 20000 });
@@ -1222,7 +1223,7 @@ export async function observeLabelAndSeries(url, chromium, folder) {
       await page.mouse.up();
       const afterDrag = await view(page);
       await page.keyboard.press("\\");
-      await page.click("#fit");
+      await viewerAction(page.locator("#fit"), "click");
       const afterFitButton = await view(page);
       await page.keyboard.press("\\");
       await page.keyboard.press("0");
@@ -1512,7 +1513,7 @@ export async function observeLink(url, chromium, folder) {
   try {
     return await withPage(browser, 3, async (page) => {
       await openFolder(page, url, folder);
-      await page.locator("#layout").click();
+      await viewerAction(page.locator("#layout"), "click");
       await page.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
       const rows = {
         "#2": 1,
@@ -1538,7 +1539,7 @@ export async function observeLink(url, chromium, folder) {
         const vp = viewports[3];
         return { mode: vp.zoomMode, scale: vp.scale, panX: vp.panX, panY: vp.panY };
       });
-      await page.locator("#link").click();
+      await viewerAction(page.locator("#link"), "click");
       await page.locator("#link-zoom").click();
       await page.keyboard.press("Escape");
       await page.locator('.cell[data-cell="0"]').click();
@@ -1610,7 +1611,7 @@ export async function observeBackingStore(url, chromium, folder) {
       await page.keyboard.press("\\");
       const inMode = await view(page);
       const grey = await page.evaluate(() => Array.from(activeViewport().grey.bytes));
-      await page.click("#fit");
+      await viewerAction(page.locator("#fit"), "click");
       const afterFit = await view(page);
       const backing = await page.evaluate(() => {
         const canvas = activeViewport().dom.canvas;
@@ -1719,8 +1720,8 @@ export async function observeSameSizeRedraw(url, chromium, folder) {
     return await withPage(browser, 2, async (page) => {
       await openFolder(page, url, folder);
       await page.keyboard.press("\\");
-      await page.click("#toggle-corners");
-      await page.click("#invert");
+      await viewerAction(page.locator("#toggle-corners"), "click");
+      await viewerAction(page.locator("#invert"), "click");
       // The new reply has arrived when its first byte, stored 0, is no
       // longer 0. A timeout leaves the byte row to report the failure.
       await page.waitForFunction(() => activeViewport().invert && activeViewport().grey.bytes[0] !== 0, null, { timeout: 20000 })
@@ -1905,7 +1906,7 @@ export async function observeMagnifier(url, chromium, folder) {
       await withPage(browser, 2, async (page) => {
         await openFolder(page, url, folder);
         for (const key of keys) await page.keyboard.press(key);
-        await page.click("#toggle-mag");
+        await viewerAction(page.locator("#toggle-mag"), "click");
         const at = await page.evaluate((point) => imageToClient(activeViewport(), { x: point.x + 0.5, y: point.y + 0.5 }), MAG_POINT);
         await page.mouse.move(at.x - 3, at.y - 3);
         await page.mouse.move(at.x, at.y);

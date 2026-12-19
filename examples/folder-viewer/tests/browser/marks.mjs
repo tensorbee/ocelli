@@ -82,6 +82,7 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it after changed.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -282,11 +283,11 @@ export async function observeMarks(url, chromium, downloads, receipt) {
     await page.goto(url);
     await openSynthetic(page);
     const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok && (await window.fetch("/lib/ocelli-core/generated/document-wasm.js")).ok);
-    await page.locator("#tool-rect").click();
+    await viewerAction(page.locator("#tool-rect"), "click");
     await drag(page, [20, 20], [40, 40]);
     // The left edge, dragged 200 columns to the right.
     await drag(page, [20, 30], [220, 30]);
-    await page.locator("#tool-contour").click();
+    await viewerAction(page.locator("#tool-contour"), "click");
     const [cx0, cy0] = await client(page, 60, 40);
     const [cx1, cy1] = await client(page, 80, 40);
     const [cx2, cy2] = await client(page, 70, 60);
@@ -303,15 +304,15 @@ export async function observeMarks(url, chromium, downloads, receipt) {
     await page.mouse.down();
     await page.mouse.move(fx, fy, { steps: 8 });
     await page.mouse.up();
-    await page.locator("#tool-length").click();
+    await viewerAction(page.locator("#tool-length"), "click");
     await drag(page, [10, 60], [50, 80]);
-    await page.locator("#tool-text").click();
+    await viewerAction(page.locator("#tool-text"), "click");
     const [tx, ty] = await client(page, 30, 80);
     await page.mouse.click(tx, ty);
     await page.locator("#note").waitFor({ state: "visible" });
     await page.keyboard.insertText(TEXT);
     await page.keyboard.press("Enter");
-    await page.locator("#key-image").click();
+    await viewerAction(page.locator("#key-image"), "click");
     const held = await marksOf(page);
     const files = [];
     const saving = [];
@@ -321,7 +322,7 @@ export async function observeMarks(url, chromium, downloads, receipt) {
       saving.push(download.saveAs(path).then(() => path));
     });
     if (receipt) await receipt.reach(page, held);
-    await page.locator("#save-marks").click();
+    await viewerAction(page.locator("#save-marks"), "click");
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").match(/^(Saved|Saving|Nothing)/u));
     const saved = await page.evaluate(() => document.getElementById("status").textContent);
     if (!served) {
@@ -343,11 +344,11 @@ export async function observeMarks(url, chromium, downloads, receipt) {
     flagging.on("download", (download) => { download.cancel().catch(() => {}); });
     await flagging.goto(url);
     await openSynthetic(flagging);
-    await flagging.locator("#key-image").click();
-    await flagging.locator("#save-marks").click();
+    await viewerAction(flagging.locator("#key-image"), "click");
+    await viewerAction(flagging.locator("#save-marks"), "click");
     await flagging.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("Saved "));
-    await flagging.locator("#key-image").click();
-    await flagging.locator("#save-marks").click();
+    await viewerAction(flagging.locator("#key-image"), "click");
+    await viewerAction(flagging.locator("#save-marks"), "click");
     await flagging.waitForFunction(() => !(document.getElementById("status").textContent || "").startsWith("Saved "));
     const unflag = await flagging.evaluate(() => document.getElementById("status").textContent);
     return { served, held, saved, files, loaded, status, keys, unflag };
@@ -382,9 +383,9 @@ export async function observeDeleteAll(url, chromium, scratch) {
     const firstPaths = await saving(first, scratch);
     await first.goto(url);
     await openSynthetic(first);
-    await first.locator("#tool-rect").click();
+    await viewerAction(first.locator("#tool-rect"), "click");
     await drag(first, [20, 20], [40, 40]);
-    await first.locator("#save-marks").click();
+    await viewerAction(first.locator("#save-marks"), "click");
     await statusStarting(first, "Saved 1 mark");
     const [srPath] = await Promise.all(firstPaths);
     const count = (await (await fetch(url + "synthetic")).json()).slices;
@@ -410,8 +411,8 @@ export async function observeDeleteAll(url, chromium, scratch) {
     await second.locator("#folder").setInputFiles(whole);
     const wholeStatus = await statusStarting(second, "Read 1 document: 1 mark");
     await second.waitForFunction(() => document.querySelectorAll("#marks .mark .drop").length > 0);
-    while (await second.locator("#marks .mark .drop").count()) await second.locator("#marks .mark .drop").first().click();
-    await second.locator("#save-marks").click();
+    while (await second.locator("#marks .mark .drop").count()) await viewerAction(second.locator("#marks .mark .drop").first(), "click");
+    await viewerAction(second.locator("#save-marks"), "click");
     await second.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
     const save = await second.evaluate(() => document.getElementById("status").textContent);
     await second.waitForTimeout(500);
@@ -443,7 +444,7 @@ async function savedReport(browser, url, folder, draw) {
   await page.goto(url);
   await openSynthetic(page);
   await draw(page);
-  await page.locator("#save-marks").click();
+  await viewerAction(page.locator("#save-marks"), "click");
   await statusStarting(page, "Saved ");
   const [path] = await Promise.all(paths);
   await page.close();
@@ -453,7 +454,7 @@ async function savedReport(browser, url, folder, draw) {
 /** Remove every mark the current image shows. */
 async function removeShown(page) {
   await page.waitForFunction(() => document.querySelectorAll("#marks .mark .drop").length > 0);
-  while (await page.locator("#marks .mark .drop").count()) await page.locator("#marks .mark .drop").first().click();
+  while (await page.locator("#marks .mark .drop").count()) await viewerAction(page.locator("#marks .mark .drop").first(), "click");
 }
 
 /** Save marks, then wait for the status line and every download it offers. */
@@ -463,7 +464,7 @@ async function saveAll(page, folder) {
     downloads.push(download.saveAs(join(folder, download.suggestedFilename())).then(() => join(folder, download.suggestedFilename())));
   };
   page.on("download", listener);
-  await page.locator("#save-marks").click();
+  await viewerAction(page.locator("#save-marks"), "click");
   await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
   const status = await page.evaluate(() => document.getElementById("status").textContent);
   await page.waitForTimeout(500);
@@ -643,7 +644,7 @@ export async function observeRulings(url, chromium, scratch, p, q) {
     await openSynthetic(replacement);
     await replacement.locator("#marks-file").setInputFiles(p);
     await statusStarting(replacement, "Read 1 document:");
-    await replacement.locator("#tool-rect").click();
+    await viewerAction(replacement.locator("#tool-rect"), "click");
     await drag(replacement, [90, 60], [100, 70]);
     await replacement.locator("#marks-file").setInputFiles(q);
     await replacement.waitForFunction(() => (document.getElementById("status").textContent || "").includes("Read 1 document: 1 mark"));
@@ -696,7 +697,7 @@ export async function observePass9(url, chromium, scratch) {
     const reports = join(scratch, "pass9-reports");
     mkdirSync(reports);
     const t = await savedReport(browser, url, reports, async (page) => {
-      await page.locator("#tool-rect").click();
+      await viewerAction(page.locator("#tool-rect"), "click");
       await drag(page, [20, 20], [40, 40]);
       await toSlice(page, 6, count);
       await drag(page, [60, 20], [90, 40]);
@@ -707,7 +708,7 @@ export async function observePass9(url, chromium, scratch) {
     await open(heldPage, folderA, true);
     await removeShown(heldPage);
     await open(heldPage, folderB, false);
-    await heldPage.locator("#tool-rect").click();
+    await viewerAction(heldPage.locator("#tool-rect"), "click");
     await drag(heldPage, [50, 50], [70, 70]);
     const heldOut = join(scratch, "pass9-held");
     mkdirSync(heldOut);
@@ -764,7 +765,7 @@ export async function observePass9(url, chromium, scratch) {
     // Draw, Save, Save.
     const twicePage = await fresh();
     await openSynthetic(twicePage);
-    await twicePage.locator("#tool-rect").click();
+    await viewerAction(twicePage.locator("#tool-rect"), "click");
     await drag(twicePage, [20, 20], [40, 40]);
     const twiceOut = join(scratch, "pass9-twice");
     mkdirSync(twiceOut);
@@ -789,16 +790,16 @@ export async function observeKept(url, chromium, scratch) {
     const reports = join(scratch, "reports");
     mkdirSync(reports);
     const p = await savedReport(browser, url, reports, async (page) => {
-      await page.locator("#tool-rect").click();
+      await viewerAction(page.locator("#tool-rect"), "click");
       await drag(page, [20, 20], [40, 40]);
       await toSlice(page, 6, count);
-      await page.locator("#tool-length").click();
+      await viewerAction(page.locator("#tool-length"), "click");
       await drag(page, [10, 60], [50, 80]);
     });
     copyFileSync(p, join(scratch, "p.dcm"));
     const w = await savedReport(browser, url, reports, async (page) => {
       await toSlice(page, 6, count);
-      await page.locator("#tool-rect").click();
+      await viewerAction(page.locator("#tool-rect"), "click");
       await drag(page, [60, 20], [90, 40]);
     });
     copyFileSync(w, join(scratch, "w.dcm"));
@@ -828,8 +829,8 @@ export async function observeKept(url, chromium, scratch) {
     const opened = await statusStarting(page, "Read ");
     await toSlice(page, 5, count - 1);
     await page.waitForFunction(() => document.querySelectorAll("#marks .mark .drop").length > 0);
-    while (await page.locator("#marks .mark .drop").count()) await page.locator("#marks .mark .drop").first().click();
-    await page.locator("#save-marks").click();
+    while (await page.locator("#marks .mark .drop").count()) await viewerAction(page.locator("#marks .mark .drop").first(), "click");
+    await viewerAction(page.locator("#save-marks"), "click");
     await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
     const save = await page.evaluate(() => document.getElementById("status").textContent);
     await page.waitForTimeout(500);

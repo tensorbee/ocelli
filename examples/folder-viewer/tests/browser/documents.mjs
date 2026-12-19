@@ -1,5 +1,6 @@
 // F-258. Synthetic local capture through the same Documents action used by readers.
 /* global settledLocalCaptureImage, requestAnimationFrame, remoteCaptureSettled, remoteOwnerAt, remotePairs, settledVolumeCapture, volumeNextId:writable, volumeSend, setLayout, loadSeries */
+import { viewerAction, viewerTool } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
@@ -340,7 +341,7 @@ async function heldDocumentSource(page) {
 
 async function assertMarksAndKeyImage(page, url, input, output, receipts) {
   const marker = "Synthetic capture review point";
-  await page.locator("#tool-text").click();
+  await viewerAction(page.locator("#tool-text"), "click");
   const target = await page.evaluate(() => {
     const point = imageToClient(activeViewport(), { x: 1.5, y: 0.5 });
     return { x: point.x, y: point.y };
@@ -349,14 +350,14 @@ async function assertMarksAndKeyImage(page, url, input, output, receipts) {
   await page.locator("#note").waitFor();
   await page.keyboard.insertText(marker);
   await page.keyboard.press("Enter");
-  await page.locator("#key-image").click();
+  await viewerAction(page.locator("#key-image"), "click");
 
   const sourceBefore = receipts && await heldDocumentSource(page);
   await receipts?.reachDocumentSave(page);
   const [report, keySelection] = await Promise.all([
     page.waitForEvent("download", (event) => event.suggestedFilename().startsWith("ocelli-marks-")),
     page.waitForEvent("download", (event) => event.suggestedFilename().startsWith("ocelli-key-images-")),
-    page.locator("#save-marks").click(),
+    viewerAction(page.locator("#save-marks"), "click"),
   ]);
   await page.getByText("Saved 1 mark and 1 key image in 2 files.", { exact: true }).waitFor();
   const paths = await Promise.all([report, keySelection].map(async (event) => {
@@ -386,7 +387,7 @@ async function assertMarksAndKeyImage(page, url, input, output, receipts) {
   await page.locator("#folder").setInputFiles(input);
   await page.locator("#series-list button").nth(0).click();
   await settledPixels(page, 1, 0, false);
-  await page.locator("#documents summary").click();
+  await viewerAction(page.locator("#documents summary"), "click");
   const mark = page.locator(".cell[data-cell='0']").getByText(marker, { exact: true });
   const key = page.locator("#key-image.active");
   let before;
@@ -398,6 +399,7 @@ async function assertMarksAndKeyImage(page, url, input, output, receipts) {
   const chosen = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Load document", exact: true }).click();
   await (await chosen).setFiles(paths);
+  await viewerTool(page.locator("#key-image"));
   await page.locator("#key-image.active").waitFor();
   await page.locator(".cell[data-cell='0']").getByText(marker, { exact: true }).waitFor();
   if (receipts) {
@@ -434,7 +436,7 @@ async function primary(browser, url, input, output, receipts) {
     await page.locator("#series-list button").nth(0).click();
     await settledPixels(page, 1, 0, false);
     assert.equal(captureRequests.length, 0, "ordinary browsing did not load the raster encoder");
-    await page.locator("#documents summary").click();
+    await viewerAction(page.locator("#documents summary"), "click");
 
     let holdCapture;
     let captureRequested;
@@ -498,6 +500,7 @@ async function primary(browser, url, input, output, receipts) {
 }
 
 async function chooseDocument(page, bytes, observeAction) {
+  await viewerTool(page.locator("#documents summary"));
   await observeAction?.();
   const fileChooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Load document", exact: true }).click();
@@ -524,11 +527,11 @@ async function appliedPresentation(browser, page, url, input, output, receipts) 
   const overlay = page.locator(".presentation-overlay");
   const fit = overlay.locator(".presentation-fit");
   assert.equal(await overlay.count(), 0, "a folder presentation state is not applied without selection");
-  await page.locator("#documents summary").click();
+  await viewerAction(page.locator("#documents summary"), "click");
   const editor = page.locator("#seg-editor");
   const tool = editor.locator("#seg-edit-tool");
-  await editor.locator("summary").click();
-  await tool.selectOption("brush");
+  await viewerAction(editor.locator("summary"), "click");
+  await viewerAction(tool, "selectOption", "brush");
 
   await chooseDocument(page, presentationState({ source: "2.25.99" }));
   await page.getByText(/presentation-state-reference/u).waitFor();
@@ -746,7 +749,7 @@ async function remotePresentationLifecycle(browser, url, input) {
     await page.locator("#folder").setInputFiles(input);
     const base = await settledPixels(page, 7, 0, false);
     assert.deepEqual(base.size, [4, 3]);
-    await page.locator("#documents summary").click();
+    await viewerAction(page.locator("#documents summary"), "click");
     await chooseDocument(page, presentationState());
     const overlay = page.locator(".presentation-overlay");
     const canvas = overlay.locator("canvas");
@@ -860,7 +863,7 @@ async function remoteCaptureBrowser(binary, input, output, receipts) {
         await displayRemoteCaptureSource(page);
         const first = await remoteCapturePixels(page);
         assert.ok(new Set(first.pixels).size > 1, "the remote screen shows nonconstant pixels");
-        await page.locator("#documents summary").click();
+        await viewerAction(page.locator("#documents summary"), "click");
 
         let unlock;
         let requested;
@@ -880,7 +883,7 @@ async function remoteCaptureBrowser(binary, input, output, receipts) {
           assert.ok(box);
           const x = box.x + box.width / 2;
           const y = box.y + box.height / 2;
-          await page.locator("#tool-wl").click();
+          await viewerAction(page.locator("#tool-wl"), "click");
           await page.mouse.move(x, y);
           await page.mouse.down();
           await page.mouse.move(x + 16, y - 7);
@@ -992,7 +995,7 @@ export async function expectVolumeCapture(page, output, expectedInstances, {
   const shown = await shownVolumeRaster(page);
   if (nonconstant) assert.ok(new Set(shown.pixels).size > 1, "the volume raster is nonconstant");
   const target = page.getByRole("button", { name: "Capture rendered image" });
-  if (!(await target.isVisible())) await page.locator("#documents summary").click();
+  if (!(await target.isVisible())) await viewerAction(page.locator("#documents summary"), "click");
   await observeAction?.();
   const requested = page.waitForEvent("download");
   await target.click();

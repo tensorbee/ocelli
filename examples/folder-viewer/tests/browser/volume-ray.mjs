@@ -995,7 +995,8 @@ async function appearancePeerRollback(browser, url, folder) {
   const peer = '.cell[data-cell="1"]';
   const peerCanvas = `${peer} .mpr-plane`;
   try {
-    await page.getByRole("button", { name: "Layout" }).click();
+    await page.locator("#ribbon-tab-compare").click();
+    await page.getByRole("button", { name: "Layout", exact: true }).click();
     await page.getByRole("menuitem", { name: "2 by 1", exact: true }).click();
     await page.locator(peer).click();
     await page.locator("#series-list button", { hasText: "#1" }).first().click();

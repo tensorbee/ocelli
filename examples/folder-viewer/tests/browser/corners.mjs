@@ -27,6 +27,7 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it after window.mjs.
 
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -319,9 +320,9 @@ function corner(page) {
 /** Repaints every viewport through the corner toggle, off and on. */
 async function repaint(page, receipt) {
   const control = receipt && await receipt.reach(page);
-  await page.click("#toggle-corners");
+  await viewerAction(page.locator("#toggle-corners"), "click");
   const hidden = receipt && await captureCornersFrame(page);
-  await page.click("#toggle-corners");
+  await viewerAction(page.locator("#toggle-corners"), "click");
   if (receipt) return { control, hidden, restored: await captureCornersFrame(page) };
 }
 

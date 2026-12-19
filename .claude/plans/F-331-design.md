@@ -79,3 +79,14 @@ browser suites serially. This layout has no Wasm, renderer arithmetic,
 tier-specific output change or render-loop allocation. Tiers A, B and C
 retain their existing viewer capabilities. Update the showcase user
 guide and workflow inventory. The target application is a design reference.
+
+## LLD impact
+
+Update [feature availability](../../docs/lld/feature-availability.md) to
+describe how the standing cases reach the ribbon and sidebar controls
+under the existing capability rules.
+
+## User-facing documentation impact
+
+Update the root README and the folder viewer Use and More pages for
+the new locations and keyboard navigation.

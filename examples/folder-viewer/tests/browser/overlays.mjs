@@ -10,6 +10,7 @@
 // https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.9.2.html
 // https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.11.html
 // Literal bytes below are the approved plan's hand values, not viewer output.
+import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -270,7 +271,7 @@ async function stepFrame(page, spec, floor, expected) {
 }
 
 async function toggleOverlays(page, spec, floor, overlays, expected) {
-  await page.locator("#toggle-overlays").click();
+  await viewerAction(page.locator("#toggle-overlays"), "click");
   await waitOverlayPaint(page, spec, floor, { overlays });
   return assertCanvas(page, spec, expected);
 }
@@ -359,21 +360,21 @@ export async function observeOverlays(url, chromium, fixtures, receipts = null) 
     // the leg asserts both cells. Cell 1 shows the hit case's second file,
     // so a cell that ignored the page-wide toggle keeps the other state's
     // bytes and fails here.
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     floor = await paintCheckpoint(page);
-    await page.locator("#toggle-overlays").click();
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await waitOverlayPaint(page, hit, floor, { overlays: "0", cell: 0 });
     await waitOverlayPaint(page, hit.tile, floor, { overlays: "0", cell: 1 });
     await assertCanvas(page, hit, Array(16).fill(grey(128)), 0);
     await assertCanvas(page, hit.tile, Array(16).fill(grey(128)), 1);
     floor = await paintCheckpoint(page);
-    await page.locator("#toggle-overlays").click();
+    await viewerAction(page.locator("#toggle-overlays"), "click");
     await waitOverlayPaint(page, hit, floor, { overlays: "1", cell: 0 });
     await waitOverlayPaint(page, hit.tile, floor, { overlays: "1", cell: 1 });
     await assertCanvas(page, hit, hit.rgba, 0);
     await assertCanvas(page, hit.tile, hit.tile.rgba, 1);
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="1"][data-rows="1"]').click();
 
     // AC23's local route. The user's invert toggle flips the image bytes
@@ -382,12 +383,12 @@ export async function observeOverlays(url, chromium, fixtures, receipts = null) 
     await openFixture(page, mono1);
     const masked = receipts && await readNamedMaskPaint(page);
     floor = await paintCheckpoint(page);
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     await waitOverlayPaint(page, mono1, floor);
     await assertCanvas(page, mono1, [grey(128), grey(64), grey(128), grey(255)]);
     const inverse = receipts && await readNamedMaskPaint(page, { invert: "1" });
     floor = await paintCheckpoint(page);
-    await page.locator("#invert").click();
+    await viewerAction(page.locator("#invert"), "click");
     await waitOverlayPaint(page, mono1, floor);
     await assertCanvas(page, mono1, mono1.rgba);
     if (receipts) {

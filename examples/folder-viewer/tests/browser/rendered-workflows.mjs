@@ -1,6 +1,7 @@
 // Proposed F-262 browser adapter for the visible private catalogue fields.
 // A rendered row may contain several independently evidenced actions.
 import assert from "node:assert/strict";
+import { viewerTool } from "./viewer-tool.mjs";
 
 export function extractRenderedWorkflows(stagedDocument) {
   const dom = stagedDocument ?? document;
@@ -183,6 +184,7 @@ export async function observeImagesControl(page, viewerUrl, scope, selector) {
   assert.equal(location.pathname, "/", "action is not mounted on Images");
   const control = scope.locator(selector);
   assert.equal(await control.count(), 1, `ambiguous Images control ${selector}`);
+  await viewerTool(control);
   assert.ok(await control.isVisible(), `hidden Images control ${selector}`);
   assert.ok(await control.isEnabled(), `disabled Images control ${selector}`);
   return { selector, visible: true, enabled: true };

@@ -34,6 +34,7 @@
 
 /* global getComputedStyle, mprCell, File */
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { createPreferencesRun } from "./preferences-case-receipts.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import assert from "node:assert/strict";
@@ -849,7 +850,7 @@ async function observeCrossTab(url, browser, folders) {
         // A tool that is none of window-left's three bindings, start
         // included, so a listener that applies a profile binding goes red.
         await a.keyboard.press("l");
-        await a.click("#play");
+        await viewerAction(a.locator("#play"), "click");
         await a.waitForTimeout(500);
         await choosePicker(b, b.locator("#mouse-profile"), "window-left");
         await setRate(b, 25);
@@ -862,6 +863,18 @@ async function observeCrossTab(url, browser, folders) {
           tool: Array.from(document.querySelectorAll('button[id^="tool-"].active')).map((node) => node.id),
           steps: window.__steps,
         }));
+        for (const [control, toggle, hiddenClass] of [
+          [a.locator("#series-list button").first(), "toggle-series", "no-series"],
+          [a.locator("#sidebar-tab-annotations"), "toggle-inspector", "no-inspector"],
+        ]) {
+          await control.focus();
+          await b.locator("#" + toggle).click();
+          await a.waitForFunction(({ toggle, hiddenClass }) =>
+            document.body.classList.contains(hiddenClass) && document.activeElement?.id === toggle,
+          { toggle, hiddenClass });
+          await b.locator("#" + toggle).click();
+          await a.locator("body:not(." + hiddenClass + ")").waitFor();
+        }
         // The positive control: A's own change registers a write.
         await setRate(a, 22);
         const own = await a.evaluate(() => window.__writes);
@@ -1280,7 +1293,7 @@ async function observeStoredDefault(url, browser, folders, receipts) {
     await page.goto(url);
     await openFolder(page, folders.four, "Lung");
     const applied = await sample(page);
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await settle(page, "Window 1");
     const reset = await sample(page);
     // Play first, so the scroll's own prefetch cannot cover the play.
@@ -1340,7 +1353,7 @@ async function observeStoredDefault(url, browser, folders, receipts) {
     await page.addInitScript(PAINT_PROBE);
     await page.goto(url);
     await openFolder(page, folders.two, "Window 1");
-    await page.click("#reset");
+    await viewerAction(page.locator("#reset"), "click");
     await settle(page, "Window 1");
     await page.keyboard.press("ArrowDown");
     await settle(page, "Window 1");
@@ -1838,14 +1851,14 @@ async function observeNoPropagation(url, browser, folders) {
     await plant(page, { "ocelli.prefs": documentJSON({ ...PLAIN_DOC, defaultPreset: "bone" }) });
     await page.goto(url);
     await openFolder(page, folders.trio, "Window 1");
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     await page.waitForTimeout(300);
     await page.locator('.cell[data-cell="1"]').click();
     await page.keyboard.press("2");
     await settle(page, "Lung");
     const reader = await page.evaluate(() => document.querySelectorAll('.cell[data-cell="1"] .overlay.br')[0].textContent.split("\n")[0]);
-    await page.locator("#link").click();
+    await viewerAction(page.locator("#link"), "click");
     await page.locator("#link-window").click();
     await page.keyboard.press("Escape");
     await page.locator('.cell[data-cell="0"]').click();
@@ -1890,7 +1903,7 @@ async function observeNotOffered(url, browser, folders) {
     const fault = await sample(page);
     const strippedRequests = requests.splice(0);
     // A load into another cell leaves the sentence.
-    await page.locator("#layout").click();
+    await viewerAction(page.locator("#layout"), "click");
     await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
     await page.waitForTimeout(300);
     await page.locator('.cell[data-cell="1"]').click();

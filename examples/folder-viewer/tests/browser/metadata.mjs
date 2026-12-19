@@ -97,6 +97,7 @@
 
 /* global displayedImage, headerRows, getComputedStyle, Navigator, HTMLCanvasElement, navigator, closeModal, setLayout, loadSeries, setActive, headerToken, remoteHeaders, remoteRelease, remotePairs, remoteOwner, remoteEpoch */
 
+import { viewerAction } from "./viewer-tool.mjs";
 import { moreSummary } from "./more-summary.mjs";
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
@@ -321,7 +322,7 @@ async function openFolder(browser, url, folder, setup) {
 // the page parsed them from the one `/headers` reply. The click empties
 // `headerRows` before it asks, so the rows read here are this reply's.
 async function openSheet(page) {
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   await page.waitForFunction(() => headerRows.length > 0 && document.querySelectorAll("#header-rows tr[data-kind]").length > 0);
   const rows = await page.evaluate(() => headerRows);
   return { rows, table: await table(page) };
@@ -693,7 +694,7 @@ export async function observeMetadata(url, chromium, folder, read = null) {
       contentType: "text/plain",
       body: LOCAL_REFUSAL,
     })));
-    await refused.page.locator("#headers").click();
+    await viewerAction(refused.page.locator("#headers"), "click");
     const message = () => refused.page.evaluate(() => {
       const shown = Array.from(document.querySelectorAll("#header-rows tr"));
       return shown.length === 1 && !shown[0].dataset.kind ? shown[0].cells[0].textContent : `${shown.length} rows`;
@@ -723,7 +724,7 @@ export async function observeMetadata(url, chromium, folder, read = null) {
     await xy.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
     await xy.waitForFunction(() => displayedImage(activeViewport()));
     const fileX = await xy.evaluate(() => displayedImage(activeViewport()).file.name);
-    await xy.locator("#headers").click();
+    await viewerAction(xy.locator("#headers"), "click");
     await xy.waitForFunction((value) => document.querySelector("#header-rows tr td")?.textContent === value, LOCAL_REFUSAL);
     await xy.evaluate(() => closeModal());
     xyRefuse = false;
@@ -734,7 +735,7 @@ export async function observeMetadata(url, chromium, folder, read = null) {
       return name;
     }, fileX);
     await xy.waitForFunction((name) => displayedImage(activeViewport())?.file.name !== name, fileX);
-    await xy.locator("#headers").click();
+    await viewerAction(xy.locator("#headers"), "click");
     await xy.waitForFunction(() => !document.getElementById("modal").hidden);
     for (let wait = 0; wait < 100 && !xyHeld.length; wait += 1) await xy.waitForTimeout(50);
     if (!xyHeld.length) problems.push("AC7: Y's /headers request was never held");
@@ -1047,7 +1048,7 @@ async function openRemoteSheet(page, key) {
   const before = await posts(page);
   await page.evaluate(() => closeModal());
   if (key) await page.keyboard.press("d");
-  else await page.locator("#headers").click();
+  else await viewerAction(page.locator("#headers"), "click");
   await page.waitForFunction(() => headerRows.length > 0 && document.querySelectorAll("#header-rows tr[data-kind]").length > 0);
   const result = await page.evaluate((from) => ({
     token: headerToken,
@@ -1171,7 +1172,7 @@ async function walkAgain(page, id) {
 // refused wrong-uid, then a plain open paints the rows.
 async function refusalRetry(page) {
   await page.evaluate(() => { closeModal(); window.__meta.rewrite = { field: "instance", value: "2.25.249.9" }; });
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   const refused = await sheetMessage(page, WRONG_UID);
   const retry = await openRemoteSheet(page, false);
   return { refused, rows: retry.rows };
@@ -1265,7 +1266,7 @@ async function observeStagedChecks(page, upstream, session, problems, notes, rec
     const owner = remoteOwner;
     remotePairs.get(owner.spawn).decode.postMessage({ kind: "release", id: 999993, generation: owner.decodeGeneration });
   });
-  await page.locator("#headers").click();
+  await viewerAction(page.locator("#headers"), "click");
   await page.waitForFunction(() => document.getElementById("checks-message").textContent !== "Checking.");
   if ((await checksState(page)).message !== CHECKS_UNAVAILABLE) problems.push("f-260-staged: released stage did not refuse Checks");
 
@@ -1376,7 +1377,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // stale echoed field alone are dropped and paint nothing, then the
     // genuine reply paints.
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 1);
     for (const [field, add] of [["id", 2], ["generation", 1], ["decodeGeneration", 1], ["study"], ["series"], ["instance"]]) {
       await page.evaluate(([name, delta]) => window.__deliver(name, delta), [field, add]);
@@ -1391,7 +1392,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // AC10, a reply for the pending request whose request token alone is
     // wrong is corrupt, and the sheet says so rather than stay empty.
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 2);
     await page.evaluate(() => window.__deliver("requestToken", -1));
     const corrupt = await sheetMessage(page, UNREAD);
@@ -1403,7 +1404,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // AC10, a refusal code named like an inherited property is not a
     // registered code and shows the fallback.
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 3);
     await page.evaluate(() => window.__inject({ kind: "status", ok: false, code: "constructor" }));
     const inherited = await sheetMessage(page, UNREAD);
@@ -1413,12 +1414,12 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // on to local cell 1, whose own reply is held too, paints nothing over
     // the newer sheet, and the local reply then paints.
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 4);
     const localHeld = [];
     await page.route("**/headers", (route) => { localHeld.push(route); });
     await page.evaluate(() => { closeModal(); setActive(0); });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => !document.getElementById("modal").hidden);
     await page.waitForTimeout(100);
     await page.evaluate(() => window.__deliver(null));
@@ -1432,10 +1433,10 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
 
     // AC10, a reply for an earlier sheet token is dropped.
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 5);
     await page.evaluate(() => { closeModal(); window.__meta.rewrite = { field: "instance", value: "2.25.249.9" }; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     if ((await sheetMessage(page, WRONG_UID)) !== WRONG_UID) problems.push(`AC10: a different instance reads "${await sheetMessage(page, WRONG_UID)}"`);
     await page.evaluate(() => { const held = window.__meta.held[4]; held.handler({ data: held.data }); });
     await page.waitForTimeout(100);
@@ -1444,7 +1445,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // AC10, every other code shows the fallback: InvalidValue for a decode
     // generation the worker does not hold.
     await page.evaluate(() => { closeModal(); window.__meta.rewrite = { field: "decodeGeneration", add: 7 }; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     const invalid = await sheetMessage(page, UNREAD);
     const invalidCode = await page.evaluate(() => window.__meta.replies.at(-1));
     if (invalid !== UNREAD || invalidCode.code !== "InvalidValue") problems.push(`AC10: code ${invalidCode.code} reads "${invalid}"`);
@@ -1454,10 +1455,10 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // while it is pending, and a valid empty reply shows no earlier
     // sentence. Both opens are of the one staged instance.
     await page.evaluate(() => { closeModal(); window.__meta.rewrite = { field: "instance", value: "2.25.249.9" }; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     if ((await sheetMessage(page, WRONG_UID)) !== WRONG_UID) problems.push("AC10: the first remote sheet was not refused");
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 6);
     const rowCount = () => page.evaluate(() => document.querySelectorAll("#header-rows tr").length);
     const remotePending = await rowCount();
@@ -1476,7 +1477,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
     // render replies are held so the draw stays outstanding, and both runs
     // must show the refusal and then the same rows.
     await page.evaluate(() => { closeModal(); window.__meta.holdRender = true; });
-    await page.click("#invert");
+    await viewerAction(page.locator("#invert"), "click");
     await page.waitForFunction(() => window.__meta.renderHeld.length > 0);
     const drawing = () => page.evaluate(() => [...remotePairs.get(remoteOwner.spawn).pending.values()].some((entry) => entry.worker === "render" && (entry.kind === "commands" || entry.kind === "settle")));
     if (!(await drawing())) problems.push("AC10: no remote draw was in flight for the first refusal and retry run");
@@ -1493,13 +1494,13 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
       if (JSON.stringify(run.rows) !== JSON.stringify(first.rows)) problems.push(`AC10: the retry with a draw ${label} painted other rows`);
     }
     await page.evaluate(() => closeModal());
-    await page.click("#invert");
+    await viewerAction(page.locator("#invert"), "click");
     await page.waitForFunction(() => ![...remotePairs.get(remoteOwner.spawn).pending.values()].some((entry) => entry.worker === "render" && (entry.kind === "commands" || entry.kind === "settle")));
 
     // AC10, release while the request is pending shows the sentence at once,
     // and the late reply never paints.
     await page.evaluate(() => { closeModal(); window.__meta.hold = true; });
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     await page.waitForFunction(() => window.__meta.held.length === 7);
     await page.evaluate(() => remoteRelease());
     const released = await sheetMessage(page, UNREAD);
@@ -1527,14 +1528,14 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
       pair.decode.postMessage({ kind: "release", id: 999999, generation: remoteOwner.decodeGeneration });
     });
     await page.waitForTimeout(200);
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     const unstaged = await sheetMessage(page, NOT_STAGED);
     if (unstaged !== NOT_STAGED) problems.push(`AC10: an unstaged worker reads "${unstaged}"`);
     await showLocal(page);
 
     // AC10, not-image over a staged remote waveform.
     await displayRemote(page, REMOTE_WAVE, SHOWN_WAVE);
-    await page.locator("#headers").click();
+    await viewerAction(page.locator("#headers"), "click");
     const wave = await sheetMessage(page, NOT_IMAGE);
     if (wave !== NOT_IMAGE) problems.push(`AC10: a remote waveform reads "${wave}"`);
     if ((await checksState(page)).message !== CHECKS_WAVEFORM) problems.push("F-260: the remote waveform lost its named Checks refusal");
@@ -1587,7 +1588,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
       const beforeTrap = gets();
       await displayRemote(tp, REMOTE_IMAGE);
       const firstSpawn = await tp.evaluate(() => remoteOwner.spawn);
-      await tp.locator("#headers").click();
+      await viewerAction(tp.locator("#headers"), "click");
       const trapped = await sheetMessage(tp, UNREAD);
       if (trapped !== UNREAD) problems.push(`AC10: a trap while pending reads "${trapped}"`);
       await remoteState(tp, FAILED);
@@ -1625,7 +1626,7 @@ export async function observeRemote(binary, chromium, folder, receipt = null, re
       await showLocal(tp);
       await displayRemote(tp, REMOTE_IMAGE, FAILED).catch(() => problems.push("AC10: the armed stage did not report the trap"));
       const stagePosts = await posts(tp);
-      await tp.locator("#headers").click();
+      await viewerAction(tp.locator("#headers"), "click");
       await tp.waitForTimeout(300);
       if ((await posts(tp)) !== stagePosts) problems.push("AC10: Headers posted after the stage trap");
       await displayRemote(tp, REMOTE_IMAGE);

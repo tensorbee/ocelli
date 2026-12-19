@@ -596,6 +596,7 @@ const STACK_POSITIONS = STACK_Z.map((z) => ({ px: 128.5, py: 254.5 - 2 * z }));
 async function openStackPairPage(browser, server, workload) {
   const page = await openPage(browser, server.url);
   await openFolder(page, workload.dir);
+  await page.locator("#ribbon-tab-compare").click();
   await page.locator("#layout").click();
   await page.locator('#layout-picker [aria-label="1 by 2"]').click();
   const stackKey = await seriesKeyOf(page, CURSOR_STACK_COUNT);
@@ -761,6 +762,7 @@ async function openMprPage(browser, server, workload) {
     volumeKey,
     { timeout: 30000 },
   );
+  await page.locator("#ribbon-tab-compare").click();
   await page.locator("#mpr-preset").click();
   await page.waitForFunction(
     () => [0, 1, 2].every((cell) => viewports[cell].mprFacts && viewports[cell].mprResidency > 0),
