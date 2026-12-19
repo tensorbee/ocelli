@@ -1449,6 +1449,8 @@ struct GpuSlot {
     /// dropped binding, as an atlas growth does, so a later coarse-to-finer
     /// rebind keeps the room the first bind reserved.
     ray_capacity: Option<u32>,
+    /// Speculative cells this row still expects to use.
+    ray_prefetch: Vec<BrickKey>,
     /// Slab value texture, mask and bind groups. Absent until [`RenderGraph::show_slab`].
     slab: Option<SlabBinding>,
     /// The optional RGBA overlay for the exact held orthographic plane.
@@ -2283,9 +2285,29 @@ impl RenderGraph {
     }
 
     fn remove_stamp(&mut self, key: &BrickKey) {
+        self.forget_ray_prefetch(key);
         if let Some(samples) = self.brick_stamps.remove(key) {
             self.recycle_stamp(samples);
         }
+    }
+
+    fn forget_ray_prefetch(&mut self, key: &BrickKey) {
+        for slot in self.gpu.iter_mut().flatten() {
+            slot.ray_prefetch.retain(|candidate| candidate != key);
+        }
+    }
+
+    /// Register this row's interest in a resident speculative cell.
+    /// Returns whether the cell is already resident, even if mandatory.
+    pub fn reuse_ray_prefetch(&mut self, row: ViewportId, key: &BrickKey) -> bool {
+        let index = usize::try_from(row.0).unwrap_or(usize::MAX);
+        if self.residency.is_speculative(key)
+            && let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut)
+            && !slot.ray_prefetch.contains(key)
+        {
+            slot.ray_prefetch.push(*key);
+        }
+        self.residency.is_resident(key)
     }
 
     /// The atlas format of a resident cell, or `None` when `key` is absent.
@@ -2307,12 +2329,17 @@ impl RenderGraph {
     /// Record the accepted bind's reuse and promote the speculative cells it
     /// samples. Called once after `bind_volume_ray` succeeds.
     pub fn note_ray_bind(&mut self, keys: &[BrickKey], hits: u64, misses: u64) {
+        for key in keys {
+            if self.residency.is_speculative(key) {
+                self.forget_ray_prefetch(key);
+            }
+        }
         self.residency.note_bind(keys, hits, misses);
     }
 
     /// How many brick cells `volume` holds, bound by a row or retained.
     pub fn volume_brick_textures(&self, volume: VolumeId) -> usize {
-        self.residency.keys_of_volume(volume).len()
+        self.residency.volume_resident(volume)
     }
 
     /// Release a retired source's unbound bricks, including an upload
@@ -2321,7 +2348,7 @@ impl RenderGraph {
         let mut keys = core::mem::take(&mut self.volume_keys);
         self.residency.keys_of_volume_into(volume, &mut keys);
         for &key in &keys {
-            if self.key_is_bound(&key) {
+            if self.key_is_bound(&key) || self.key_is_prefetched(&key) {
                 continue;
             }
             if self.residency.release(&key) {
@@ -2341,6 +2368,13 @@ impl RenderGraph {
             .any(|ray| ray.keys.contains(key))
     }
 
+    fn key_is_prefetched(&self, key: &BrickKey) -> bool {
+        self.gpu
+            .iter()
+            .flatten()
+            .any(|slot| slot.ray_prefetch.contains(key))
+    }
+
     /// Evict one unpinned cell of `format` that no row binds, reclaiming
     /// only the one slot a mandatory admission needs. Speculative cells
     /// sort first, then least-recently-used, then `BrickKey`.
@@ -2356,25 +2390,35 @@ impl RenderGraph {
         true
     }
 
-    /// Release every speculative prefetch cell of `volume` after queue
-    /// safety. A direction reversal calls this before the next mandatory
-    /// admission, so the stale lookahead consumes no budget.
-    pub fn release_speculative_volume(&mut self, volume: VolumeId) -> usize {
-        let keys: Vec<BrickKey> = self
-            .residency
-            .keys_of_volume(volume)
-            .into_iter()
-            .filter(|key| self.residency.is_speculative(key))
-            .collect();
+    /// Release a row's speculative demand after queue safety. Retain cells
+    /// another row still expects to use, and reuse the row's key buffer.
+    pub fn release_ray_prefetch(&mut self, row: ViewportId) -> usize {
+        let index = usize::try_from(row.0).unwrap_or(usize::MAX);
+        let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) else {
+            return 0;
+        };
+        if slot.ray_prefetch.is_empty() {
+            return 0;
+        }
+        let mut keys = core::mem::take(&mut slot.ray_prefetch);
         let mut released = 0;
-        for key in keys {
-            if self.residency.pinned(&key) == 0 && self.residency.release(&key) {
+        for key in keys.drain(..) {
+            if self.residency.is_speculative(&key)
+                && !self.key_is_prefetched(&key)
+                && self.residency.pinned(&key) == 0
+                && self.residency.release(&key)
+            {
                 self.remove_stamp(&key);
                 self.brick_extents.remove(&key);
                 released += 1;
             }
         }
-        self.residency.settle();
+        if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
+            slot.ray_prefetch = keys;
+        }
+        if released != 0 {
+            self.residency.settle();
+        }
         released
     }
 
@@ -2398,7 +2442,7 @@ impl RenderGraph {
         if !bound {
             self.release_unused_volume_ray_bricks(volume);
             self.residency.settle();
-            return held;
+            return held.saturating_sub(self.residency.volume_resident(volume));
         }
         // A retiring cell is already out of `committed`, so settle will
         // make it reusable. Reclaim exactly one cell only when the bank is
@@ -2868,6 +2912,7 @@ impl RenderGraph {
                 // No adapter is available to a caller-view registration, so
                 // the table uses the preferred stored format.
                 STORED_FORMAT,
+                matches!(pass, Pass::VolumeRaycast(_)),
             )
             .map_err(|_| GraphError::RouteInvalid)?;
         let id = self.registry.register(pass, route)?;
@@ -2948,6 +2993,7 @@ impl RenderGraph {
                 // The table, real or stand-in, uses the format the
                 // adapter's own selection chose.
                 format,
+                matches!(pass, Pass::VolumeRaycast(_)),
             )
             .map_err(|_| UploadError::RouteInvalid)?;
         let id = self
@@ -2990,6 +3036,7 @@ impl RenderGraph {
         colour: Option<HeldColour>,
         route: StoredRoute,
         table_format: wgpu::TextureFormat,
+        is_ray: bool,
     ) -> Result<GpuSlot, RouteError> {
         let (voi, camera, dpr, mode) = uniforms;
         let effective = match route {
@@ -3097,6 +3144,13 @@ impl RenderGraph {
             stored,
             ray: None,
             ray_capacity: None,
+            // A row can never hold more speculative keys than the graph can
+            // admit cells in its smallest format.
+            ray_prefetch: if is_ray {
+                Vec::with_capacity(self.ray_budget / AtlasFormat::U16.cell_bytes())
+            } else {
+                Vec::new()
+            },
             slab: None,
             ortho_overlay: None,
             labelmap: None,
@@ -3142,6 +3196,7 @@ impl RenderGraph {
             return Err(GraphError::UnknownViewport);
         }
         self.clear_fusion_viewport(id);
+        self.release_ray_prefetch(id);
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if let Some(volume_surface) = &mut self.volume_surface {
             volume_surface.remove_row(id);
@@ -3487,7 +3542,7 @@ impl RenderGraph {
         target: wgpu::TextureView,
         source: wgpu::TextureView,
     ) -> Result<(), GraphError> {
-        let (voi, camera, dpr, interpolation, colour, route) = {
+        let (voi, camera, dpr, interpolation, colour, route, is_ray) = {
             let state = self
                 .registry
                 .states
@@ -3504,6 +3559,7 @@ impl RenderGraph {
                 state.interpolation,
                 state.colour.clone(),
                 state.route,
+                matches!(state.pass, Pass::VolumeRaycast(_)),
             )
         };
         if let Some(state) = self.registry.state_mut(id) {
@@ -3534,6 +3590,7 @@ impl RenderGraph {
                 // No adapter is available to a caller-view rebind, so the
                 // table uses the preferred stored format.
                 STORED_FORMAT,
+                is_ray,
             )
             .map_err(|_| GraphError::RouteInvalid)?;
         if let Some(held) = self
@@ -3573,7 +3630,7 @@ impl RenderGraph {
         id: ViewportId,
         target: wgpu::TextureView,
     ) -> Result<(), UploadError> {
-        let (upload, voi, camera, dpr, interpolation, format, colour, route, table_format) = {
+        let (upload, voi, camera, dpr, interpolation, format, colour, route, table_format, is_ray) = {
             let state = self
                 .registry
                 .states
@@ -3592,6 +3649,7 @@ impl RenderGraph {
                 state.colour.clone(),
                 state.route,
                 state.table_format,
+                matches!(state.pass, Pass::VolumeRaycast(_)),
             )
         };
         let features = adapter.wgpu_adapter().get_texture_format_features(format);
@@ -3645,6 +3703,7 @@ impl RenderGraph {
                 // remembered stored format for a pre-applied one, whose
                 // stand-in follows the same selection.
                 table_format.unwrap_or(format),
+                is_ray,
             )
             .map_err(|_| UploadError::RouteInvalid)?;
         if let Some(held) = self
@@ -4587,6 +4646,9 @@ impl RenderGraph {
         // place, so a bound row reads them without another bind. Only a miss
         // admits a fresh cell.
         if let Some(index) = self.residency.replace(&key, format, speculative) {
+            if !speculative {
+                self.forget_ray_prefetch(&key);
+            }
             let extent = plan.extent();
             let bytes_per_row = plan.bytes_per_row();
             let Some(bank) = self.atlas_banks.get(&format) else {
@@ -4609,6 +4671,7 @@ impl RenderGraph {
             // the old cell, and admit a fresh one below.
             self.drop_ray_bound_to(key);
             let _ = self.residency.release(&key);
+            self.forget_ray_prefetch(&key);
         }
         let trial = match self.residency.begin(
             format,

@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 
 import dcmjs from "dcmjs";
@@ -173,6 +174,50 @@ describe("Secondary Capture", () => {
     structuredClone(view.buffer, { transfer: [view.buffer] });
     expect(readSecondaryCapture(view)).toBeNull();
     expect(readSecondaryCapture(-1 as unknown as ArrayBuffer)).toBeNull();
+  });
+
+  it("reads exact Part 10 bytes from a buffer or offset view in another realm", () => {
+    const bytes = writeSecondaryCapture(request);
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const foreign = runInNewContext(
+      `const padded = new Uint8Array(bytes.length + 4);
+       padded.fill(255);
+       padded.set(bytes, 2);
+       ({ buffer: Uint8Array.from(bytes).buffer, view: padded.subarray(2, -2) });`,
+      { bytes },
+    ) as { buffer: ArrayBuffer; view: Uint8Array };
+    expect(foreign.buffer).not.toBeInstanceOf(ArrayBuffer);
+    expect(foreign.view).not.toBeInstanceOf(Uint8Array);
+    for (const input of [foreign.buffer, foreign.view]) {
+      expect(readSecondaryCapture(input)).toEqual({
+        columns: request.columns,
+        rows: request.rows,
+        pixels: request.pixels,
+      });
+    }
+  });
+
+  it("reads the intrinsic byte interval of a decorated Uint8Array", () => {
+    const bytes = writeSecondaryCapture(request);
+    if (bytes === null) {
+      throw new Error("expected bytes");
+    }
+    const padded = new Uint8Array(bytes.length + 4).fill(255);
+    padded.set(bytes, 2);
+    const view = padded.subarray(2, -2);
+    Object.defineProperties(view, {
+      buffer: { value: new ArrayBuffer(0) },
+      byteOffset: { value: 0 },
+      byteLength: { value: 0 },
+      length: { value: 0 },
+    });
+    expect(readSecondaryCapture(view)).toEqual({
+      columns: request.columns,
+      rows: request.rows,
+      pixels: request.pixels,
+    });
   });
 
   it("returns nothing for missing or non-Uint8 pixels instead of throwing", () => {

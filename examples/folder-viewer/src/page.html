@@ -1297,7 +1297,7 @@
       </label>
       <span class="mpr-slab-readout" hidden></span>
       <label class="mpr-ray-depth-field" hidden>Depth
-        <input class="mpr-ray-depth" type="range" min="0" max="1" step="0.01" value="0.5" aria-label="3D depth position">
+        <input class="mpr-ray-depth" data-ray-depth type="range" min="0" max="1" step="0.01" value="0.5" aria-label="3D depth position">
         <span class="mpr-ray-depth-readout" role="status"></span>
       </label>
       <button class="mpr-ray-reset" type="button" hidden>Reset view</button>
@@ -16935,10 +16935,11 @@ function typingTarget(event) {
   // one fell through to the shortcuts: the digits chose window rows, an
   // arrow stepped the still index, "-" zoomed and Backspace deleted a
   // selected mark while the reader edited the angle.
-  // A range control owns its own arrows, Home and End. The Depth slider is
-  // a range input, so the window shortcuts must not prevent its default.
-  return type === "text" || type === "search" || type === "number" || type === "range" ||
-    Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position"));
+  // The Depth slider owns its arrows, Home and End. Keep this explicit
+  // so other range inputs retain their existing shortcut behavior.
+  return type === "text" || type === "search" || type === "number" ||
+    Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position") ||
+      node.hasAttribute?.("data-ray-depth"));
 }
 
 function togglePlay() {

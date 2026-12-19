@@ -72,11 +72,17 @@ describe("document codec loader", () => {
       boundedDocumentBytes,
       unpackCapture,
     } = await import("./document-codec.js");
-    const accepted = new Uint8Array(1);
-    expect(boundedDocumentBytes(accepted)).toBe(accepted);
+    const accepted = new Uint8Array(5).subarray(1, 3);
+    const bounded = boundedDocumentBytes(accepted);
+    expect(bounded?.buffer).toBe(accepted.buffer);
+    expect(bounded?.byteOffset).toBe(1);
+    expect(bounded?.byteLength).toBe(2);
     expect(DOCUMENT_BASIC_PIXELS_MAX).toBe(64 * 1024 * 1024);
     expect(DOCUMENT_INPUT_MAX_BYTES).toBe(64 * 1024 * 1024 + 2 * 1024 * 1024);
-    expect(boundedDocumentBytes(new Uint8Array(DOCUMENT_INPUT_MAX_BYTES + 1))).toBeNull();
+    const oversized = new Uint8Array(DOCUMENT_INPUT_MAX_BYTES + 1);
+    expect(boundedDocumentBytes(oversized)).toBeNull();
+    Object.defineProperty(oversized, "byteLength", { value: 0 });
+    expect(boundedDocumentBytes(oversized)).toBeNull();
     const packed = new Uint8Array(11);
     const view = new DataView(packed.buffer);
     view.setUint32(0, 2, true);
@@ -109,6 +115,8 @@ describe("document codec loader", () => {
 
     // An empty view over an empty buffer is valid, not detached.
     const empty = new Uint8Array(0);
-    expect(boundedDocumentBytes(empty)).toBe(empty);
+    const bounded = boundedDocumentBytes(empty);
+    expect(bounded?.buffer).toBe(empty.buffer);
+    expect(bounded?.byteLength).toBe(0);
   });
 });

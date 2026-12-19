@@ -497,7 +497,7 @@ viewer. Every Phase 1.5 sprint from S52 moved two sprints later.
 | F-319 | E38.87 | S53 | Run the decode-worker integration suite in gate test with the decode-worker feature enabled, including the gated remote_independent test target | Build | 1w | F-202 | done |
 | F-320 | E38.88 | S53 | Use the registered VIDEO_SOURCE_OPTION_KEYS in loadVideo so the option completeness check guards the same keys the entry point accepts | TS | 1w | F-241 | done |
 | F-321 | E38.89 | S53 | Refuse close-preflight when native video is unavailable and the sprint changed native video code, with a clear reason naming the missing equipped evidence | Build | 1w | F-310 | done |
-| F-311 | E4.16 | S54 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | F-310 | in-progress |
+| F-311 | E4.16 | S54 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | F-310 | pending |
 | F-312 | E4.17 | S54.1 | Windows native video backend for the folder viewer: H.264 and HEVC decoded through Media Foundation behind the same native video ABI the VideoToolbox backend implements, with its own equipped receipts on a Windows host | Rust | 3w | F-310 | pending |
 
 ### M23, Stack cine performance follow-up
@@ -514,7 +514,7 @@ Qualify the packaged stack and target cine after the first npm release milestone
 | F-327 | E19.18 | S53.1 | Prepare and publish the 0.1.1 npm patch with stack playback improvements and resident mask and VOI LUT fixes | Build | 1w | F-308, F-323, F-324, F-325 | done |
 | F-328 | E17.21 | S54.2 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | F-307, F-325 | pending |
 | F-329 | E19.19 | S54 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | F-327, F-330 | pending |
-| F-330 | E19.20 | S54 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | F-327 | in-progress |
+| F-330 | E19.20 | S54 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | F-327 | done |
 
 ### M14, Out-of-core volume streaming
 
@@ -524,8 +524,8 @@ Bounded GPU residency on unbounded data. The first of the three checkable claims
 |------|----------|--------|-------|-------|-----|------------|--------|
 | F-119 | E30.1 | S46 | Brick decomposition and multiscale pyramid generation | Rust | 10w | F-058 | done |
 | F-120 | E30.2 | S51 | Frustum and LOD chunk selection | Rust | 8w | F-119, F-276 | done |
-| F-121 | E30.3 | S54 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | F-120 | in-progress |
-| F-122 | E30.4 | S54 | Residency budget, prefetch and eviction policy | Rust | 8w | F-120 | in-progress |
+| F-121 | E30.3 | S54 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | F-120 | done |
+| F-122 | E30.4 | S54 | Residency budget, prefetch and eviction policy | Rust | 8w | F-120 | done |
 | F-123 | E30.5 | S55 | Chunk-cost indicator surface | Rust | 3w | F-122 | pending |
 | F-124 | E30.6 | S55 | 4D and time-series as a first-class chunked axis | Rust | 12w | F-122 | pending |
 | F-222 | E30.7 | S46 | Pyramid means skip non-finite F32 samples: a coarser level averages only the finite samples of its box by their overlap weight, a box with no finite sample stays NaN, and negative zero is written as positive zero | Rust | 1w | F-119 | done |

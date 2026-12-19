@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { verifyNativeVideoScrubber } from "./video.mjs";
+import { workflowAssetRoutes } from "./workflow-product.mjs";
 
 export const nativeVideoProfile = "equipped-native";
 // F-310. An equipped host whose viewer has no native video backend runs
@@ -46,11 +47,9 @@ export function normalizeNativeVideo({ before, after, direct, reportBytes, asset
   for (const digest of [binarySha256, servedAssetsSha256, acquisition.scriptSha256, acquisition.corpusManifest])
     assert.match(digest, sha);
   const sorted = sortAssets(assets);
-  assert.equal(sorted.length, 37, "native Scrubber requires the exact common 37-route product");
-  assert(sorted.every(([route, digest]) => route.startsWith("/") && sha.test(digest)));
-  for (const route of ["/", "/more", "/use", "/lib/ocelli-core/video.worker.js",
-    "/lib/ocelli-video/ocelli_wasm.js", "/lib/ocelli-video/ocelli_wasm_bg.wasm"])
-    assert.match(assets[route], sha, "missing equipped product route " + route);
+  assert.deepEqual(sorted.map(([route]) => route), workflowAssetRoutes(nativeVideoProfile),
+    "native Scrubber requires the exact equipped product routes");
+  assert(sorted.every(([, digest]) => sha.test(digest)));
   const identity = { schema: "f262-named-product-v1", tree, binarySha256, servedAssetsSha256 };
   assert.deepEqual(productIdentity, identity);
   assert.equal(hash(JSON.stringify(sorted)), servedAssetsSha256, "common asset digest differs from its routes");

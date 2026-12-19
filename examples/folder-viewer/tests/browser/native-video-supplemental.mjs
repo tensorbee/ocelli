@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global seriesList */
 // Supplemental 192 by 192 HEVC product demonstration.
 //
 // The four approved corpus clips are unchanged. This script exists because

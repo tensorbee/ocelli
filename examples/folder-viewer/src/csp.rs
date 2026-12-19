@@ -80,12 +80,11 @@ pub(crate) fn configured_main_policy(page: &str, origins: &[String], allow_wasm:
 /// `/decode-worker.js` and `/volume-worker.js`, served on those three
 /// responses only.
 ///
-/// `'wasm-unsafe-eval'` is needed by the worker response alone, per F-228's
+/// The worker response needs its own `'wasm-unsafe-eval'`, per F-228's
 /// measured evidence in `examples/viewer-react/csp-probe.mjs` that the
 /// worker's wasm compile obeys the worker response's policy, not the page's.
-/// The main page policy keeps no `'wasm-unsafe-eval'` and the page keeps no
-/// `worker-src` beyond `script-src`'s fallback. The page's own policy and its
-/// hashes are unchanged.
+/// The image page's separate permission, added in F-330, covers its
+/// synchronous document codec. Help pages keep their strict policy.
 pub(crate) fn worker_policy() -> &'static str {
     "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
 }

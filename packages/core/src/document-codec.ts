@@ -47,6 +47,13 @@ export const DOCUMENT_BASIC_PIXELS_MAX = 64 * 1024 * 1024;
  */
 export const DOCUMENT_INPUT_MAX_BYTES = 64 * 1024 * 1024 + 2 * 1024 * 1024;
 
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)?.get;
+const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer")?.get;
+const typedArrayOffset = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteOffset")?.get;
+const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")?.get;
+const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+
 /**
  * The exact view that crosses to Wasm, or `null` when it cannot.
  *
@@ -54,23 +61,33 @@ export const DOCUMENT_INPUT_MAX_BYTES = 64 * 1024 * 1024 + 2 * 1024 * 1024;
  * would make `new Uint8Array(...)` allocate a fresh buffer, so it is refused
  * rather than read as a length. A detached `ArrayBuffer` throws when a view
  * is constructed over it, and a detached `Uint8Array` keeps its brand while
- * its buffer is detached, so probing the buffer separates detached from
+ * its buffer is detached, so constructing the exact view separates detached from
  * empty without throwing out of this function. A malformed input returns
  * `null`, never an exception.
  */
 export function boundedDocumentBytes(bytes: Uint8Array | ArrayBuffer): Uint8Array | null {
   try {
-    if (bytes instanceof Uint8Array) {
-      // Throws TypeError on a detached buffer, succeeds on an empty one.
-      new Uint8Array(bytes.buffer);
-      return bytes.byteLength <= DOCUMENT_INPUT_MAX_BYTES ? bytes : null;
+    // The intrinsic accessors recognize buffers from other realms, such as
+    // an iframe, without trusting user-defined toStringTag or array-likes.
+    if (typedArrayTag?.call(bytes) === "Uint8Array") {
+      const length: number | undefined = typedArrayLength?.call(bytes);
+      if (length === undefined || length > DOCUMENT_INPUT_MAX_BYTES) {
+        return null;
+      }
+      const buffer: ArrayBufferLike | undefined = typedArrayBuffer?.call(bytes);
+      const offset: number | undefined = typedArrayOffset?.call(bytes);
+      if (buffer === undefined || offset === undefined) {
+        return null;
+      }
+      // A plain view keeps user-defined properties out of the Wasm adapter.
+      // Construction rejects a detached backing buffer without copying bytes.
+      return new Uint8Array(buffer, offset, length);
     }
-    if (bytes instanceof ArrayBuffer) {
-      // Throws TypeError on a detached buffer.
-      const view = new Uint8Array(bytes);
-      return view.byteLength <= DOCUMENT_INPUT_MAX_BYTES ? view : null;
+    if (arrayBufferLength === undefined || arrayBufferLength.call(bytes) > DOCUMENT_INPUT_MAX_BYTES) {
+      return null;
     }
-    return null;
+    // The accessor refuses non-ArrayBuffers. Construction catches detachment.
+    return new Uint8Array(bytes as ArrayBuffer);
   } catch {
     return null;
   }

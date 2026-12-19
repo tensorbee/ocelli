@@ -31,10 +31,11 @@ CASES = ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
 
 
 def native_record(host: str, available: bool) -> dict:
+    backend = {"darwin": "videotoolbox", "linux": "vaapi"}[host] if available else "none"
     return {
         "schema": "ocelli-native-video-record-v1", "host": host,
-        "expected": "videotoolbox" if available else "none",
-        "backend": "videotoolbox" if available else "none",
+        "expected": backend,
+        "backend": backend,
         "registered": available, "primed": True if available else None,
         "state": "available" if available else "unavailable",
         "reason": None if available else f"no-backend-declared-for-{host}",
@@ -89,17 +90,24 @@ class Ledger(unittest.TestCase):
                 argparse.Namespace(tree=TREE)), 0)
         return out.getvalue().splitlines()[0]
 
-    def test_linux_record_derives_unavailable_and_the_trailer_names_it(self) -> None:
-        self.write(tree_record(TREE, native_record("linux", False)))
+    def test_linux_record_accepts_vaapi(self) -> None:
+        self.write(tree_record(TREE, native_record("linux", True)))
         self.record()
         entry = verify_ledger.entry_for(TREE)
-        self.assertEqual(entry["host"], "linux")
+        self.assertEqual((entry["host"], entry["unavailable"]), ("linux", []))
+
+    def test_win32_record_derives_unavailable_and_the_trailer_names_it(self) -> None:
+        self.host = "win32"
+        self.write(tree_record(TREE, native_record("win32", False)))
+        self.record()
+        entry = verify_ledger.entry_for(TREE)
+        self.assertEqual(entry["host"], "win32")
         self.assertEqual(entry["unavailable"], [{
-            "capability": "native-video", "host": "linux",
-            "reason": "no-backend-declared-for-linux",
+            "capability": "native-video", "host": "win32",
+            "reason": "no-backend-declared-for-win32",
             "invocations": ["video/native-scrubber"], "cases": CASES}])
         self.assertTrue(self.trailer().endswith(
-            f"tree={TREE[:12]} unavailable=native-video@linux"))
+            f"tree={TREE[:12]} unavailable=native-video@win32"))
 
     def test_mac_record_keeps_the_trailer_bytes_of_today(self) -> None:
         self.host = "darwin"
@@ -128,16 +136,16 @@ class Ledger(unittest.TestCase):
                           self.refused(profile))
 
     def test_record_for_another_tree_refuses(self) -> None:
-        self.write(tree_record(OTHER, native_record("linux", False)))
+        self.write(tree_record(OTHER, native_record("linux", True)))
         self.assertIn(f"names tree {OTHER[:12]}, not {TREE[:12]}",
                       self.refused())
 
     def test_malformed_records_refuse(self) -> None:
-        good = native_record("linux", False)
+        good = native_record("linux", True)
         for body in (
             "{not json",
             tree_record(TREE, {**good, "host": "plan9"}),
-            tree_record(TREE, {**good, "reason": None}),
+            tree_record(TREE, {**good, "reason": "no-backend-declared-for-linux"}),
             tree_record(TREE, {**good, "cases": CASES[:3]}),
             tree_record(TREE, {**good, "extra": 1}),
             tree_record(TREE, {**native_record("darwin", True), "profile": "equipped"}),
@@ -151,9 +159,9 @@ class Ledger(unittest.TestCase):
 
 
     def test_a_self_contradictory_available_record_refuses(self) -> None:
-        # Review pass 1, S2. A hand-written Linux record claiming native
-        # video, which `decideNativeVideo` can never produce.
-        forged = {**native_record("linux", False), "state": "available",
+        # A record for a host with no declared backend cannot claim availability.
+        self.host = "win32"
+        forged = {**native_record("win32", False), "state": "available",
                   "reason": None, "profile": "equipped-native",
                   "binarySha256": "x"}
         self.write(tree_record(TREE, forged))
@@ -174,7 +182,7 @@ class Ledger(unittest.TestCase):
         self.write(tree_record(TREE, native_record("darwin", True)))
         self.assertIn("was made on darwin, not on this host linux", self.refused())
         self.host = "darwin"
-        self.write(tree_record(TREE, native_record("linux", False)))
+        self.write(tree_record(TREE, native_record("linux", True)))
         self.assertIn("was made on linux, not on this host darwin", self.refused())
 
 

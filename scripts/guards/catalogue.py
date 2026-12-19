@@ -1658,7 +1658,7 @@ def _native_video_snippet(host: str, line: str, expected: str, accepted: str) ->
 
 def _native_video_linux_table_claims_videotoolbox(box: Sandbox) -> None:
     box.substitute("examples/folder-viewer/tests/browser/native-video-hosts.json",
-                   '"linux": "none"', '"linux": "videotoolbox"')
+                   '"linux": "vaapi"', '"linux": "videotoolbox"')
 
 
 def _native_video_one_direction(box: Sandbox) -> None:
@@ -1720,12 +1720,16 @@ def _capability_record(box: Sandbox, tree: str, named_tree: str, native: dict) -
     box.write(f"target/viewer-browser/capability-{tree}.json", json.dumps(body))
 
 
-def _linux_native_record() -> dict:
+def _native_record_for(host: str) -> dict:
+    backend = {"darwin": "videotoolbox", "linux": "vaapi", "win32": "none"}[host]
+    available = backend != "none"
     return {
-        "schema": "ocelli-native-video-record-v1", "host": "linux",
-        "expected": "none", "backend": "none", "registered": False,
-        "primed": None, "state": "unavailable",
-        "reason": "no-backend-declared-for-linux", "profile": "equipped",
+        "schema": "ocelli-native-video-record-v1", "host": host,
+        "expected": backend, "backend": backend, "registered": available,
+        "primed": True if available else None,
+        "state": "available" if available else "unavailable",
+        "reason": None if available else f"no-backend-declared-for-{host}",
+        "profile": "equipped-native" if available else "equipped",
         "binarySha256": "a" * 64, "invocations": ["video/native-scrubber"],
         "cases": ["video_h264_mp4", "video_h264_ts", "video_hevc_main_mp4",
                   "video_hevc_main_ts"],
@@ -1734,20 +1738,14 @@ def _linux_native_record() -> dict:
 
 def _capability_record_other_tree(box: Sandbox) -> None:
     tree = _capability_tree(box)
-    _capability_record(box, tree, "0" * 40, _linux_native_record())
+    _capability_record(box, tree, "0" * 40, _native_record_for(sys.platform))
 
 
 def _capability_record_other_host(box: Sandbox) -> None:
     """A record consistent with its own host's row, made on another host."""
     tree = _capability_tree(box)
-    if sys.platform == "linux":
-        native = {**_linux_native_record(), "host": "darwin",
-                  "expected": "videotoolbox", "backend": "videotoolbox",
-                  "registered": True, "primed": True, "state": "available",
-                  "reason": None, "profile": "equipped-native"}
-    else:
-        native = _linux_native_record()
-    _capability_record(box, tree, tree, native)
+    other_host = "linux" if sys.platform == "darwin" else "darwin"
+    _capability_record(box, tree, tree, _native_record_for(other_host))
 
 
 def _capability_host_table_broken(box: Sandbox) -> None:
@@ -1760,7 +1758,7 @@ def _capability_host_table_broken(box: Sandbox) -> None:
 
 def _capability_record_unknown_host(box: Sandbox) -> None:
     tree = _capability_tree(box)
-    _capability_record(box, tree, tree, {**_linux_native_record(), "host": "plan9"})
+    _capability_record(box, tree, tree, {**_native_record_for("win32"), "host": "plan9"})
 
 
 def _check_commit_unavailable(value: str) -> str:
@@ -2624,21 +2622,12 @@ def healthy_capability_record(box: Sandbox) -> None:
     A sprint or release record reads it, and `target/` is ignored, so a fresh
     sandbox never has one. `verify_ledger.py` refuses a record made on
     another host, so this is the healthy record of the host the probe runs
-    on: on darwin VideoToolbox available and nothing unavailable, the
-    trailer a sprint record carried before F-310, and on linux native video
-    unavailable by name. Write it after staging, because it is keyed on the
-    staged tree.
+    on. Darwin reports VideoToolbox, Linux reports VA-API, and a host without
+    a declared backend reports its named unavailable state. Write it after
+    staging, because it is keyed on the staged tree.
     """
     tree = _capability_tree(box)
-    if sys.platform == "darwin":
-        native = {**_linux_native_record(), "host": "darwin",
-                  "expected": "videotoolbox", "backend": "videotoolbox",
-                  "registered": True, "primed": True, "state": "available",
-                  "reason": None, "profile": "equipped-native"}
-    else:
-        native = {**_linux_native_record(), "host": sys.platform,
-                  "reason": f"no-backend-declared-for-{sys.platform}"}
-    _capability_record(box, tree, tree, native)
+    _capability_record(box, tree, tree, _native_record_for(sys.platform))
 
 
 def _ledger_record(box: Sandbox, corpus: str) -> None:
@@ -15197,7 +15186,7 @@ GUARDS: tuple[Guard, ...] = (
                   _native_video_linux_table_claims_videotoolbox,
                   script(*_native_video_snippet(
                       "linux", _MAC_CAPABILITY_LINE,
-                      "host linux declares no native video backend, the viewer reports videotoolbox",
+                      "host linux requires the vaapi native video backend, the viewer reports videotoolbox",
                       "native video accepted a Linux viewer claiming VideoToolbox")),
                   "native video accepted a Linux viewer claiming VideoToolbox",
                   level=1,

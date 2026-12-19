@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325, F-121, F-122
+**Last updated:** 2026-12-18
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -452,9 +452,11 @@ the camera forward axis. The worker intersects its view hull with that slab
 and the shader clips the clipped ray interval to the same two patient
 millimetre bounds. A camera change with an accepted position rewrites the
 band in the same 96-byte uniform. The reset view writes the full volume. A
-signed Depth step prepares one adjacent brick-width of lookahead, and a
-direction reversal, orbit, reset or level change releases the stale
-speculative cells before the mandatory admission that follows.
+signed Depth step shifts the band along camera forward until the fastest
+selected-level index component advances one brick edge. A direction
+reversal, orbit, reset or level change drops that row's stale speculative
+keys before mandatory admission. A peer's speculative keys remain eligible
+for reuse under the shared budget.
 
 **Tier C returns `TierCUnavailable`.** `RenderGraph::new`,
 `volume_ray_admission`, `set_opacity`, `set_shade` and `set_clip_planes` refuse CPU before an image exists.

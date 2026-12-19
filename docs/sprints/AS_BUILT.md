@@ -9706,3 +9706,88 @@ the patch and the matching package versions.
 **Notes for future sessions.** Final publication followed verification of
 the exact release commit. The sprint closure uses the post-publication
 ledger tree and its own verification evidence.
+
+## F-121, Adaptive ray sampling and opacity correction, completed 2026-12-19
+
+**What was built.** The volume worker binds the selected resolution and
+transforms the camera into that level's voxel coordinates. Composite rays
+correct opacity against level zero's minimum spacing, including clipped
+segment lengths. Refused rebinds keep the last accepted image.
+
+**HLD sections implemented.** Sections 20, 30 and 30.1.
+**Deviations.** D-07 and D-14 apply.
+**Crates / packages modified.** ocelli-volume, ocelli-render, ocelli-wasm
+and the folder viewer.
+**Tests added.** Level cutoff and rollback cases, GPU opacity and seam
+fixtures, and the release viewer's coarse/fine binding cases.
+**Fixture provenance.** Hand-computed PS3.3 C.7.6.2.1.1 geometry and HLD
+section 30.1 composite chords. The 4 mm and clipped 3 mm rays have
+independently calculated opacities of 15/16 and 7/8.
+**Verification.** Linux feature review pass 2 records the physical ray,
+gradient and browser results. See the final feature receipt and S54 review.
+**Corpus.** See the verification receipt.
+**Tier coverage.** WebGPU and WebGL2 exercise adaptive sampling. Tier C
+refuses the GPU ray and keeps the previous display.
+**LLD updated.** Render graph, volumes and feature availability.
+**User-facing documentation.** Use and More describe the level and opacity
+behavior in the 3D viewer.
+**Deviations from the design plan.** The approved design records exact
+camera clipping and the fixed-axis compatibility behavior.
+
+## F-122, Bounded 3D brick residency and depth prefetch, completed 2026-12-19
+
+**What was built.** The graph accounts for padded 3D atlas cells,
+indirection and reserve bytes under a 256 MiB default. Accepted rows keep
+their pins across a refused trial. Depth moves a band along camera forward,
+prefetches along that axis and drops only the initiating row's stale demand.
+
+**HLD sections implemented.** Sections 20 and 30.
+**Deviations.** D-07 and D-14 apply.
+**Crates / packages modified.** ocelli-cache, ocelli-render, ocelli-volume,
+ocelli-wasm and the folder viewer.
+**Tests added.** Byte limits, overlapping pins, retirement, repeated slot
+reuse, atlas admission, oblique anisotropic prefetch and shared speculative
+cells. The browser suite checks navigation, hit counts, reversal and peers.
+**Fixture provenance.** PS3.3 C.7.6.2.1.1 supplies the physical geometry.
+The oblique counterexample advances x and z by 64 mm along the same
+camera-forward axis despite z spacing being 3 mm.
+**Verification.** Linux review pass 8 records physical A/B camera and
+budget observations. Local cache and focused GPU regressions cover the
+handoff repairs. See the final feature receipt and S54 review.
+**Corpus.** See the verification receipt.
+**Tier coverage.** WebGPU and WebGL2 use the shared budget policy.
+Tier C retains the named 3D unavailable behavior.
+**LLD updated.** Cache, render graph, volumes and feature availability.
+**User-facing documentation.** Use and More describe Depth, reset, resource
+pressure and the current capability scope.
+**Deviations from the design plan.** None.
+
+## F-330, Rust and WebAssembly DICOM document support, completed 2026-12-19
+
+**What was built.** A dedicated embedded document Wasm module provides the
+existing synchronous TID 1500, Key Object and Secondary Capture APIs.
+Older documents still open. The new basic reports carry the required
+root CONTAINER. The packed application no longer installs dcmjs or adm-zip.
+
+**HLD sections implemented.** Sections 14 and 34, D2, D3 and D13.
+**Deviations.** D-42 replaces D10 for the three document families.
+**Crates / packages modified.** ocelli-dicom, ocelli-wasm, @ocelli/core,
+the folder viewer, package and dependency checks.
+**Tests added.** Part 10 document cases, independent legacy reciprocity,
+exact capture channels and padding, generated module startup, export and
+reopen flows, cross-realm inputs and intrinsic typed-array bounds.
+**Fixture provenance.** PS3.16 TID 1500 and TID 2010, PS3.3 A.8,
+C.8.6, C.12.4 and C.17.2, and PS3.10 section 7. Synthetic fixtures
+compare independent document readers and exact packed raster bytes.
+**Verification.** Linux review pass 11 records the independent reader,
+clean packed install and viewer runs. The local focused document suite
+passed 163 cases on the handoff repairs. See the final feature receipt.
+**Corpus.** See the verification receipt.
+**Tier coverage.** The document provider does not require a GPU.
+Rendered capture uses the existing admitted viewport and held raster.
+**LLD updated.** Public API, Key Objects, TypeScript packaging, build
+targets and guards.
+**User-facing documentation.** README and the folder viewer Use and More
+describe the module and document-page policy.
+**Deviations from the design plan.** The approved design documents the
+required CONTAINER difference and the supported legacy deflate behavior.

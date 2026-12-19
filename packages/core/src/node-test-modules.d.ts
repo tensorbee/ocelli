@@ -38,6 +38,10 @@ declare module "node:url" {
   export function pathToFileURL(path: string): URL;
 }
 
+declare module "node:vm" {
+  export function runInNewContext(code: string, context: Record<string, unknown>): unknown;
+}
+
 declare module "node:process" {
   export const execPath: string;
   export const env: Record<string, string | undefined>;

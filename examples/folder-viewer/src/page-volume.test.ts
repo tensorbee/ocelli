@@ -3427,6 +3427,14 @@ describe("F254 settled fusion sources", () => {
     }
   });
 
+  it("gives only the named 3D Depth range its keyboard input", () => {
+    const p = page(["typingTarget"]);
+    const range = { tagName: "INPUT", type: "range" };
+    const depth = { ...range, hasAttribute: (name: string) => name === "data-ray-depth" };
+    expect(p.call("typingTarget", { target: depth })).toBe(true);
+    expect(p.call("typingTarget", { target: range })).toBe(false);
+  });
+
   it("flushes fusion and the companion ordinary plane in the same frame", () => {
     const { p, base, overlay, messages, ordinaryPlane, prepared } = setup();
     p.call("volumeFusionEnter", base, overlay);

@@ -748,6 +748,73 @@ fn the_ray_residency_budget_bounds_motion_and_reentry() {
     assert!(stats.admissions >= 6 && stats.evictions >= 1 && stats.releases >= 3);
 }
 
+/// F-122, AC3. Clearing one row releases its unshared speculation
+/// while a peer can still reuse their shared cell.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn reversing_one_ray_row_keeps_its_peers_speculative_cell() {
+    let session = session();
+    assert!(session.is_some(), "needs an equipped GPU");
+    let Some((adapter, mut ctx)) = session else {
+        return;
+    };
+    let built = RenderGraph::new(&mut ctx, 2, wgpu::TextureFormat::Rgba32Float);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain_at(VoiFunction::Linear);
+    let mut register = || {
+        graph.register(
+            &ctx,
+            target(ctx.device()),
+            source(ctx.device()),
+            Pass::VolumeRaycast(VolumePass {
+                blend: BlendMode::Composite,
+                voi: params(&chain),
+                axis: RayAxis::Slice,
+                from_far: false,
+            }),
+            StoredRoute::Tabled {
+                first: 0,
+                count: 65_536,
+            },
+        )
+    };
+    let first = register();
+    let peer = register();
+    assert!(first.is_ok() && peer.is_ok());
+    let (Ok(first), Ok(peer)) = (first, peer) else {
+        return;
+    };
+    let brick = || brick_of([1, 1, 1], vec![1, 0], BrickSample::U16);
+    for column in 0..3 {
+        assert!(
+            graph
+                .upload_brick(&ctx, &adapter, key_at(1, [column, 0, 0]), brick())
+                .is_ok()
+        );
+    }
+    assert_eq!(graph.settle_volume_ray_bricks(VolumeId(1)), 3);
+
+    let shared = key_at(1, [0, 0, 0]);
+    let exclusive = key_at(1, [1, 0, 0]);
+    for key in [shared, exclusive] {
+        assert!(
+            graph
+                .upload_speculative_brick(&ctx, &adapter, key, brick())
+                .is_ok()
+        );
+        assert!(graph.reuse_ray_prefetch(first, &key));
+    }
+    assert!(graph.reuse_ray_prefetch(peer, &shared));
+    assert_eq!(graph.settle_volume_ray_bricks(VolumeId(1)), 0);
+    assert_eq!(graph.release_ray_prefetch(first), 1);
+    assert!(graph.brick_texture(&exclusive).is_none());
+    assert!(graph.brick_texture(&shared).is_some());
+    assert_eq!(graph.release_ray_prefetch(peer), 1);
+    assert!(graph.brick_texture(&shared).is_none());
+    assert_eq!(graph.ray_residency_stats().speculative_releases, 2);
+}
+
 /// F-122, AC6. A ready brick whose atlas cell was released has no
 /// indirection entry, so the bind refuses by name instead of sampling an
 /// absent cell as a real zero voxel. The same rule runs on tiers A and B

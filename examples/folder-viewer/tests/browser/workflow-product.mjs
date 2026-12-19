@@ -47,6 +47,10 @@ function assetsFor(profile) {
   return paths.sort(([left], [right]) => left.localeCompare(right, "en"));
 }
 
+export function workflowAssetRoutes(profile) {
+  return assetsFor(profile).map(([route]) => route);
+}
+
 export async function bindWorkflowProduct(repo, tree, binary, profile) {
   assert.match(tree, /^[0-9a-f]{40}$/u, "expected an exact staged tree");
   function checkTree() {

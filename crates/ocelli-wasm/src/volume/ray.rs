@@ -17,7 +17,9 @@ use crate::canvas::{
 };
 use crate::surface_state::{MovePlan, SurfaceRow};
 
-use super::lod::{BindingPlan, LodReadout, LodUnavailable, binding_level, plan_binding};
+use super::lod::{
+    BindingPlan, LodReadout, LodUnavailable, binding_level, plan_binding, prefetch_shift,
+};
 use super::ray_appearance::RayAppearance;
 use super::{
     CAPACITY, LutChain, RayScratch, Residency, VolumeRefusal, VolumeWorker, chain_of, glue,
@@ -702,6 +704,9 @@ impl VolumeWorker {
                 Ok(applied)
             }
             Err(refusal) => {
+                if ray.prefetch_candidates != 0 {
+                    release_speculative(ray.viewport);
+                }
                 if let Some(restore) = ray.movement.refusal_restores() {
                     let _ = volume_move_surface_to(ray.viewport, restore);
                 }
@@ -1213,7 +1218,7 @@ fn stage_ray(
     let reversal =
         step != 0 && previous.is_some_and(|held| held.direction != 0 && held.direction != step);
     if invalidated || reversal {
-        release_speculative(viewport, VolumeId(residency.id));
+        release_speculative(viewport);
     }
     if rebound {
         // A failed staging keeps its uploads until the frame's sweep.
@@ -1226,7 +1231,6 @@ fn stage_ray(
                 residency, &camera, level, footprint, depth, step, edge, next, lookahead,
             )?;
             prefetch_candidates = u64::try_from(lookahead.len()).unwrap_or(u64::MAX);
-            upload_prefetch(viewport, residency, level, lookahead, slots, resident);
         }
     }
     let movement = volume_move_surface_to(viewport, SurfaceRow::Ray)?;
@@ -1263,6 +1267,8 @@ fn stage_ray(
         if let Some(held) = previous {
             restore_binding(viewport, residency, held, rebound, footprint, keys, scratch);
         }
+    } else if prefetch_candidates != 0 {
+        upload_prefetch(viewport, residency, level, lookahead, slots, resident);
     }
     prepared
 }
@@ -1292,23 +1298,14 @@ fn prefetch_keys(
         return Ok(());
     };
     let volume = &residency.volume;
-    let (geometry, _, _) = level_geometry(volume, level)?;
-    let forward = camera.patient_axes[2];
-    // F-122. One brick interval along the selected level's own geometry. An
-    // oblique camera moves along each volume axis by the part of the camera
-    // forward that axis carries, so an anisotropic slice spacing shifts the
-    // hull by a slice brick, not by the smallest in-plane spacing.
-    let mut shift = [0.0_f64; 3];
-    let columns = volume.direction.to_cols_array_2d();
-    for (spacing, column) in geometry.spacing.iter().zip(columns) {
-        let alignment = forward[0] * column[0] + forward[1] * column[1] + forward[2] * column[2];
-        let distance = f64::from(edge) * spacing * alignment * f64::from(direction);
-        for (lane, component) in column.iter().enumerate() {
-            if let Some(slot) = shift.get_mut(lane) {
-                *slot += distance * component;
-            }
-        }
-    }
+    let Some(shift) = prefetch_shift(
+        camera.patient_axes[2],
+        camera.direction_per_mm,
+        edge,
+        direction,
+    ) else {
+        return Ok(());
+    };
     let centre = view.centre;
     let shifted = ocelli_volume::ViewBox {
         centre: ocelli_core::Pt::<ocelli_core::World>::new(
@@ -1347,15 +1344,9 @@ fn upload_prefetch(
     }
     let volume = &residency.volume;
     let mut room = capacity.saturating_sub(resident);
-    if room == 0 {
-        return;
-    }
-    let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, _id| {
+    let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, row| {
         for key in keys {
-            if room == 0 {
-                break;
-            }
-            if graph.brick_texture(key).is_some() {
+            if graph.reuse_ray_prefetch(row, key) || room == 0 {
                 continue;
             }
             let samples = graph.take_stamp_buffer();
@@ -1363,7 +1354,10 @@ fn upload_prefetch(
                 continue;
             };
             match graph.upload_speculative_brick(ctx, adapter, *key, brick) {
-                Ok(()) => room = room.saturating_sub(1),
+                Ok(()) => {
+                    graph.reuse_ray_prefetch(row, key);
+                    room = room.saturating_sub(1);
+                }
                 Err((brick, _)) => graph.recycle_stamp_buffer(brick.samples),
             }
         }
@@ -1371,10 +1365,10 @@ fn upload_prefetch(
     });
 }
 
-/// F-122. Release a volume's speculative cells after a direction reversal.
-fn release_speculative(viewport: u32, volume: VolumeId) {
-    let _ = with_volume_graph(viewport, |graph, _ctx, _adapter, _id| {
-        graph.release_speculative_volume(volume);
+/// F-122. Release only this row's speculative demand after an invalidation.
+fn release_speculative(viewport: u32) {
+    let _ = with_volume_named_row(viewport, SurfaceRow::Ray, |graph, _ctx, _adapter, row| {
+        graph.release_ray_prefetch(row);
         Ok(())
     });
 }

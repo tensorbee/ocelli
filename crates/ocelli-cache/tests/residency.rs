@@ -537,8 +537,10 @@ fn the_one_slot_reclaim_picks_the_oldest_unpinned_and_speculative_first() {
 fn a_growth_fits_the_bytes_left_and_one_less_refuses_unchanged() {
     let cell = AtlasFormat::U16.cell_bytes();
     let keys: Vec<_> = (0..4).map(|index| key(1, [index, 0, 0])).collect();
+    let first_key = key(1, [0, 0, 0]);
+    let new_key = key(1, [4, 0, 0]);
     let mut union = keys.clone();
-    union.push(key(1, [4, 0, 0]));
+    union.push(new_key);
     // Four pinned cells and the one staging reserve are already charged. The
     // union of five needs one upload, so old 4 + new 5 + staging 1 is exactly
     // ten cells. Doubling to eight would refuse an exact fit.
@@ -584,9 +586,9 @@ fn a_growth_fits_the_bytes_left_and_one_less_refuses_unchanged() {
     assert_eq!(tight.capacity(AtlasFormat::U16), 4);
     assert_eq!(tight.used(), 5 * cell);
     assert_eq!(tight.resident(), 4);
-    assert!(!tight.is_resident(&union[4]));
-    assert_eq!(tight.pinned(&union[4]), 0);
-    assert_eq!(tight.pinned(&keys[0]), 1);
+    assert!(!tight.is_resident(&new_key));
+    assert_eq!(tight.pinned(&new_key), 0);
+    assert_eq!(tight.pinned(&first_key), 1);
 }
 
 #[test]
@@ -594,6 +596,7 @@ fn a_later_growth_counts_the_retiring_atlas_until_settle() {
     let cell = AtlasFormat::U16.cell_bytes();
     let first: Vec<_> = (0..4).map(|index| key(1, [index, 0, 0])).collect();
     let second: Vec<_> = (4..8).map(|index| key(1, [index, 0, 0])).collect();
+    let first_third_key = key(1, [8, 0, 0]);
     let third: Vec<_> = (8..12).map(|index| key(1, [index, 0, 0])).collect();
     let mut residency = small(24);
     let trial = residency.begin(AtlasFormat::U16, &first, 1, false);
@@ -620,7 +623,7 @@ fn a_later_growth_counts_the_retiring_atlas_until_settle() {
     assert_eq!(residency.capacity(AtlasFormat::U16), 8);
     assert_eq!(residency.used(), 13 * cell);
     assert_eq!(residency.resident(), 8);
-    assert_eq!(residency.pinned(&third[0]), 0);
+    assert_eq!(residency.pinned(&first_third_key), 0);
     residency.settle();
     assert_eq!(residency.used(), 9 * cell);
     // After settle fifteen cells remain, so the third growth lands on
@@ -677,13 +680,14 @@ fn a_prime_union_rounds_up_to_the_smallest_grid_the_device_admits() {
 }
 
 #[test]
-fn the_packed_maximum_matches_an_independent_axis_product_for_every_capacity() {
+fn the_packed_maximum_matches_an_independent_axis_product_for_every_capacity()
+-> Result<(), std::num::TryFromIntError> {
     // F-122 review pass 2. An independent enumerator over every axis product
     // within the four-per-axis device limit checks that `pack_fit` reports
     // the true maximum at or below each capacity, not a skipped row.
     let per_axis = 256 / 64;
     for capacity in 1..=64_u32 {
-        let residency = bounded(usize::try_from(capacity).unwrap() + 1, 256);
+        let residency = bounded(usize::try_from(capacity)? + 1, 256);
         let mut expected = 0;
         for x in 1..=per_axis {
             for y in 1..=per_axis {
@@ -701,6 +705,7 @@ fn the_packed_maximum_matches_an_independent_axis_product_for_every_capacity() {
             "capacity {capacity} packs to its true maximum"
         );
     }
+    Ok(())
 }
 
 /// The smallest product of three axes bounded by `per_axis` that is at least
@@ -726,22 +731,20 @@ fn smallest_axis_product(capacity: u32, per_axis: u32) -> Option<u32> {
 }
 
 #[test]
-fn every_new_union_admits_at_its_smallest_grid_and_refuses_one_cell_less() {
+fn every_new_union_admits_at_its_smallest_grid_and_refuses_one_cell_less()
+-> Result<(), Box<dyn std::error::Error>> {
     // F-122 review pass 2 D1. A new union of any size on a four-per-axis bank
     // grows to the smallest feasible grid, and a budget one cell short of
     // that grid refuses unchanged. The twenty-five cell union is the case
     // the ceil_sqrt search missed by trying 2 by 4 by 4 instead of 3 by 3 by 3.
     let cell = AtlasFormat::U16.cell_bytes();
     let per_axis = 256 / 64;
-    for size in 1..=64_usize {
-        let capacity = u32::try_from(size).unwrap();
-        let Some(smallest) = smallest_axis_product(capacity, per_axis) else {
-            panic!("a four-per-axis bank holds {size} cells");
-        };
-        let smallest = usize::try_from(smallest).unwrap();
-        let keys: Vec<_> = (0..size)
-            .map(|index| key(1, [u32::try_from(index).unwrap(), 0, 0]))
-            .collect();
+    for capacity in 1..=64_u32 {
+        let smallest_grid =
+            smallest_axis_product(capacity, per_axis).ok_or("no grid on a four-per-axis bank")?;
+        let smallest = usize::try_from(smallest_grid)?;
+        let size = usize::try_from(capacity)?;
+        let keys: Vec<_> = (0..capacity).map(|index| key(1, [index, 0, 0])).collect();
         let mut exact = bounded(smallest + 1, 256);
         let trial = exact.begin(AtlasFormat::U16, &keys, 1, false);
         assert!(
@@ -752,14 +755,11 @@ fn every_new_union_admits_at_its_smallest_grid_and_refuses_one_cell_less() {
             assert_eq!(trial.upload.len(), size);
             assert_eq!(
                 trial.grown.map(|(_, capacity)| capacity),
-                Some(u32::try_from(smallest).unwrap())
+                Some(smallest_grid)
             );
             exact.commit(trial);
         }
-        assert_eq!(
-            exact.capacity(AtlasFormat::U16),
-            u32::try_from(smallest).unwrap()
-        );
+        assert_eq!(exact.capacity(AtlasFormat::U16), smallest_grid);
         assert_eq!(exact.used(), (smallest + 1) * cell);
         assert_eq!(exact.resident(), size);
 
@@ -776,6 +776,7 @@ fn every_new_union_admits_at_its_smallest_grid_and_refuses_one_cell_less() {
             assert_eq!(tight.pinned(key), 0);
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -785,7 +786,9 @@ fn a_reclaimed_slot_is_consumed_by_its_commit() {
     // so a second reclaim cycle assigns cell one instead of overwriting a
     // live key at cell zero.
     let mut residency = small(5);
-    let keys: Vec<_> = (0..4).map(|index| key(1, [index, 0, 0])).collect();
+    let slot_zero = key(1, [0, 0, 0]);
+    let slot_one = key(1, [1, 0, 0]);
+    let keys = [slot_zero, slot_one, key(1, [2, 0, 0]), key(1, [3, 0, 0])];
     let trial = residency.begin(AtlasFormat::U16, &keys, 1, false);
     assert!(trial.is_ok());
     if let Ok(trial) = trial {
@@ -794,7 +797,7 @@ fn a_reclaimed_slot_is_consumed_by_its_commit() {
     for key in &keys {
         residency.unpin(key);
     }
-    assert!(residency.release(&keys[0]));
+    assert!(residency.release(&slot_zero));
     residency.settle();
     let first = key(1, [4, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[first], 1, false);
@@ -806,7 +809,7 @@ fn a_reclaimed_slot_is_consumed_by_its_commit() {
     residency.unpin(&first);
     assert_eq!(residency.cell_index(&first), Some(0));
 
-    assert!(residency.release(&keys[1]));
+    assert!(residency.release(&slot_one));
     residency.settle();
     let second = key(1, [5, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[second], 1, false);
@@ -823,7 +826,18 @@ fn a_reclaimed_slot_is_consumed_by_its_commit() {
 #[test]
 fn a_batch_consumes_every_reclaimed_slot_and_the_next_batch_uses_new_ones() {
     let mut residency = small(7);
-    let keys: Vec<_> = (0..6).map(|index| key(1, [index, 0, 0])).collect();
+    let slot_zero = key(1, [0, 0, 0]);
+    let slot_one = key(1, [1, 0, 0]);
+    let slot_two = key(1, [2, 0, 0]);
+    let slot_three = key(1, [3, 0, 0]);
+    let keys = [
+        slot_zero,
+        slot_one,
+        slot_two,
+        slot_three,
+        key(1, [4, 0, 0]),
+        key(1, [5, 0, 0]),
+    ];
     let trial = residency.begin(AtlasFormat::U16, &keys, 1, false);
     assert!(trial.is_ok());
     if let Ok(trial) = trial {
@@ -832,8 +846,8 @@ fn a_batch_consumes_every_reclaimed_slot_and_the_next_batch_uses_new_ones() {
     for key in &keys {
         residency.unpin(key);
     }
-    assert!(residency.release(&keys[0]));
-    assert!(residency.release(&keys[2]));
+    assert!(residency.release(&slot_zero));
+    assert!(residency.release(&slot_two));
     residency.settle();
     let first_batch: Vec<_> = (6..8).map(|index| key(1, [index, 0, 0])).collect();
     let trial = residency.begin(AtlasFormat::U16, &first_batch, 1, false);
@@ -847,8 +861,8 @@ fn a_batch_consumes_every_reclaimed_slot_and_the_next_batch_uses_new_ones() {
         residency.unpin(key);
     }
 
-    assert!(residency.release(&keys[1]));
-    assert!(residency.release(&keys[3]));
+    assert!(residency.release(&slot_one));
+    assert!(residency.release(&slot_three));
     residency.settle();
     let second_batch: Vec<_> = (8..10).map(|index| key(1, [index, 0, 0])).collect();
     let trial = residency.begin(AtlasFormat::U16, &second_batch, 1, false);
@@ -874,7 +888,10 @@ fn a_batch_consumes_every_reclaimed_slot_and_the_next_batch_uses_new_ones() {
 #[test]
 fn a_mixed_union_reuses_a_hit_and_consumes_one_reclaimed_slot() {
     let mut residency = small(5);
-    let base: Vec<_> = (0..3).map(|index| key(1, [index, 0, 0])).collect();
+    let slot_zero = key(1, [0, 0, 0]);
+    let reused = key(1, [1, 0, 0]);
+    let slot_two = key(1, [2, 0, 0]);
+    let base = [slot_zero, reused, slot_two];
     let trial = residency.begin(AtlasFormat::U16, &base, 1, false);
     assert!(trial.is_ok());
     if let Ok(trial) = trial {
@@ -883,9 +900,8 @@ fn a_mixed_union_reuses_a_hit_and_consumes_one_reclaimed_slot() {
     for key in &base {
         residency.unpin(key);
     }
-    assert!(residency.release(&base[0]));
+    assert!(residency.release(&slot_zero));
     residency.settle();
-    let reused = base[1];
     let fresh = key(1, [3, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[reused, fresh], 1, false);
     assert!(trial.is_ok());
@@ -901,7 +917,7 @@ fn a_mixed_union_reuses_a_hit_and_consumes_one_reclaimed_slot() {
     assert_eq!(residency.cell_index(&fresh), Some(0));
 
     // A later reclaim must not hand cell zero to a second live key.
-    assert!(residency.release(&base[2]));
+    assert!(residency.release(&slot_two));
     residency.settle();
     let later = key(1, [4, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[later], 1, false);
@@ -918,7 +934,9 @@ fn a_mixed_union_reuses_a_hit_and_consumes_one_reclaimed_slot() {
 #[test]
 fn a_refused_or_rolled_back_trial_leaves_the_reclaimed_slot_usable() {
     let mut residency = small(5);
-    let keys: Vec<_> = (0..4).map(|index| key(1, [index, 0, 0])).collect();
+    let slot_zero = key(1, [0, 0, 0]);
+    let slot_one = key(1, [1, 0, 0]);
+    let keys = [slot_zero, slot_one, key(1, [2, 0, 0]), key(1, [3, 0, 0])];
     let trial = residency.begin(AtlasFormat::U16, &keys, 1, false);
     assert!(trial.is_ok());
     if let Ok(trial) = trial {
@@ -927,7 +945,7 @@ fn a_refused_or_rolled_back_trial_leaves_the_reclaimed_slot_usable() {
     for key in &keys {
         residency.unpin(key);
     }
-    assert!(residency.release(&keys[0]));
+    assert!(residency.release(&slot_zero));
     residency.settle();
     assert_eq!(residency.free_slots(AtlasFormat::U16), 1);
     // Two uploads need two cells, and no growth fits, so the trial refuses
@@ -947,7 +965,7 @@ fn a_refused_or_rolled_back_trial_leaves_the_reclaimed_slot_usable() {
     assert_eq!(residency.cell_index(&single), Some(0));
 
     // A rollback releases only its pins, so the slot stays assignable.
-    assert!(residency.release(&keys[1]));
+    assert!(residency.release(&slot_one));
     residency.settle();
     let rolled = key(1, [7, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[rolled], 1, false);
@@ -971,7 +989,11 @@ fn a_refused_or_rolled_back_trial_leaves_the_reclaimed_slot_usable() {
 #[test]
 fn pressure_with_pins_and_speculation_reuses_a_slot_without_colliding() {
     let mut residency = small(5);
-    let keys: Vec<_> = (0..4).map(|index| key(1, [index, 0, 0])).collect();
+    let slot_zero = key(1, [0, 0, 0]);
+    let slot_one = key(1, [1, 0, 0]);
+    let slot_two = key(1, [2, 0, 0]);
+    let slot_three = key(1, [3, 0, 0]);
+    let keys = [slot_zero, slot_one, slot_two, slot_three];
     let trial = residency.begin(AtlasFormat::U16, &keys, 1, false);
     assert!(trial.is_ok());
     if let Ok(trial) = trial {
@@ -984,8 +1006,8 @@ fn pressure_with_pins_and_speculation_reuses_a_slot_without_colliding() {
     for key in &keys {
         assert!(residency.pin(key));
     }
-    residency.unpin(&keys[0]);
-    assert!(residency.release(&keys[0]));
+    residency.unpin(&slot_zero);
+    assert!(residency.release(&slot_zero));
     residency.settle();
     let look = key(1, [4, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[look], 1, true);
@@ -998,8 +1020,8 @@ fn pressure_with_pins_and_speculation_reuses_a_slot_without_colliding() {
     assert!(residency.is_speculative(&look));
     // A second row drops its first peer. The mandatory admission must take
     // cell one, not the speculative cell zero that is still live.
-    residency.unpin(&keys[1]);
-    assert!(residency.release(&keys[1]));
+    residency.unpin(&slot_one);
+    assert!(residency.release(&slot_one));
     residency.settle();
     let mandatory = key(1, [5, 0, 0]);
     let trial = residency.begin(AtlasFormat::U16, &[mandatory], 1, false);
@@ -1028,7 +1050,7 @@ fn pressure_with_pins_and_speculation_reuses_a_slot_without_colliding() {
     assert!(!residency.is_resident(&look));
     assert_eq!(residency.cell_index(&next), Some(0));
     assert_eq!(residency.cell_index(&mandatory), Some(1));
-    for (key, index) in [(&keys[2], 2), (&keys[3], 3)] {
+    for (key, index) in [(&slot_two, 2), (&slot_three, 3)] {
         assert_eq!(residency.pinned(key), 1);
         assert!(residency.is_resident(key));
         assert_eq!(residency.cell_index(key), Some(index));

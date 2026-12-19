@@ -5,6 +5,7 @@ import { Buffer } from "node:buffer";
 import { nativeVideoCases, nativeVideoInvocation, nativeVideoProfile, nativeVideoScope,
   nativeVideoScript, normalizeNativeVideo } from "./native-video-case-receipts.mjs";
 import { validateCatalogueDeclarations, validateInventory } from "./workflow-coverage.mjs";
+import { workflowAssetRoutes } from "./workflow-product.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const bytes = value => Buffer.from(JSON.stringify(value));
@@ -37,10 +38,7 @@ function witness([name, sha256, suffix, container, codec]) {
 
 function sample() {
   const tree = "f".repeat(40);
-  const required = ["/", "/more", "/use", "/lib/ocelli-core/video.worker.js", "/lib/ocelli-video/ocelli_wasm.js",
-    "/lib/ocelli-video/ocelli_wasm_bg.wasm"];
-  const assets = Object.fromEntries([...required, ...Array.from({ length: 31 }, (_, at) => `/fixture-${at}`)]
-    .sort((a, b) => a.localeCompare(b, "en")).map(route => [route, digest(route)]));
+  const assets = Object.fromEntries(workflowAssetRoutes(nativeVideoProfile).map(route => [route, digest(route)]));
   const binarySha256 = digest("native"), servedAssetsSha256 = digest(bytes(Object.entries(assets)));
   const productIdentity = { schema: "f262-named-product-v1", tree, binarySha256, servedAssetsSha256 };
   const artifactDigest = digest(bytes(productIdentity));
@@ -51,7 +49,7 @@ function sample() {
   const before = { productIdentity, artifactDigest, acquisition, assets, inputs };
   const assetManifestBytes = bytes(assets);
   const report = { scope: "equipped native Folder Scrubber", tree, binarySha256, servedAssetsSha256, controlsPassed: true,
-    workerSha: assets[required[3]], browserVersion: acquisition.chrome, manifestSha256: acquisition.corpusManifest,
+    workerSha: assets["/lib/ocelli-core/video.worker.js"], browserVersion: acquisition.chrome, manifestSha256: acquisition.corpusManifest,
     assetManifestSha256: digest(assetManifestBytes), inputHashes: inputs, cases };
   const direct = { status: 0, signal: null };
   const registration = { invocation: nativeVideoInvocation, script: nativeVideoScript, args: acquisition.args, kind: "browser-candidate" };
@@ -84,6 +82,12 @@ test("equipped native projection rejects mixed acquisition, incomplete roles and
     [({ settings }) => { settings.registration.args = []; }, /wrong registered native Scrubber command/u],
     [({ data }) => { data.direct.status = 1; }, /missing successful direct native Scrubber exit/u],
     [({ data }) => { data.after.productIdentity.tree = "b".repeat(40); }, /product or acquisition changed/u],
+    [({ data }) => {
+      const assets = data.before.assets;
+      assets["/replacement.js"] = assets["/lib/ocelli-core/generated/document-wasm.js"];
+      delete assets["/lib/ocelli-core/generated/document-wasm.js"];
+      data.after.assets = { ...assets };
+    }, /requires the exact equipped product routes/u],
     [({ data }) => { data.assetManifestBytes = bytes({}); }, /executed native Scrubber asset manifest differs/u],
     [({ settings }) => { settings.expected.productIdentity.binarySha256 = digest("other binary"); }, /expected common product/u],
     [({ report }) => { report.cases.pop(); }, /needs four unique ordered native cases/u],

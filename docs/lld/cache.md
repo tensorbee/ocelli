@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324, F-325, F-122
+**Last updated:** 2026-12-18
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -672,6 +672,23 @@ copies the volume rows and stores the sample the caller passed.
 takes the brick by value and the caller drops it, so those bytes are not
 also counted in this cache. A refused upload returns the brick and the
 caller may insert it. This crate still links no wgpu.
+
+## GPU ray residency
+
+F-122's `Residency` accounts for the physical atlas cells, indirection
+storage, staging reserve and still-retiring banks under one graph budget.
+The folder viewer configures 256 MiB by default. A brick's true extent
+controls upload but the admitted padded atlas cell sets its GPU charge.
+Only unpinned capacity can be reclaimed. Mandatory demand takes eligible
+speculative cells first, then the least recently used cell, breaking ties
+by brick key. A release becomes reusable after retirement.
+
+The graph pins accepted and staging binds independently. A Depth
+prefetch uses spare slots and is tracked by the requesting ray row.
+Sharing a speculative cell makes it reusable by both rows. Reversing
+direction releases the requesting row's speculative interest and keeps
+a cell another row still expects. An accepted bind removes speculation
+and promotes the cell to mandatory residency.
 
 ## Segmentation overlay leases
 

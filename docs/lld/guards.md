@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321, F-322
-**Last updated:** 2026-12-13
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281, F-259, F-310, F-321, F-322, F-330
+**Last updated:** 2026-12-18
 
 Full source provenance checks distribute the inventory snapshot across
 three processes. They apply the same per-file rules and collect every

@@ -9,11 +9,11 @@ and replace Ocelli's dcmjs document paths.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | in-progress |
-| F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w | in-progress |
-| F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | in-progress |
+| F-121 | E30.3 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | done |
+| F-122 | E30.4 | Residency budget, prefetch and eviction policy | Rust | 8w | done |
+| F-311 | E4.16 | Linux native video backend for the folder viewer: H.264 and HEVC decoded through a hardware decode API behind the same native video ABI the VideoToolbox backend implements, under a licence the licence gate accepts, with its own equipped receipts on a Linux host | Rust | 3w | carried |
 | F-329 | E19.19 | Audit and remediate known dependency vulnerabilities across Rust, npm and Python | Build | 2w | pending |
-| F-330 | E19.20 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | in-progress |
+| F-330 | E19.20 | Replace Ocelli's direct dcmjs usage with Rust and WebAssembly DICOM document support | All | 6w | done |
 
 ## What this sprint is
 
@@ -49,14 +49,11 @@ Key Objects and exact capture pixels through the packed consumer and viewer.
 
 ## Carried forward from S54
 
-- **F-311** needs a Linux decoder that accepts both original 64 by 64 HEVC clips.
+- **F-311** is carried by operator decision. It needs a Linux decoder
+  that accepts both original 64 by 64 HEVC clips.
   Keep the Linux preview and its strict native assertions. Repeat MP4
   and TS playback on suitable Linux hardware before recording acceptance.
   This follow-up has no assigned sprint. S54.1 stays Windows-only.
-
-- **F-329** is deferred by operator direction. The current work is limited
-  to application functionality, compatibility and performance. No new sprint
-  has been assigned.
 
 - **F-312** moves to the Windows-only S54.1 by operator decision. It requires
   an equipped Windows host and will start from the shared native ABI that
@@ -67,8 +64,9 @@ Key Objects and exact capture pixels through the packed consumer and viewer.
 
 ## Execution host
 
-Continue S54 on the equipped Linux workstation used for S53.1. Begin with
-the tool and hardware checks in the handoff.
+Implementation resumed from the equipped Linux workstation handoff on
+macOS, using Chrome 159.0.8154.108 as approved by the operator. F-329 stays
+in S54. Linux HEVC qualification remains carried with F-311.
 
 ## Linux application review, 2026-12-18
 
@@ -78,8 +76,9 @@ The application tree after the depth and report corrections was
 `bec00cb3f32e791ff5470189816c6361203a2a27`. Full sprint acceptance is open.
 The operator limited the remaining checks to application functionality,
 compatibility and performance. The required combined profile
-includes excluded checks. F-311 and F-329 are carried. F-121, F-122 and
-F-330 await formal completion. No combined workflow receipt was issued.
+includes excluded checks. At handoff the Linux run state carried F-311 and F-329. The operator
+confirmed F-311 only on the Mac, so F-329 remains open. No combined
+workflow receipt was issued on Linux.
 
 Chrome 159.0.8154.112 on the Quadro P400 drew the 100-brick WebGPU
 and 32-brick WebGL2 cases. Peak charged bytes during the larger navigation
