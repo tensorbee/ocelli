@@ -70,15 +70,14 @@ in S54. Linux HEVC qualification remains carried with F-311.
 
 ## Linux application review, 2026-12-18
 
-The application checkout on sprint/s54 includes the F-121 and F-330
-integration commits and staged F-122, F-311, F-330 follow-up and CPU raster changes.
-The application tree after the depth and report corrections was
-`bec00cb3f32e791ff5470189816c6361203a2a27`. Full sprint acceptance is open.
-The operator limited the remaining checks to application functionality,
-compatibility and performance. The required combined profile
-includes excluded checks. At handoff the Linux run state carried F-311 and F-329. The operator
-confirmed F-311 only on the Mac, so F-329 remains open. No combined
-workflow receipt was issued on Linux.
+At the Linux handoff, the application checkout included the F-121 and F-330
+integration commits and staged F-122, F-311, F-330 follow-up and CPU raster
+changes. The application tree after the depth and report corrections was
+`bec00cb3f32e791ff5470189816c6361203a2a27`. Checks on Linux covered
+application functionality, compatibility and performance under the scope
+agreed for that handoff. The Linux run state carried F-311 and F-329 and
+issued no combined workflow receipt. The operator subsequently confirmed
+that only F-311 would carry forward. F-329 was completed on the Mac.
 
 Chrome 159.0.8154.112 on the Quadro P400 drew the 100-brick WebGPU
 and 32-brick WebGL2 cases. Peak charged bytes during the larger navigation

@@ -346,7 +346,14 @@ fn voxel_sample(
     let lit = colour * shade_of(vec3<f32>(gx, gy, gz), light);
     var alpha = opacity_of(display_index);
     if (length_in_min_spacing != 1.0 && alpha > 0.0 && alpha < 1.0) {
-        alpha = 1.0 - pow(1.0 - alpha, length_in_min_spacing);
+        let transmission = 1.0 - alpha;
+        // A half chord uses the square root directly. The general GPU power
+        // can move its result by an ULP before subtraction amplifies it.
+        if (length_in_min_spacing == 0.5) {
+            alpha = 1.0 - sqrt(transmission);
+        } else {
+            alpha = 1.0 - pow(transmission, length_in_min_spacing);
+        }
     }
     return vec4<f32>(lit, alpha);
 }

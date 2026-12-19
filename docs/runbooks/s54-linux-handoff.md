@@ -1,4 +1,8 @@
-# Continue Ocelli S54 on Linux
+# S54 Linux implementation handoff
+
+This records the instructions and baseline evidence for the original
+Linux handoff. For current story status and outstanding qualification,
+see the [current sprint record](../sprints/CURRENT_SPRINT.md).
 
 Run the remaining S54 work on the same equipped Linux workstation used for
 S53.1 F-322 and F-325. The operator moved development to Linux, added a

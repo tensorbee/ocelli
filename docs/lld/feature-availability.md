@@ -471,8 +471,9 @@ approved corpus for the MPEG-2 Scrubber input. The release viewer's
 `native-video-hosts.json`, picks the profile (F-310, D-38). The host table
 names `videotoolbox` for Darwin, `vaapi` for Linux and `none` for Windows,
 and an equipped Linux host refuses a viewer reporting `none`. The
-`equipped-native` profile, today the macOS one, also requires a separate
-native AVC and Main 8 HEVC Scrubber receipt and runs 60 commands. The
+`equipped-native` profile runs 60 commands on macOS and Linux and requires
+a separate native AVC and Main 8 HEVC Scrubber receipt. F-311 still needs
+Linux receipts for the two original 64 by 64 HEVC streams. The
 `equipped` profile runs the 59 portable commands and seals
 `video/native-scrubber` and its four cases as unavailable by name, so the
 native workflows read as unavailable on that host rather than pending.
