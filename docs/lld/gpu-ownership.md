@@ -1,7 +1,7 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110
-**Last updated:** 2026-11-03
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125
+**Last updated:** 2026-12-20
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
 mechanism. The quote below alters that bullet in one place, splitting its
@@ -30,7 +30,9 @@ here before anything uses it.
 | `GraphResources` | `ocelli-render` | Pipelines restored and the graph cache generation, registered by the graph at creation |
 | `ComputeCtx<'a>` | `ocelli-compute` | A borrow of a `GpuContext` and a command encoder, for one dispatch |
 | `Kernel` | `ocelli-compute` | HLD section 31's trait, signature as given |
-| `ComputeError` | `ocelli-compute` | `Unavailable` and `Workgroup` |
+| `ComputeError` | `ocelli-compute` | Tier, device loss, workgroup, pool capacity and scratch refusals |
+| `BufferPool` | `ocelli-compute` | Preallocated size classes, with one bank for each permitted outstanding frame |
+| `ComputeFrame` | `ocelli-compute` | An encoder on the shared device and temporary access to one bank |
 
 ## The dependency direction, and why it is not a cycle
 
@@ -78,10 +80,11 @@ is not a second device, it is a second place to look. That one is a grep in the
 guard script rather than a test, because asserting the ABSENCE of a trait impl
 at compile time needs specialisation.
 
-`ComputeCtx<'a>` borrows rather than owning, so a kernel cannot retain a device
-beyond the dispatch it was handed. The encoder is borrowed for the same reason
-and one more: section 22 requires one `queue.submit()` per frame across all
-viewports, and a kernel that owned its encoder would submit its own work.
+`ComputeCtx<'a>` borrows the owner and the encoder. Rust prevents those
+borrows from outliving the context. The underlying wgpu handles can be
+cloned, and the borrowed queue exposes submission. Kernel implementations
+follow the ownership contract by keeping those handles scoped and letting
+the frame owner submit once for all viewports.
 
 ### 2. Compile-fail cases
 
@@ -225,12 +228,27 @@ not two. See `docs/lld/errors.md`.
   `resolve`, so it never becomes a `GpuContext` and no second device exists on
   that path. The recovery path is the exception and is scoped below, under
   "The device lifecycle".
-- **It supplies no `Kernel` implementer.** The trait is declared with none, and
-  `AGENTS.md` forbids that shape. The rule exists to stop invented
-  abstractions, and this one is prescribed: HLD Part II says a given signature
-  is the intended implementation. The collision was raised in the design plan
-  and decided in the sprint's design round rather than resolved quietly.
-  F-125 (E31.1) supplies the kernels.
+## Compute dispatch and scratch
+
+Callers select GPU execution, their declared fallback or a named refusal
+using the resolved capabilities. Only a compute-capable Tier A context
+records a kernel. The dispatch entry point rejects zero dimensions and
+sizes over the enabled device's axis or total invocation limits before
+calling the kernel. The existing Kernel signature supplies the workgroup
+policy.
+
+A pool reserves storage and copy buffers in power-of-two classes against
+a caller-supplied byte ceiling. Each frame leases a bank and takes the
+smallest available scratch slots that fit. Slots remain reserved for the
+whole frame. Kernels initialize the logical bytes they read.
+
+The frame owner submits its compute and rendering commands on the shared
+queue. The command buffer's deferred completion callback releases its
+bank. Dropping the command buffer before submission releases it as well.
+This keeps a newer frame from overwriting earlier work. The pool borrows
+the device and refuses work after observed loss. The caller recreates
+the pool when the renderer installs a replacement device. Product
+kernels and their fallbacks belong to the features that consume them.
 
 ## The device lifecycle
 
