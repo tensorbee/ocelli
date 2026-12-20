@@ -19,6 +19,7 @@ workspace = true
 # results, it does not call kernels, and the caller that drives both is
 # ocelli-viewport.
 [dependencies]
+bytemuck = { workspace = true }
 ocelli-render = { path = "../ocelli-render" }
 thiserror = { workspace = true }
 
@@ -30,12 +31,8 @@ thiserror = { workspace = true }
 # feature that reaches the objc2 crates on Apple, because this crate shares
 # the renderer's device and must drop the same backend at the same time. It
 # is deliberately NOT a forwarding feature like ocelli-render's `metal`:
-# this crate is not in the shipped graph, `cargo tree -i ocelli-compute
-# --workspace -e all` names no dependent, and a feature flag with no named
-# user is forbidden, so there is nothing to forward to. The dev table below
-# restores `metal` for the tests, and a future consumer that ships without
-# Metal adds its own forwarding feature when it arrives, the way
-# `ocelli-native` names `ocelli-render` today.
+# the private folder viewer uses the CPU path. The dev table below
+# restores Metal for the equipped kernel tests.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "parking_lot", "dx12", "gles", "vulkan", "wgsl", "webgpu"] }
 

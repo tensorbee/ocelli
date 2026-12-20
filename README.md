@@ -112,6 +112,12 @@ from a local MPR plane on a compatible GPU. While a local MPR plane is
 shown, you can fetch a compatible segmentation object in **DICOMweb** and
 choose **Outline remote segmentation**.
 
+To grow a segment on a local stack, open **Segmentation** and expand
+**Edit segmentation**. Choose **Grow region**, set the threshold range
+in modality units and click a seed. Growth stays on the current slice
+unless you select **Aligned stack**. It stops at padding and other
+segments. **Undo** reverses all slices changed by that click.
+
 ## Use the library in a web app
 
 Start with the [JavaScript examples for `@ocelli/core`](packages/core/README.md).

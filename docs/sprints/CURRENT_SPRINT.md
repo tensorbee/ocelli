@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-126 | E31.2 | Region growing and interactive segmentation kernels | Rust | 12w | pending |
+| F-126 | E31.2 | Region growing and interactive segmentation kernels | Rust | 12w | done |
 
 ## What this sprint is
 

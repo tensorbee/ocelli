@@ -2053,6 +2053,53 @@
       ]
     },
     {
+      "workflow": "segmentation-region-grow",
+      "moreRow": "segmentation-editing",
+      "features": [
+        "F-126"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "Slice and stack growth, undo and redo settled on a local CPU canvas.",
+          "evidence": {
+            "invocation": "segmentation/editing",
+            "case": "acquired-region-grow",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Grow a region from a seed",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#seg-grow-scope",
+      "cases": [
+        {
+          "invocation": "segmentation/editing",
+          "case": "acquired-region-grow",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/segmentation.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
       "workflow": "segmentation-edit-acquired",
       "moreRow": "segmentation-editing",
       "features": [

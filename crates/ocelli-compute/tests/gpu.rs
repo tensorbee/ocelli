@@ -209,6 +209,7 @@ fn banks_reuse_after_cancellation_and_refuse_after_real_device_loss()
         drop(pending);
         let mut recycled = pool.begin_frame()?;
         assert_eq!(recycled.context().scratch(13)?, &first_identity);
+        let growth = ocelli_compute::RegionGrow::new(&gpu)?;
         gpu.device().destroy();
         let until = Instant::now() + Duration::from_secs(5);
         while gpu.state() == DeviceState::Live && Instant::now() < until {
@@ -218,6 +219,14 @@ fn banks_reuse_after_cancellation_and_refuse_after_real_device_loss()
         assert!(matches!(
             recycled.context().scratch(13),
             Err(ComputeError::DeviceLost)
+        ));
+        let one = ocelli_compute::Region {
+            size: [1; 3],
+            seed: [0; 3],
+        };
+        assert!(matches!(
+            growth.encode(&mut recycled.context(), one, &[1]),
+            Err(ocelli_compute::GrowError::Compute(ComputeError::DeviceLost))
         ));
         let calls = Cell::new(0);
         assert!(matches!(
@@ -249,4 +258,101 @@ impl Kernel for CountDispatch<'_> {
         self.0.set(self.0.get() + 1);
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires physical Tier A"]
+fn region_mask_on_reused_bank() -> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_compute::{Region, RegionGrow};
+    let (_, gpu) = opened()?;
+    let grow = RegionGrow::new(&gpu)?;
+    let mut pool = BufferPool::new(
+        &gpu,
+        1,
+        &[SizeClass {
+            bytes: 16384,
+            slots: 4,
+        }],
+        65536,
+    )?;
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16384,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut winding = vec![1; 1025 * 3];
+    winding.get_mut(1025..2049).ok_or("fixture")?.fill(0);
+    let shape = [3, 2, 2];
+    let islands = vec![0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0];
+    for (size, seed, input, expected) in [
+        ([1025, 3, 1], [0, 2, 0], winding.clone(), winding),
+        (
+            [2; 3],
+            [0, 0, 1],
+            vec![0, 0, 1, 0, 1, 0, 0, 0],
+            vec![0, 0, 0, 0, 1, 0, 0, 0],
+        ),
+        (
+            shape,
+            [2, 0, 0],
+            islands.clone(),
+            vec![0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0],
+        ),
+        (
+            shape,
+            [0, 1, 0],
+            islands,
+            vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            [3, 3, 1],
+            [0, 0, 0],
+            vec![1, 1, 0, 0, 1, 0, 1, 0, 1],
+            vec![1, 1, 0, 0, 1, 0, 0, 0, 0],
+        ),
+        ([1; 3], [0; 3], vec![1], vec![1]),
+    ] {
+        let mut frame = pool.begin_frame()?;
+        let mut ctx = frame.context();
+        let out = grow.encode(&mut ctx, Region { size, seed }, &input)?;
+        let bytes = u64::try_from(input.len())? * 4;
+        ctx.encoder()
+            .copy_buffer_to_buffer(out, 0, &readback, 0, bytes);
+        let cmds = frame.finish()?;
+        let (tx, rx) = mpsc::channel();
+        cmds.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let index = gpu.queue().submit([cmds]);
+        gpu.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(Duration::from_secs(10)),
+        })?;
+        rx.recv_timeout(Duration::from_secs(5))??;
+        {
+            let data = readback.get_mapped_range(..)?;
+            assert_eq!(
+                data.get(..usize::try_from(bytes)?),
+                Some(
+                    expected
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                )
+            );
+        }
+        readback.unmap();
+    }
+    let mut frame = pool.begin_frame()?;
+    let mut ctx = frame.context();
+    let unit = Region {
+        size: [1; 3],
+        seed: [0; 3],
+    };
+    assert!(grow.encode(&mut ctx, unit, &[0]).is_err());
+    ctx.scratch(4)?;
+    assert!(grow.encode(&mut ctx, unit, &[1]).is_err());
+    Ok(())
 }

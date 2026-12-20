@@ -1,6 +1,6 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126
 **Last updated:** 2026-12-20
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
@@ -249,6 +249,16 @@ This keeps a newer frame from overwriting earlier work. The pool borrows
 the device and refuses work after observed loss. The caller recreates
 the pool when the renderer installs a replacement device. Product
 kernels and their fallbacks belong to the features that consume them.
+
+`RegionGrow` prepares three pipelines on a compute-capable Tier A
+device. Each encode leases a 16-byte grid description and three slots
+of four bytes per voxel for eligibility, parents and output. One pass
+initializes the parent indices. The next joins eligible face neighbours
+by linking the larger root to the smaller with an atomic compare and
+exchange. Decreasing links prevent cycles. The final pass marks voxels
+whose root matches the seed. Consumers record use of the mask in the
+same frame. The caller discards the frame on error and recreates the
+pipelines and pool after device replacement.
 
 ## The device lifecycle
 

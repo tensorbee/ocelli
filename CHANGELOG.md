@@ -6,6 +6,12 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ## Unreleased
 
+### Added
+
+- **Grow region** in **Segmentation** follows connected pixels within
+  the threshold limits on the current slice or an aligned local stack.
+  Other segments stop growth. One undo reverses the whole edit.
+
 ### Changed
 
 - Verified local 4D stacks show independent **Slice** and **Time** controls

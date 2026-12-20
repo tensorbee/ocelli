@@ -10148,3 +10148,41 @@ The tier decisions are tested in the native suite.
 
 **User-facing documentation.** The viewer guides remain current. Later
 stories supply the user-facing compute features.
+
+## F-126, seeded region growing, completed 2026-12-20
+
+**What was built.** A click grows the active segment through eligible
+face neighbours. The editor defaults to the current slice and offers an
+aligned stack. It checks each plane in modality units before changing the
+labelmap. A single undo covers every slice changed by the click.
+
+**HLD sections implemented.** Sections 7, 16, 22, 26 and 31 cover tiers,
+coordinates, GPU ownership, submission and compute.
+
+**Deviations.** Existing D-04, D-07, D-08, D-10, D-11, D-13, D-27 and D-33.
+
+**Crates / packages modified.** `ocelli-compute` and `ocelli-folder-viewer`.
+
+**Tests added.** Literal masks cover inclusive bounds, disconnected
+islands, active and foreign labels, padding and both row and plane boundaries.
+GPU tests reuse storage across different seeds and a winding path.
+Viewer tests check transformed clicks, incompatible stacks, history,
+duplicate requests and late replies after the source changes.
+
+**Fixture provenance.** Synthetic grids and acquired images with hand-calculated
+masks and preview bytes. DICOM PS3.3 C.7.6.2.1.1 and C.11.1
+supply geometry and modality conversion. Connectivity is viewer policy.
+
+**Verification.** The feature floor and corpus passed. The compute
+crate also passed its wasm32 check. Independent review found two gaps
+in regression coverage and an inaccurate schedule description. The
+corrected tests detect plane wrap and ignored padding.
+
+**Tier coverage.** The Rust kernel ran on a physical Tier A adapter.
+Tier B and C callers can use CPU traversal. The native editor uses CPU
+traversal on all display tiers. The focused browser run exercised Tier C.
+
+**LLD updated.** GPU ownership, public API, feature availability and index.
+
+**User-facing documentation.** README, Use and More describe Grow region
+and its scope. More distinguishes the library kernel from native editing.

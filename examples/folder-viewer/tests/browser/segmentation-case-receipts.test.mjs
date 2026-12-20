@@ -117,6 +117,11 @@ function editPackets() {
   const cross = [7, 11, 12, 13, 17];
   const filled = Array.from({ length: 25 }, (_, index) => index);
   const retained = filled.filter(i => i !== 6);
+  const island = (frame, active) => ({ ...draw(frame),
+    rgba: Array.from({ length: 25 }, (_, i) => {
+      const v = i % 5 === 2 ? 60 : (active && i % 5 < 2 ? 148 : 40);
+      return [v, v, v, 255];
+    }).flat() });
   const shared = { runId: common.runId, invocation: editing, binarySha256, servedAssetsSha256: common.servedAssetsSha256 };
   return [
     { ...shared, name: "acquired-edit-brush-history", control: { ...reached, selector: "#seg-edit-tool" }, witness: {
@@ -128,6 +133,10 @@ function editPackets() {
       download: { ok: true, size: 1500, magic: "DICM", name: "segmentation.dcm", map: "1:1,17:2", skipped: "9" },
       seed: { revision: "3", changed: 1 },
     } },
+    { ...shared, name: "acquired-region-grow", control: { ...reached, selector: "#seg-grow-scope" }, witness: {
+      grown: island(0, true), untouched: island(1, false), distant: island(2, true), reverted: island(2, false),
+      restored: island(2, true), preserved: draw(0, cross), counts: [10, 30, 20],
+    } },
   ];
 }
 const editingOutput = rows => normalizeSegmentation(rows.map(line).join("\n"), direct(editing));
@@ -135,11 +144,12 @@ const editingOutput = rows => normalizeSegmentation(rows.map(line).join("\n"), d
 test("local native editing and observed SEG export/reimport have separate exact public actions", () => {
   const rows = editingOutput(editPackets()).viewerEvidence;
   assert.deepEqual(rows.map(row => [row.workflow, row.control, row.source, row.provider, row.tier]), [
+    ["segmentation-region-grow", "#seg-grow-scope", "local", "cpu", "C"],
     ["segmentation-edit-acquired", "#seg-edit-tool", "local", "cpu", "C"],
     ["segmentation-export-reimport", "#seg-export", "local", "cpu", "C"],
   ]);
 });
-test("editing requires both controls and rejects stale source, pixels, download or seed", () => {
+test("editing requires all three controls and rejects stale source, pixels, download or seed", () => {
   for (const [change, reason] of [
     [rows => { rows.pop(); }, /one exact/],
     [rows => { rows[1] = rows[0]; }, /selector mismatch/],
@@ -148,6 +158,8 @@ test("editing requires both controls and rejects stale source, pixels, download 
     [rows => { rows[0].witness.undo.rgba[50] = 0; }, /native label pixels/],
     [rows => { rows[0].witness.clearedAfterReplacement.local = false; }, /unqualified local/],
     [rows => { rows[0].witness.retiredReply = false; }, /strictly equal/],
+    [rows => { rows[2].witness.distant.rgba[16] = 148; }, /wrong connected component/],
+    [rows => { rows[2].witness.preserved.rgba[0] = 148; }, /native label pixels/],
     [rows => { rows[1].witness.first.viewport = 1; }, /different viewport/],
     [rows => { rows[1].witness.second.frame = 0; }, /unqualified local/],
     [rows => { rows[1].witness.download.magic = "JPG"; }, /download/],
@@ -159,7 +171,7 @@ test("editing requires both controls and rejects stale source, pixels, download 
   }
 });
 test("editing observer independently waits for tool and export on the same served artifact", async () => {
-  const [edit, exported] = editPackets();
+  const [edit, exported, grow] = editPackets();
   const observer = await createSegmentationObserver({
     runId: common.runId, invocation: editing, binary, viewerUrl: "http://localhost:3000",
     observeControl: async (_page, _url, _scope, selector) => ({ ...reached, selector }),
@@ -170,9 +182,12 @@ test("editing observer independently waits for tool and export on the same serve
   await assert.rejects(observer.finish(() => {}), /each named action/);
   await observer.reach({}, exported.control.selector);
   observer.settle(exported.witness, exported.control.selector);
+  await assert.rejects(observer.finish(() => {}), /each named action/);
+  await observer.reach({}, grow.control.selector);
+  observer.settle(grow.witness, grow.control.selector);
   const emitted = [];
   await observer.finish(value => emitted.push(value));
-  assert.equal(normalizeSegmentation(emitted.join("\n"), direct(editing)).viewerEvidence.length, 2);
+  assert.equal(normalizeSegmentation(emitted.join("\n"), direct(editing)).viewerEvidence.length, 3);
 });
 
 test("acquired Surface requires actual outline, source preview and same revision clear", () => {

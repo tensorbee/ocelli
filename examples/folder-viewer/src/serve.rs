@@ -1631,6 +1631,9 @@ fn seg_edit_action(viewer: &Viewer, request: &Request, stream: Option<&TcpStream
     if request.file_id.is_some() || request.body.len() > crate::seg_edit::REQUEST_MAX {
         return seg_edit_refusal(EditError::Request);
     }
+    // Compare the resolved units across all scalar planes in this edit.
+    let mut unit = [0; crate::value::UNIT_MAX_BYTES];
+    let mut unit_len = None;
     match viewer
         .seg_edits()
         .edit(viewer, page, &request.body, |source, budget| {
@@ -1645,8 +1648,19 @@ fn seg_edit_action(viewer: &Viewer, request: &Request, stream: Option<&TcpStream
                 }
             };
             let facts = held.value.as_ref().map_err(|_| EditError::Modality)?;
-            if facts.unit() == "unspecified" {
+            let units = facts.unit().as_bytes();
+            if units.is_empty() || facts.unit() == "unspecified" {
                 return Err(EditError::Modality);
+            }
+            if let Some(len) = unit_len {
+                if unit.get(..len) != Some(units) {
+                    return Err(EditError::Modality);
+                }
+            } else {
+                unit.get_mut(..units.len())
+                    .ok_or(EditError::Modality)?
+                    .copy_from_slice(units);
+                unit_len = Some(units.len());
             }
             let length = usize::try_from(u64::from(held.width) * u64::from(held.height))
                 .map_err(|_| EditError::Budget)?;
