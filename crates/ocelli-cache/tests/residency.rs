@@ -13,6 +13,7 @@ const DEFAULT_BUDGET: usize = 268_435_456;
 fn key(volume: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(volume),
+        time: 0,
         level: 0,
         brick,
     }
@@ -64,6 +65,21 @@ fn the_atlas_cell_is_the_padded_allocated_backing() {
     assert_eq!(8 * 64 * 64 * 2, 65_536);
     // The edge brick occupies a whole padded cell, eight times its payload.
     assert_eq!(AtlasFormat::U16.cell_bytes() / 65_536, 8);
+}
+
+#[test]
+fn the_chunk_estimate_charges_padded_cells_and_the_full_indirection_grid() {
+    // HLD 30. Three visible U16 cells occupy 3 * 64^3 * 2 bytes
+    // even at a clipped edge. Every one of the 12 grid entries costs 4 bytes.
+    let footprint = AtlasFormat::U16.chunk_footprint(3, 12);
+    assert!(footprint.is_some());
+    if let Some(footprint) = footprint {
+        assert_eq!(footprint.cells, 3);
+        assert_eq!(footprint.grid_bricks, 12);
+        assert_eq!(footprint.cell_bytes, 1_572_864);
+        assert_eq!(footprint.indirection_bytes, 48);
+        assert_eq!(footprint.estimated_bytes, 1_572_912);
+    }
 }
 
 #[test]
@@ -1055,4 +1071,31 @@ fn pressure_with_pins_and_speculation_reuses_a_slot_without_colliding() {
         assert!(residency.is_resident(key));
         assert_eq!(residency.cell_index(key), Some(index));
     }
+}
+
+#[test]
+fn one_volume_pins_and_releases_each_timepoint_independently() {
+    let zero = key(7, [0, 0, 0]);
+    let one = BrickKey { time: 1, ..zero };
+    let mut residency = small(12);
+    let Some(trial) = residency
+        .begin(AtlasFormat::U16, &[zero, one], 1, false)
+        .ok()
+    else {
+        unreachable!("two timepoints fit");
+    };
+    assert_eq!(trial.upload.len(), 2);
+    residency.commit(trial);
+    residency.unpin(&zero);
+    residency.unpin(&one);
+    assert_ne!(residency.cell_index(&zero), residency.cell_index(&one));
+    assert!(residency.pin(&zero));
+    assert!(residency.pin(&one));
+    assert_eq!(residency.release_timepoint(zero.volume, zero.time), 0);
+    residency.unpin(&zero);
+    assert_eq!(residency.release_timepoint(zero.volume, zero.time), 1);
+    assert!(!residency.is_resident(&zero));
+    assert!(residency.is_resident(&one));
+    residency.unpin(&one);
+    assert_eq!(residency.release_volume(zero.volume), 1);
 }

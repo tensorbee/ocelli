@@ -205,10 +205,27 @@ impl Volume {
         volume: VolumeId,
         out: &mut Vec<BrickKey>,
     ) -> Result<(), SelectError> {
+        self.select_bricks_at_time(view, level, footprint, volume, 0, out)
+    }
+
+    /// Select one timepoint's bricks using the same spatial rule as an ordinary volume.
+    ///
+    /// # Errors
+    /// The same refusals as [`Self::select_bricks`].
+    pub fn select_bricks_at_time(
+        &self,
+        view: &ViewBox,
+        level: u32,
+        footprint: Footprint,
+        volume: VolumeId,
+        time: u32,
+        out: &mut Vec<BrickKey>,
+    ) -> Result<(), SelectError> {
         let view = checked(view)?;
         let full = *self.level(0).map_err(SelectError::Volume)?;
         let coarse = *self.level(level).map_err(SelectError::Volume)?;
-        let grid = self.brick_grid_at(level).map_err(SelectError::Volume)?;
+        let mut grid = self.brick_grid_at(level).map_err(SelectError::Volume)?;
+        grid.time = time;
         let origin = DVec3::new(self.origin.x, self.origin.y, self.origin.z);
         if !origin.is_finite()
             || full
@@ -234,6 +251,7 @@ impl Volume {
                     if !separated(&view, centre, self, half) {
                         out.push(BrickKey {
                             volume,
+                            time: grid.time,
                             level,
                             brick,
                         });

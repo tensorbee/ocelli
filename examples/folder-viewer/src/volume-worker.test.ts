@@ -1722,11 +1722,11 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   });
 
   it("batches two applied ray cameras on the frame boundary", async () => {
-    // F-120 and F-122: 180-byte records. Bytes 92 to 108 are the level
+    // F-124 extends the fixed ray record to 188 bytes. Bytes 92 to 108 are the level
     // readout and bytes 108 to 180 the budget, charge and residency trace.
-    const record = new Uint8Array(360);
+    const record = new Uint8Array(376);
     const view = new DataView(record.buffer);
-    for (const [offset, azimuth] of [[0, 330], [180, 45]] as const) {
+    for (const [offset, azimuth] of [[0, 330], [188, 45]] as const) {
       view.setBigUint64(offset + 4, BigInt(RESIDENCY), true);
       [azimuth, 18, 1.5, -3, 2].forEach((value, index) => view.setFloat64(offset + 12 + index * 8, value, true));
       [600, 400, 1, 4].forEach((value, index) => view.setUint32(offset + 52 + index * 4, value, true));
@@ -1742,9 +1742,10 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       view.setBigUint64(offset + 156, 5n, true);
       view.setBigUint64(offset + 164, 6n, true);
       view.setBigUint64(offset + 172, 4n, true);
+      view.setUint32(offset + 184, 1, true);
     }
     [0, 2, 3, 4].forEach((value, index) => view.setUint32(92 + index * 4, value, true));
-    [3, 0, 0, 0].forEach((value, index) => view.setUint32(180 + 92 + index * 4, value, true));
+    [3, 0, 0, 0].forEach((value, index) => view.setUint32(188 + 92 + index * 4, value, true));
     const calls: number[][] = [];
     const views: { input: DataView; output: DataView }[] = [];
     const fixture = makeGlue({ volume_draw_rays: (input: DataView, output: DataView, count: number) => {
@@ -1757,7 +1758,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
           input.getFloat64(at + 48, true), input.getUint32(at + 56, true),
         ]);
       }
-      new Uint8Array(output.buffer).set(record.subarray(0, count * 180));
+      new Uint8Array(output.buffer).set(record.subarray(0, count * 188));
       if (views.length === 2) output.setFloat64(12, input.getFloat64(8, true), true);
       return true;
     } });
@@ -1868,6 +1869,68 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     apply.mockImplementationOnce(() => true);
     send(realm, { ...request, id: 52 });
     expect(await waitReply(52, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+  });
+
+  it("prices an addressed ray without flushing queued draws or inventing a price on refusal", async () => {
+    // F-123's fixed cost record prices three U16 cells and twelve indirection
+    // entries: 3 * 64^3 * 2 bytes plus 12 * 4 bytes.
+    const estimate = vi.fn((input: DataView, output: DataView) => {
+      expect(input.byteLength).toBe(64);
+      expect(output.byteLength).toBe(80);
+      expect(input.getUint32(0, true)).toBe(2);
+      expect(input.getUint32(4, true)).toBe(RESIDENCY);
+      expect(input.getUint32(12, true)).toBe(1);
+      expect(input.getFloat64(48, true)).toBe(2.5);
+      expect(input.getFloat64(56, true)).toBe(0.25);
+      output.setUint32(8, 1, true);
+      output.setUint32(12, 3, true);
+      output.setUint32(16, 12, true);
+      output.setBigUint64(24, 1_572_864n, true);
+      output.setBigUint64(32, 48n, true);
+      output.setBigUint64(40, 1_572_912n, true);
+      output.setBigUint64(48, 268_435_456n, true);
+      output.setBigUint64(56, 4_194_304n, true);
+      output.setUint32(64, input.getUint32(8, true), true);
+      return true;
+    });
+    const draw = vi.fn(() => true);
+    const realm = await bindCell(makeGlue({ volume_ray_cost: estimate, volume_draw_rays: draw }));
+    const camera = { viewport: 2, generation: 1, series: SERIES,
+      azimuthDeg: 0, elevationDeg: 0, panXmm: 0, panYmm: 0, zoom: 2.5, depth: 0.25 };
+    const request = { ...camera, kind: "ray-cost", sequence: 41, residencyId: RESIDENCY };
+    send(realm, { ...request, id: 71, generation: 0 });
+    expect(await waitReply(71, "status")).toMatchObject({ ok: false, name: "InvalidValue" });
+    send(realm, { ...request, id: 70, residencyId: RESIDENCY + 1 });
+    expect(await waitReply(70, "status")).toMatchObject({ ok: false, name: "wrong-residency" });
+    expect(estimate).not.toHaveBeenCalled();
+
+    send(realm, { ...request, id: 72 });
+    expect(await waitReply(72, "rayCost")).toEqual({
+      kind: "rayCost", id: 72, ok: true, viewport: 2, generation: 1, residencyId: RESIDENCY,
+      sequence: 41, level: 1, visible: 3, total: 12, cellBytes: 1_572_864n,
+      indirectionBytes: 48n, estimatedBytes: 1_572_912n, budgetBytes: 268_435_456n, usedBytes: 4_194_304n,
+    });
+    for (const [state, name] of [[3, "pyramid-budget"], [5, "pyramid-pending"], [6, "incomplete-volume"]] as const) {
+      estimate.mockImplementationOnce((input, output) => {
+        output.setUint32(4, state, true);
+        output.setUint32(64, input.getUint32(8, true), true);
+        return true;
+      });
+      const id = 73 + state;
+      send(realm, { ...request, id, sequence: id });
+      const refusal = await waitReply(id, "status");
+      expect(refusal).toMatchObject({ ok: false, name });
+      expect(refusal).not.toHaveProperty("estimatedBytes");
+    }
+    estimate.mockImplementationOnce(() => true);
+    send(realm, { ...request, id: 80, sequence: 80 });
+    expect(await waitReply(80, "status")).toMatchObject({ ok: false, name: "no-view" });
+
+    send(realm, { ...camera, kind: "ray", id: 74 });
+    send(realm, { ...request, id: 75, sequence: 43 });
+    expect(await waitReply(75, "status")).toMatchObject({ ok: false, name: "ray-not-presented" });
+    expect(estimate).toHaveBeenCalledTimes(5);
+    expect(draw).not.toHaveBeenCalled();
   });
 
   it("rejects stale and malformed appearance commands before native writes and names native refusal", async () => {

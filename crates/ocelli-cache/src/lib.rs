@@ -42,7 +42,7 @@ pub mod tier;
 
 pub use brick::{
     AtlasFormat, Brick, BrickCache, BrickError, BrickGrid, BrickKey, BrickSample, BrickWidth,
-    ReleaseSummary, Residency, ResidencyConfig, ResidencyStats, Trial, VolumeId,
+    ChunkFootprint, ReleaseSummary, Residency, ResidencyConfig, ResidencyStats, Trial, VolumeId,
 };
 pub use image::{
     CacheEvent, CacheEvents, CommittedFrame, CommittedSource, CompactSamples, ContentId,

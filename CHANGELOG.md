@@ -8,6 +8,16 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Changed
 
+- Verified local 4D stacks show independent **Slice** and **Time** controls
+  below the image. Cine advances Time on the selected Slice. Ordinary
+  stacks keep the single image scrubber.
+- Local 4D volume and MPR views offer a **Time** control that preserves
+  the slice, camera and window. Each viewport holds its own timepoint and
+  keeps the previous image if a change is refused.
+- Preview the GPU chunk cost of a proposed 3D zoom in the View sidebar.
+  The estimate shows the selected level, brick counts and byte budget.
+  Apply uses the existing admission checks and keeps the current image
+  when the device refuses the proposed view.
 - The folder viewer adjusts 3D sampling as the level of detail changes.
   Use **Depth** to move through a section of the volume and **Reset view**
   to return to the whole volume. The viewer keeps recently used bricks
@@ -26,6 +36,9 @@ against a fresh render. See `docs/RELEASE.md`.
 - The folder viewer groups tools into ribbon tabs and adds View,
   Annotations and Segmentation tabs at the side. The frame scrubber
   stays below the image during playback and tool changes.
+- Choose **File timing** or **Custom FPS** beside FPS in the Playback
+  ribbon. The viewer uses the saved custom rate for steps without usable
+  file timing.
 
 - Updated compatible locked dependencies for build and test tools. The
   packaged document reader and writer remain independent of `dcmjs`

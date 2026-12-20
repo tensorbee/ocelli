@@ -684,12 +684,18 @@
     min-width: 0;
   }
   #scrub { flex: 1; min-width: 40px; accent-color: var(--ui-focus, #d0d0d0); }
+  #axis-rails:not([hidden]) { display: flex; flex: 1; min-width: 0; gap: 12px; }
+  #axis-rails .axis-rail { display: flex; flex: 1; min-width: 0; align-items: center; gap: 6px; }
+  #axis-rails input { flex: 1; min-width: 28px; accent-color: var(--ui-focus, #d0d0d0); }
+  #axis-rails output { white-space: nowrap; }
+  #axis-note { color: var(--muted); font-size: 12px; }
   #fps { width: 72px; accent-color: var(--ui-focus, #d0d0d0); }
   #counter, .scrubber label, #fps-value { color: var(--muted); font-variant-numeric: tabular-nums; }
   #counter { min-width: 64px; text-align: right; }
   #fps:disabled { opacity: 0.45; }
-  #use-slider { font-size: 12px; padding: 2px 8px; white-space: nowrap; }
-  #use-slider.active { background: var(--on); color: var(--on-ink); border-color: var(--on); }
+  #timing-file, #timing-custom { font-size: 12px; padding: 2px 8px; white-space: nowrap; }
+  #timing-file.active, #timing-custom.active { background: var(--on); color: var(--on-ink); border-color: var(--on); }
+  #timing-file:disabled { opacity: 0.45; }
   #cine-line { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
   /* The lead ruling after review pass 10, D2: while a sculpt is held the
      hold class on the document root takes pointer input away from the
@@ -1227,8 +1233,12 @@
   </div>
   <div role="tabpanel" id="ribbon-panel-playback" aria-labelledby="ribbon-tab-playback" class="ribbon-panel" hidden>
     <button type="button" class="icon" id="play" aria-label="Play" data-key="Space"><svg class="i"><use href="#i-play"/></svg><span class="sr">Play</span></button>
-    <label class="ribbon-fps">FPS <input id="fps" type="range" min="1" max="30" value="10"></label>
-    <span id="fps-value">10</span>
+    <div class="ribbon-fps" role="group" aria-label="Frame timing">
+      <button type="button" id="timing-file" aria-pressed="true">File timing</button>
+      <button type="button" id="timing-custom" aria-pressed="false">Custom FPS</button>
+      <label>FPS <input id="fps" type="range" min="1" max="30" value="10"></label>
+      <span id="fps-value">10</span>
+    </div>
   </div>
   <div role="tabpanel" id="ribbon-panel-image" aria-labelledby="ribbon-tab-image" class="ribbon-panel" hidden>
     <button type="button" class="icon" id="tool-wl" aria-label="Window level" data-key="W"><svg class="i"><use href="#i-wl"/></svg><span class="sr">W/L</span></button>
@@ -1344,6 +1354,10 @@
         <input class="mpr-ray-depth" data-ray-depth type="range" min="0" max="1" step="0.01" value="0.5" aria-label="3D depth position">
         <span class="mpr-ray-depth-readout" role="status"></span>
       </label>
+      <label class="mpr-time-field" hidden>Time
+        <input class="mpr-time" type="range" min="0" max="0" step="1" value="0" data-volume-time aria-label="Volume timepoint">
+        <span class="mpr-time-readout" role="status"></span>
+      </label>
       <button class="mpr-ray-reset" type="button" hidden>Reset view</button>
       <span class="mpr-ray-progress" role="status" hidden></span>
       <span class="mpr-ray-lod" role="status" hidden></span>
@@ -1418,10 +1432,22 @@
   <input id="note" hidden placeholder="Type a note, then press Enter">
 </div>
 <div class="scrubber">
-  <button type="button" id="use-slider" aria-pressed="false" hidden>Use the slider</button>
   <span id="cine-line"></span>
   <input id="scrub" type="range" min="0" max="0" value="0" disabled aria-label="Image in series">
   <span id="counter">0 / 0</span>
+  <div id="axis-rails" hidden>
+    <div class="axis-rail">
+      <label for="slice-scrub" class="sr">Slice</label>
+      <input id="slice-scrub" type="range" min="0" max="0" value="0" disabled>
+      <output id="slice-counter" for="slice-scrub"></output>
+    </div>
+    <div class="axis-rail">
+      <label for="time-scrub" class="sr">Time</label>
+      <input id="time-scrub" type="range" min="0" max="0" value="0" disabled>
+      <output id="time-counter" for="time-scrub"></output>
+    </div>
+  </div>
+  <span id="axis-note" role="status" hidden></span>
 </div>
 <p id="sentence"></p>
 <p id="prefs-note" class="note-text" hidden></p>
@@ -1433,6 +1459,18 @@
   </div>
   <section id="ecg-controls" hidden aria-label="Waveform controls"></section>
   <div role="tabpanel" id="sidebar-panel-view" aria-labelledby="sidebar-tab-view" class="sidebar-panel">
+  <section id="ray-cost" role="group" aria-label="Chunk cost" hidden>
+    <h2>CHUNK COST</h2>
+    <label class="profile-row">Proposed zoom
+      <input id="ray-cost-zoom" type="number" min="0.125" step="any" value="1" required>
+    </label>
+    <div class="sidebar-actions">
+      <button id="ray-cost-preview" type="button">Preview</button>
+      <button id="ray-cost-apply" type="button" disabled>Apply</button>
+      <button id="ray-cost-cancel" type="button">Cancel</button>
+    </div>
+    <p id="ray-cost-summary" class="note-text" role="status"></p>
+  </section>
   <section>
     <h2>WINDOW</h2>
     <div id="window-list"></div>
@@ -2018,12 +2056,19 @@ const cursorButton = document.getElementById("toggle-cursor");
 const lensButton = document.getElementById("toggle-lens");
 const scrubber = document.getElementById("scrub");
 const counter = document.getElementById("counter");
+const axisRails = document.getElementById("axis-rails");
+const sliceScrub = document.getElementById("slice-scrub");
+const timeScrub = document.getElementById("time-scrub");
+const sliceCounter = document.getElementById("slice-counter");
+const timeCounter = document.getElementById("time-counter");
+const axisNote = document.getElementById("axis-note");
 const tileButton = document.getElementById("tile-mode");
 const keyButton = document.getElementById("key-image");
 const playButton = document.getElementById("play");
 const fpsInput = document.getElementById("fps");
 const fpsValue = document.getElementById("fps-value");
-const useSliderButton = document.getElementById("use-slider");
+const timingFileButton = document.getElementById("timing-file");
+const timingCustomButton = document.getElementById("timing-custom");
 const cineLine = document.getElementById("cine-line");
 const profileSelect = document.getElementById("mouse-profile");
 const mouseKeys = document.getElementById("mouse-keys");
@@ -2220,9 +2265,11 @@ let showMag = false;
 let showLetters = true;
 let playing = false;
 let playToken = 0;
-// "Use the slider" hands the rate back from the file's Frame Time. A step
-// that took longer than the file's interval marks play as late.
-let useSlider = false;
+// "File timing" hands the rate to the file's own Frame Time or video stream
+// interval. "Custom FPS" hands it to the slider. The choice is session-only
+// and returns to File timing on reload. A step that took longer than the
+// file's interval marks play as late.
+let timingMode = "file";
 let playLate = false;
 let cineShown = "";
 let headerRows = [];
@@ -2236,6 +2283,14 @@ let headerMatchAt = -1;
 let nextNote = 1;
 let selected = null;
 let drag = null;
+const rayCostPanel = document.getElementById("ray-cost");
+const rayCostZoom = document.getElementById("ray-cost-zoom");
+const rayCostPreview = document.getElementById("ray-cost-preview");
+const rayCostApply = document.getElementById("ray-cost-apply");
+const rayCostCancel = document.getElementById("ray-cost-cancel");
+const rayCostSummary = document.getElementById("ray-cost-summary");
+let rayCostProposal = null;
+let rayCostShownSummary = "";
 let draft = null;
 // The ring the last batched spline or livewire preview request returned,
 // drawn until the next frame's request replaces it.
@@ -2730,6 +2785,7 @@ function blankViewport(cell) {
     // residency this cell's hold names. The dirty flags mark the batched
     // request the next animation frame sends, one per cell per frame.
     mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
+    mprTime: 0, mprTimeCount: 1, mprTimeAttempt: null, mprTimeReady: null,
     mprRayControls: null, mprRayFacts: null, mprCapacityZoom: 0,
     mprConstructPending: null,
     mprFusion: null,
@@ -3478,6 +3534,7 @@ function remotePrepareActivation(vp) {
 function remoteSyncViewportChrome(vp) {
   const owner = remoteOwnerAt(vp);
   if (!vp || vp.cell !== activeCell || !remoteOwns(vp) || owner?.vp !== vp) return false;
+  syncAxisControls(null, null);
   const plane = vp.mprRemote?.shown;
   if (plane) syncRemoteMprScrubber(vp);
   else {
@@ -5409,6 +5466,7 @@ function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
     document.getElementById("source-dicomweb").setAttribute("aria-expanded", "true");
   }
   remoteSyncViewportChrome(vp);
+  if (vp.cell === activeCell) syncCineLine();
   if (owner.sourceKind === 1) syncSignalControls();
   if (owner.sourceKind === 1) remoteLayoutWaveform(vp);
   remoteState((owner.sourceKind === 1
@@ -5709,8 +5767,14 @@ fpsInput.value = String(prefs.values.cineFps);
 fpsValue.textContent = fpsInput.value;
 setViewerSelect(defaultPresetSelect, prefs.values.defaultPreset);
 paintPrefsNote();
-useSliderButton.addEventListener("click", () => {
-  useSlider = !useSlider;
+timingFileButton.addEventListener("click", () => {
+  if (timingRefused() || timingFileButton.disabled) return;
+  timingMode = "file";
+  syncCineLine();
+});
+timingCustomButton.addEventListener("click", () => {
+  if (timingRefused()) return;
+  timingMode = "custom";
   syncCineLine();
 });
 for (const name of TOOLS) {
@@ -6178,6 +6242,8 @@ scrubber.addEventListener("input", () => {
   if (!remoteLocalAction(vp)) return;
   showIndex(vp, Number(scrubber.value));
 });
+sliceScrub.addEventListener("input", () => setAxisSlice(activeViewport(), sliceScrub.valueAsNumber));
+timeScrub.addEventListener("input", () => setAxisTime(activeViewport(), timeScrub.valueAsNumber));
 wrap.addEventListener("contextmenu", (event) => event.preventDefault());
 // A double click finishes a spline or livewire draft,
 // LivewireContourTool.js 162 to 188.
@@ -7220,6 +7286,8 @@ async function readFolder(fileList) {
   // F-215. An SR or Key Object Selection is a document, not a series.
   const documents = found.filter((row) => DOCUMENT_CLASSES.includes((row.info || {}).sopClassUid));
   groupSeries(found.filter((row) => !documents.includes(row) && (row.info || {}).sopClassUid !== GSPS_CLASS));
+  await identifyTimeAxes(seriesList, () => generation === currentGeneration && opened === openIds);
+  if (generation !== currentGeneration || opened !== openIds) return;
   refillCompare();
   const skipText = skipped ? " Skipped " + skipped + " files that are not DICOM Part 10." : "";
   const failText = failed ? " " + failed + " files could not be read." : "";
@@ -7303,6 +7371,41 @@ function groupSeries(found) {
     for (const image of series.images) image.availableIndex = videoImage(image) && !image.video.source ? null : availableIndex++;
   }
   if (masks) showAcquiredSegPicker(masks);
+}
+
+// The local Rust route validates time, geometry and the dense inverse in
+// the exact order groupSeries produced. The page passes plane tokens unread.
+async function identifyTimeAxes(series, stillOpen) {
+  for (const record of series) {
+    if (!stillOpen()) return;
+    if (!record.images.some(({ info }) => info.temporalPositions || info.temporalError)) continue;
+    const malformed = record.images.find(({ info }) => info.temporalError);
+    if (malformed || record.omitted || record.images.length > FRAME_LIST_CAP) {
+      record.timeError = malformed?.info.temporalError || "temporal-gap";
+      continue;
+    }
+    const descriptors = record.images.map(({ info, frame }) => [
+      info.temporalPositions?.[frame] ?? null,
+      info.temporalCount ?? null,
+      info.frameOfReferenceUid || null,
+      info.planes?.[frame] ?? null,
+    ]);
+    try {
+      const response = await fetch("/time-groups", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(descriptors),
+      });
+      const axis = await response.json();
+      if (!stillOpen() || seriesByKey.get(record.key) !== record) return;
+      if (!response.ok) record.timeError = axis?.reason || "invalid-time-groups";
+      else if (axis && Array.isArray(axis.timeGroups) && axis.inverse?.length === record.images.length) {
+        if (axis.timeGroups.length > 1) record.timeAxis = axis;
+      } else if (axis !== null || descriptors.some((descriptor) => descriptor[1] > 1)) {
+        record.timeError = "invalid-time-groups";
+      }
+    } catch {
+      if (stillOpen()) record.timeError = "time-groups-unavailable";
+    }
+  }
 }
 
 function segEditorPresentationReason(vp, historyStep = null) {
@@ -8499,15 +8602,108 @@ function directionOf(vp, previous, next, count) {
   return forward <= backward ? 1 : -1;
 }
 
+// The local route has already verified the time groups against this display order.
+function axisLayout(series) {
+  const groups = series?.timeAxis?.timeGroups;
+  const slices = groups?.[0]?.length ?? 0;
+  return groups?.length > 1 && slices > 1
+    ? { fourD: true, times: groups.length, slices }
+    : { fourD: false };
+}
+
+function axisForward(series, index) {
+  const pair = series?.timeAxis?.inverse[index];
+  return pair ? { time: pair[0], slice: pair[1] } : null;
+}
+
+function axisInverse(series, slice, time) {
+  return series?.timeAxis?.timeGroups[time]?.[slice] ?? null;
+}
+
+function localFrameAxis(vp, series) {
+  return axisLayout(series).fourD && vp && !vp.mprMode && !vp.signalDisplayed &&
+    !vp.signalRequest && !remoteOwns(vp);
+}
+
+function displayedAxisIndex(vp, series) {
+  // showIndex names its request before it paints. Preserve the coordinate
+  // the reader sees while that request is still in flight.
+  return series.images.indexOf(displayedImage(vp));
+}
+
+async function showAxisIndex(vp, series, index) {
+  if (!Number.isInteger(index)) return false;
+  if (index === vp.viewIndex && (vp.mainBusy || vp.paintedImage === series.images[index])) return false;
+  const accepted = await showIndex(vp, index);
+  if (seriesOf(vp) === series && localFrameAxis(vp, series)) commitLabels(vp);
+  return accepted;
+}
+
+function setAxisSlice(vp, slice) {
+  const series = seriesOf(vp);
+  if (!localFrameAxis(vp, series)) return;
+  if (sculpt) { commitLabels(vp); return; }
+  const current = axisForward(series, displayedAxisIndex(vp, series));
+  if (current) return showAxisIndex(vp, series, axisInverse(series, slice, current.time));
+}
+
+function setAxisTime(vp, time) {
+  const series = seriesOf(vp);
+  if (!localFrameAxis(vp, series)) return;
+  if (sculpt) { commitLabels(vp); return; }
+  const current = axisForward(series, displayedAxisIndex(vp, series));
+  if (current) return showAxisIndex(vp, series, axisInverse(series, current.slice, time));
+}
+
+function syncAxisControls(vp, series, index = vp?.viewIndex) {
+  const local = vp && !vp.mprMode && !vp.signalDisplayed && !vp.signalRequest && !remoteOwns(vp);
+  const layout = axisLayout(series);
+  const pair = local && layout.fourD ? axisForward(series, index) : null;
+  const shown = Boolean(pair);
+  axisRails.hidden = !shown;
+  scrubber.hidden = shown;
+  counter.hidden = shown;
+  axisNote.hidden = !local || shown || !series?.timeError;
+  const note = axisNote.hidden ? "" : `Separate Time is unavailable (${series.timeError}).`;
+  if (axisNote.textContent !== note) axisNote.textContent = note;
+  if (!pair) return false;
+  sliceScrub.max = String(layout.slices - 1);
+  sliceScrub.value = String(pair.slice);
+  sliceScrub.disabled = false;
+  timeScrub.max = String(layout.times - 1);
+  timeScrub.value = String(pair.time);
+  timeScrub.disabled = false;
+  sliceCounter.textContent = `Slice ${pair.slice + 1} / ${layout.slices}`;
+  timeCounter.textContent = `Time ${pair.time + 1} / ${layout.times}`;
+  return true;
+}
+
 function commitLabels(vp) {
   // A remote frame owns the cell: its status and scrub extent are set at
   // activation from the record, never from the local series.
   if (remoteOwns(vp) || vp.mprRemote?.shown || vp.signalDisplayed) return;
   if (vp.cell !== activeCell) return;
+  if (vp.mprTimeCount > 1 && mprCell(vp)) {
+    syncAxisControls(null, null);
+    const drawn = vp.mprShownSnap;
+    const extent = drawn ? volumeAxisExtent(drawn.mode, vp.mprExtents) : 0;
+    const index = extent ? drawn.index : 0;
+    scrubber.disabled = !extent || extent <= 1 || volumeBetweenOwns(vp);
+    scrubber.max = String(extent ? extent - 1 : 0);
+    scrubber.value = String(index);
+    counter.textContent = extent ? `Slice ${index + 1} / ${extent}` : "";
+    syncCineLine();
+    return;
+  }
   const image = displayedImage(vp);
   const series = image ? seriesByKey.get(image.seriesKey) : seriesOf(vp);
   if (!series) return;
   const index = image ? Math.max(0, series.images.indexOf(image)) : vp.viewIndex;
+  if (syncAxisControls(vp, series, index)) {
+    paintMarks();
+    syncCineLine();
+    return;
+  }
   const count = series.images.length;
   scrubber.disabled = count <= 1 || volumeBetweenOwns(vp);
   scrubber.max = String(Math.max(0, count - 1));
@@ -8582,6 +8778,7 @@ function placeSignalControls(controls, remote) {
 }
 
 function syncSignalControls() {
+  syncAxisControls(null, null);
   const controls = document.getElementById("ecg-controls");
   if (!controls) return;
   const vp = activeViewport();
@@ -8931,6 +9128,7 @@ function drawSignal(vp, owner) {
     if (!owner.readyDone) retireSignalImageGestures(vp);
     if (owner.core.drawWaveform(owner.context, owner.record.samples, owner.record.header, owner.view, owner.width, owner.height) !== true) throw new Error("waveform-record");
     vp.signalDisplayed = true;
+    if (vp === activeViewport()) syncCineLine();
     hideFault(vp);
     dom.stage.hidden = false; dom.frame.hidden = false; dom.tiles.hidden = true; dom.empty.hidden = true;
     paintOverlays(vp); paintEdges(vp); renderInk(vp); clearImageLines(vp);
@@ -8983,7 +9181,15 @@ async function showIndex(vp, next, replaceRaySource = false) {
     const replaced = replaceRaySource || (Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey);
     if (!replaced && volumeBetweenOwns(vp)) return false;
     const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
-    if (vp.mprMode === "acquired") {
+    if (vp.mprMode === "acquired" && mprSeries.timeAxis && !replaced) {
+      const extent = mprSeries.timeAxis.timeGroups[vp.mprTime]?.length;
+      if (extent) {
+        const slice = ((next % extent) + extent) % extent;
+        vp.mprIndex = slice;
+        vp.viewIndex = slice;
+        vp.mprPendingStart = false;
+      }
+    } else if (vp.mprMode === "acquired") {
       const mprCount = mprSeries.images.length;
       const mprAt = ((next % mprCount) + mprCount) % mprCount;
       vp.viewIndex = mprAt;
@@ -9047,7 +9253,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
   const wrapped = ((next % count) + count) % count;
   vp.scrollDir = directionOf(vp, vp.viewIndex, wrapped, count);
   vp.viewIndex = wrapped;
-  positions.set(series.key, vp.viewIndex);
+  if (!localFrameAxis(vp, series)) positions.set(series.key, vp.viewIndex);
   const image = series.images[vp.viewIndex];
   // F-280, round 3. The retained kind is the last drawable destination's,
   // so an unreadable slice preserves the window and the invert, and a
@@ -9558,6 +9764,8 @@ function adoptGrey(vp, grey, image, key) {
   vp.overlayBits = grey.overlayBits;
   vp.shutterState = grey.shutter;
   vp.paintedImage = image;
+  // Reopening a temporal stack restores the last accepted Slice and Time.
+  if (localFrameAxis(vp, seriesOf(vp))) positions.set(image.seriesKey, vp.viewIndex);
   // F-246. A display reply's draw commits its mode and pixels together, and
   // the visible selector follows the committed state. A source-size reply
   // changes no mode, except that it is itself the Nearest trial's draw: the
@@ -12745,6 +12953,7 @@ async function scheduleLive(vp) {
   // animation frame's batched flush. No grey trial is fetched.
   if (mprCell(vp)) {
     vp.mprWindowDirty = true;
+    if (vp.mprMode === "ray") volumeClearRayCost(vp);
     volumeSchedule();
     return;
   }
@@ -16924,6 +17133,7 @@ function viewerPickerTarget(event) {
 
 function onKey(event) {
   if (viewerPickerTarget(event)) return;
+  if (timingButtonTarget(event)) return;
   if (event.key === "Escape") {
     const vp = activeViewport(), waveform = remoteWaveformInput(vp);
     if (waveform && (waveform.gesture || waveform.caliperEnabled || waveform.caliperPoints)) {
@@ -17093,6 +17303,11 @@ function zoomCentre(vp, factor) {
   copyZoom(vp);
 }
 
+function timingButtonTarget(event) {
+  return (event.key === " " || event.key === "Enter")
+    && (event.target === timingFileButton || event.target === timingCustomButton);
+}
+
 function typingTarget(event) {
   const node = event.target;
   if (!node || !node.tagName) return false;
@@ -17104,11 +17319,14 @@ function typingTarget(event) {
   // one fell through to the shortcuts: the digits chose window rows, an
   // arrow stepped the still index, "-" zoomed and Backspace deleted a
   // selected mark while the reader edited the angle.
-  // The Depth slider owns its arrows, Home and End. Keep this explicit
-  // so other range inputs retain their existing shortcut behavior.
+  // The Depth slider owns its arrows, Home and End. The rate slider owns
+  // them too, so its arrows change the rate and not the image. The frame
+  // scrubber stays outside this list because ArrowRight steps the image
+  // through the shortcut handler and Home uses the range's native key.
   return type === "text" || type === "search" || type === "number" ||
+    node.id === "fps" || node.id === "slice-scrub" || node.id === "time-scrub" ||
     Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position") ||
-      node.hasAttribute?.("data-ray-depth"));
+      node.hasAttribute?.("data-ray-depth") || node.hasAttribute?.("data-volume-time"));
 }
 
 function togglePlay() {
@@ -17134,9 +17352,20 @@ function startPlay() {
     let deadline = 0;
     while (playing && token === playToken) {
       const started = performance.now();
-      const wanted = upcomingImage(vp);
-      const accepted = await showIndex(vp, vp.viewIndex + 1);
+      const series = seriesOf(vp);
+      const expected = nextIndex(vp, undefined, series);
+      if (expected === null) { stopPlay(); break; }
+      const temporal = localFrameAxis(vp, series);
+      const wanted = series.images[expected % series.images.length];
+      const accepted = await showIndex(vp, expected);
       if (!playing || token !== playToken) break;
+      if (temporal && (seriesOf(vp) !== series || vp.viewIndex !== expected)) {
+        timingVideo = null;
+        deadline = 0;
+        await delay(stepInterval(currentImage(vp), upcomingImage(vp)));
+        continue;
+      }
+      if (temporal && accepted !== true) { stopPlay(); break; }
       if (videoImage(wanted) && (accepted !== true || vp.paintedImage !== wanted)) { stopPlay(); break; }
       const current = currentImage(vp);
       const next = upcomingImage(vp);
@@ -17172,16 +17401,26 @@ function stopPlay() {
   syncCineLine();
 }
 
+function nextIndex(vp, index, series = seriesOf(vp)) {
+  if (!series?.images.length) return null;
+  if (localFrameAxis(vp, series)) {
+    const pair = axisForward(series, index ?? displayedAxisIndex(vp, series));
+    if (pair) return axisInverse(series, pair.slice, (pair.time + 1) % series.timeAxis.timeGroups.length);
+  }
+  const next = (index ?? vp.viewIndex) + 1;
+  return vp.mprMode ? next : next % series.images.length;
+}
+
 function upcomingImage(vp) {
   const series = seriesOf(vp);
-  if (!series || !series.images.length) return null;
-  return series.images[(vp.viewIndex + 1) % series.images.length];
+  const next = nextIndex(vp, undefined, series);
+  return next === null ? null : series.images[next % series.images.length];
 }
 
 // The file's interval in milliseconds from `from` to `to`, or null. PS3.3
 // C.7.6.5.1.1 gives Frame Time as the interval between frames of one
-// multi-frame object, so a step to another file, or any step while "Use the
-// slider" is on, has none.
+// multi-frame object, so a step to another file, or any step while Custom FPS
+// is on, has none.
 function videoInterval(from, to) {
   if (!videoImage(from) || !videoImage(to) || from.file !== to.file ||
       from.video !== to.video || !from.video.source || !folderVideoModule) return null;
@@ -17189,7 +17428,7 @@ function videoInterval(from, to) {
 }
 
 function fileInterval(from, to) {
-  if (useSlider) return null;
+  if (timingMode === "custom") return null;
   if (videoImage(from) || videoImage(to)) return videoInterval(from, to);
   if (!sameFileNext(from, to)) return null;
   const info = from.info;
@@ -17204,6 +17443,16 @@ function sameFileNext(from, to) {
   return Boolean(from && to && from !== to && from.file === to.file);
 }
 
+// Whether the displayed step can use the file's own timing: Frame Time
+// between frames of one multi-frame object, or one video stream's interval.
+// PS3.3 C.7.6.5.1.1.
+function fileTimingOffered(image, next) {
+  if (videoImage(image)) return videoInterval(image, next) !== null;
+  const info = image ? image.info : null;
+  const ms = Number(info && info.frameTimeMs);
+  return Boolean(info && sameFileNext(image, next) && info.cine === "frame-time" && Number.isFinite(ms) && ms > 0);
+}
+
 // The wait between two images in milliseconds. The file's Frame Time comes
 // first and the slider otherwise.
 function stepInterval(from, to) {
@@ -17213,16 +17462,18 @@ function stepInterval(from, to) {
 }
 
 // The line beside the slider names where the rate of the outlined viewport's
-// image comes from. The slider is disabled while the file's Frame Time is in
-// use, and "Use the slider" is offered only then.
+// image comes from. In File timing the slider is disabled while the file's
+// own timing is in use, and the line names the slider for a step it cannot
+// time or when Custom FPS is selected.
 function cineText(image, next) {
   const info = image ? image.info : null;
-  if (!info) return "";
+  if (!image) return "This cell shows no image. The rate is the slider.";
+  if (!info) return "This image gives no timing. The rate is the slider.";
   if (videoImage(image)) {
     const interval = videoInterval(image, next);
     if (interval === null) return "Video stream timing is unavailable for this step. The rate is the slider.";
     const head = "Video stream interval " + interval + " ms";
-    if (useSlider) return head + ". The rate is the slider.";
+    if (timingMode === "custom") return head + ". The rate is the slider.";
     return playing && playLate ? head + ". Playing slower than the stream asks." : head;
   }
   const cine = info.cine;
@@ -17230,7 +17481,7 @@ function cineText(image, next) {
   if (cine === "frame-time" && Number.isFinite(ms) && ms > 0) {
     if (!sameFileNext(image, next)) return "Frame Time applies between frames of one file. The rate is the slider.";
     const head = "Frame Time " + ms + " ms, " + (1000 / ms).toFixed(1).replace(/\.0$/, "") + " per second, from the file";
-    if (useSlider) return head + ". The rate is the slider.";
+    if (timingMode === "custom") return head + ". The rate is the slider.";
     return playing && playLate ? head + ". Playing slower than the file asks." : head;
   }
   if (cine === "vector") return "This file gives a Frame Time Vector, which this page does not play. The rate is the slider.";
@@ -17240,23 +17491,57 @@ function cineText(image, next) {
   return "This file gives no Frame Time. The rate is the slider.";
 }
 
+// The refusal a waveform or a remote frame writes for the timing controls.
+// The sentence is the same one Play uses, so the disabled File timing button
+// and the line never disagree.
+function timingRefusalText(vp) {
+  if (vp?.signalDisplayed && !remoteOwns(vp)) return "Not available on a waveform.";
+  if (remoteOwns(vp)) return "Cine play is not available on the remote frame.";
+  return "";
+}
+
+function timingRefused() {
+  const text = timingRefusalText(activeViewport());
+  if (!text) return false;
+  if (text === "Not available on a waveform.") status.textContent = text;
+  else remoteState(text);
+  return true;
+}
+
+// The sentence and whether the displayed step has file timing. The line and
+// the two buttons read this one state so the disabled button and the reason
+// never disagree.
+function timingState(image, next) {
+  return { offered: fileTimingOffered(image, next), text: cineText(image, next) };
+}
+
+// File timing is shown and disabled when the step has none. Custom FPS is
+// then the effective mode, so the slider is enabled even though the preferred
+// mode is still File.
+function syncTimingControls(state) {
+  const custom = state.offered ? timingMode === "custom" : true;
+  timingFileButton.disabled = !state.offered;
+  timingFileButton.classList.toggle("active", !custom);
+  timingFileButton.setAttribute("aria-pressed", !custom ? "true" : "false");
+  timingCustomButton.classList.toggle("active", custom);
+  timingCustomButton.setAttribute("aria-pressed", custom ? "true" : "false");
+  fpsInput.disabled = !custom;
+}
+
 function syncCineLine() {
   const vp = activeViewport();
   const image = displayedImage(vp);
   const series = image ? seriesByKey.get(image.seriesKey) : null;
   const at = series ? series.images.indexOf(image) : -1;
-  const next = at >= 0 ? series.images[(at + 1) % series.images.length] : upcomingImage(vp);
-  const offered = videoImage(image) ? videoInterval(image, next) !== null : Boolean(sameFileNext(image, next) && image.info && image.info.cine === "frame-time" && Number(image.info.frameTimeMs) > 0);
-  const text = cineText(image, next);
-  const shown = text + "\0" + offered + "\0" + useSlider;
+  const next = at >= 0 ? series.images[nextIndex(vp, at, series) % series.images.length] : upcomingImage(vp);
+  const refused = timingRefusalText(vp);
+  const state = refused ? { offered: false, text: refused } : timingState(image, next);
+  const shown = state.text + "\0" + state.offered + "\0" + timingMode;
   if (shown === cineShown) return;
   cineShown = shown;
-  cineLine.textContent = text;
-  cineLine.title = text;
-  useSliderButton.hidden = !offered;
-  useSliderButton.classList.toggle("active", useSlider);
-  useSliderButton.setAttribute("aria-pressed", useSlider ? "true" : "false");
-  fpsInput.disabled = offered && !useSlider;
+  cineLine.textContent = state.text;
+  cineLine.title = state.text;
+  syncTimingControls(state);
 }
 
 function delay(ms) {
@@ -18901,6 +19186,9 @@ function ensureViewport(cell) {
       mprRayDepthField: node.querySelector(".mpr-ray-depth-field"),
       mprRayDepth: node.querySelector("input.mpr-ray-depth"),
       mprRayDepthReadout: node.querySelector(".mpr-ray-depth-readout"),
+      mprTimeField: node.querySelector(".mpr-time-field"),
+      mprTimeInput: node.querySelector(".mpr-time"),
+      mprTimeReadout: node.querySelector(".mpr-time-readout"),
       mprSolidMode: node.querySelector('.mpr-select option[value="solid"]'),
       mprRayProgress: node.querySelector(".mpr-ray-progress"),
       mprRayLod: node.querySelector(".mpr-ray-lod"),
@@ -18952,6 +19240,9 @@ function ensureViewport(cell) {
     });
     vp.dom.mprRayDepth.addEventListener("change", () => {
       volumeSetRayControls(vp, { depth: vp.dom.mprRayDepth.valueAsNumber });
+    });
+    vp.dom.mprTimeInput.addEventListener("change", () => {
+      volumeRequestTime(vp, vp.dom.mprTimeInput.valueAsNumber);
     });
     vp.dom.fusionOverlay.addEventListener("change", () => {
       const value = vp.dom.fusionOverlay.value;
@@ -19213,6 +19504,8 @@ function syncActiveOutline() {
 
 function syncControls() {
   const vp = activeViewport();
+  if (!vp || vp.mprMode || vp.signalDisplayed || remoteOwns(vp) || !displayedImage(vp)) syncAxisControls(null, null);
+  volumeSyncRayCost();
   syncSegEditor();
   remoteSyncPresets();
   if (remoteOwns(vp)) checksShown(checksRemoteTarget(vp));
@@ -20909,6 +21202,8 @@ function volumeEntryRefusal(vp) {
   if (vp?.mprRemote?.source || vp?.remoteMprSource) return null;
   if (vp?.remoteDisplayed) return "MPR requires a single-frame DICOMweb image with a held source.";
   if (!vp || !vp.seriesKey) return "Open a series in the cell before entering an MPR mode.";
+  const reason = seriesOf(vp)?.timeError;
+  if (reason) return `The volume timepoints could not be validated (${reason}).`;
   return null;
 }
 
@@ -21163,6 +21458,7 @@ let volumeRaf = 0;
 // The page's numeric series keys, one staged set per key, per spawn.
 const volumeSeriesIds = new Map();
 let volumeNextSeriesId = 1;
+let volumeTimeTail = Promise.resolve();
 // The staged record, S1 and D1: a key is "staging" while its bytes are in
 // flight, so three preset cells over one series post the bytes once, and
 // "resident" once a construct took them. The worker drops a series' staged
@@ -21254,6 +21550,7 @@ function volumeReply(message, source) {
     const vp = viewports[message.viewport];
     if (vp?.mprCaptureSent === message.id && vp.mprGeneration === message.generation) {
       vp.mprCaptureReplied = message.id;
+      if (vp.cell === activeCell && vp.mprMode === "ray") volumeSyncRayCost();
     }
   }
   const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
@@ -21350,7 +21647,9 @@ function volumeSchedule() {
 function volumeFlush() {
   for (const vp of shownViewports()) {
     if (!mprCell(vp) || !vp.mprResidency || vp.mprSegPending) continue;
+    if (vp.mprTimeReady?.draw) continue;
     if (vp.mprFusion && vp.mprMode !== "ray" && volumeFusionFlush(vp)) continue;
+    volumeFlushRayCost(vp);
     if (vp.mprResizeDirty) {
       vp.mprResizeDirty = false;
       volumeSendResize(vp);
@@ -21533,6 +21832,10 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   }
   const back = volumeFusionSource(vp);
   const local = localKey === undefined ? null : seriesByKey.get(localKey);
+  if (back?.localRecord?.timeAxis || local?.timeAxis || overlay?.mprTimeCount > 1) {
+    volumeRefuseSentence({ name: "temporal-fusion-unsupported" });
+    return;
+  }
   const front = local ? {
     record: local, key: localKey, identity: local.images[0]?.info, series: 0, residencyId: 0, claim: null,
   } : remote ? {
@@ -21996,6 +22299,11 @@ function volumeSetMode(vp, mode, remoteSource) {
   if (!vp || !vp.dom) return;
   if (mode === "solid") return;
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
+  if (vp.mprTimeReady?.draw) {
+    vp.mprTimeReady.modeChange = mode === vp.mprMode ? null : { mode, remoteSource };
+    syncVolumeBar(vp);
+    return;
+  }
   if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
@@ -22025,7 +22333,9 @@ function volumeSetMode(vp, mode, remoteSource) {
     // A fresh entry starts at the fit, so no earlier capacity retry is current.
     vp.mprCapacityZoom = 0;
     if (mode === "ray" || vp.mprMode === "ray" || vp.mprMode === "solid") vp.mprSendSeq += 1;
+    const leavingRay = vp.mprMode === "ray";
     vp.mprMode = mode;
+    if (leavingRay || mode === "ray") volumeClearRayCost(vp);
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
     // D2: the mode change marks the plane dirty and clears the previous
     // plane's facts, so the batched flush sends the new plane and no old
@@ -22052,7 +22362,9 @@ function volumeSetMode(vp, mode, remoteSource) {
     // The entry still index, D8's ruling: a named plane starts at the
     // centre of its own axis, the acquired plane at the slice holding the
     // image the cell left the stack with.
-    if (mode === "acquired") {
+    if (vp.mprTimeCount > 1 && (mode === "acquired" || mode === "axial")) {
+      volumeStartIndex(vp);
+    } else if (mode === "acquired") {
       vp.viewIndex = Number.isInteger(vp.mprStackIndex) ? vp.mprStackIndex : vp.viewIndex;
       const staged = vp.mprRemote
         ? vp.mprRemote.cohort?.selectedIndex ?? null
@@ -22101,6 +22413,8 @@ function volumeEnterCell(vp, mode, remoteSource) {
     status.textContent = refusal;
     return;
   }
+  const series = source ? null : seriesOf(vp);
+  const stackIndex = series?.timeAxis ? displayedAxisIndex(vp, series) : -1;
   if (vp.tileMode) setTileMode(vp, false, true);
   // F-283 AC15: the two link toggles do not follow the cell into an MPR
   // mode, because the volume worker draws the cell's plane. The held
@@ -22121,6 +22435,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
   if (vp.cell === activeCell) {
+    syncAxisControls(null, null);
     cancelSegGesture();
     hideSegCursor(vp);
     syncSegEditor();
@@ -22128,7 +22443,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   if (mode === "ray") vp.mprRayControls = volumeRayFit();
   vp.mprCapacityZoom = 0;
-  vp.mprStackIndex = vp.viewIndex;
+  vp.mprStackIndex = stackIndex >= 0 ? stackIndex : vp.viewIndex;
   // F-252. The layer is cleared when the cell enters an MPR mode.
   clearCursor(vp);
   // S1, review pass 1: the plane starts unturned, the way the flips stay
@@ -22168,6 +22483,8 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  if (vp.mprTimeAttempt) volumeCancelTime(vp);
+  const leavingRay = vp.mprMode === "ray";
   if (vp.pendingCapture?.volume) retireCapture(vp);
   volumeFusionSourceLeaving(vp);
   if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
@@ -22194,11 +22511,14 @@ function volumeLeaveCell(vp) {
     if (vp.remoteDisplayed) vp.dom.remoteWrap.hidden = false;
   }
   vp.mprMode = null;
+  if (leavingRay) volumeClearRayCost(vp);
   vp.mprSeg = null;
   vp.mprSegPending = null;
   vp.mprBetween = null;
   vp.mprGeneration += 1;
   vp.mprResidency = 0;
+  vp.mprTime = 0;
+  vp.mprTimeCount = 1;
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   vp.mprFacts = null;
   // F-252. The plane's stamp dies with the mode, and the layer is cleared:
@@ -22233,7 +22553,7 @@ function volumeLeaveCell(vp) {
   // A named plane's still index lived in viewIndex, D8: the stack image
   // the cell left with comes back, so the stack view and the series'
   // remembered position are the reader's own.
-  if ((named || remote) && Number.isInteger(vp.mprStackIndex) && vp.mprStackIndex >= 0) {
+  if ((named || remote || seriesOf(vp)?.timeAxis) && Number.isInteger(vp.mprStackIndex) && vp.mprStackIndex >= 0) {
     vp.viewIndex = vp.mprStackIndex;
     const series = remote ? null : seriesOf(vp);
     if (series) positions.set(series.key, vp.viewIndex);
@@ -22266,6 +22586,7 @@ function volumePrepareCell(vp) {
   if (refusal) { volumeSentence(refusal); return; }
   volumeFusionSourceLeaving(vp);
   if (!volumeEnsure()) return;
+  if (vp.mprTimeAttempt) volumeCancelTime(vp);
   // D8's ruling: the trap's fault text clears once a prepare starts, so a
   // cell whose plane is drawn again never keeps the dead cell's sentence
   // over the live plane.
@@ -22510,6 +22831,11 @@ function volumeStageSeries(vp, generation) {
     volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
     return;
   }
+  if (series.timeAxis) {
+    const time = series.timeAxis.inverse[vp.mprStackIndex]?.[0] ?? 0;
+    volumeRequestTime(vp, time);
+    return;
+  }
   const state = volumeStagedKeys.get(key);
   if (state && state !== "resident") {
     volumeStageWaiters.get(key).push({ vp, generation });
@@ -22584,6 +22910,186 @@ function volumeStageSeries(vp, generation) {
   }
 }
 
+function volumeTimeFields(vp) {
+  if (vp.mprTimeReady) return { time: vp.mprTimeReady.time };
+  return vp.mprTimeCount > 1 ? { time: vp.mprTime } : {};
+}
+
+function volumeSyncTime(vp) {
+  const { mprTimeField: field, mprTimeInput: input, mprTimeReadout: readout } = vp.dom;
+  const shown = mprCell(vp) && vp.mprTimeCount > 1;
+  if (field.hidden === shown) field.hidden = !shown;
+  if (!shown) return;
+  const max = String(vp.mprTimeCount - 1);
+  if (input.max !== max) input.max = max;
+  const value = String(vp.mprTime);
+  if (input.value !== value) input.value = value;
+  const pending = Boolean(vp.mprTimeAttempt);
+  if (input.disabled !== pending) input.disabled = pending;
+  const message = `${vp.mprTime + 1} of ${vp.mprTimeCount}`;
+  if (readout.textContent !== message) readout.textContent = message;
+}
+
+function volumeCancelTime(vp) {
+  const attempt = vp.mprTimeAttempt;
+  if (!attempt) return;
+  vp.mprTimeAttempt = null;
+  vp.mprTimeReady = null;
+  volumeDiscardTime(vp, attempt);
+  if (vp.cell === activeCell && vp.mprMode === "ray") volumeSyncRayCost();
+}
+
+function volumeDiscardTime(vp, attempt) {
+  if (attempt.worker === volumeWorker) {
+    volumeSend({ kind: "time-cancel", id: volumeNextId++, viewport: vp.cell,
+      generation: attempt.generation, series: attempt.seriesId, time: attempt.time,
+      attempt: attempt.id }, null, null);
+  }
+}
+
+function volumeRequestTime(vp, time) {
+  const series = seriesOf(vp);
+  const group = series?.timeAxis?.timeGroups?.[time];
+  if (!mprCell(vp) || !group?.length || vp.mprTimeAttempt || (vp.mprResidency && time === vp.mprTime)) return;
+  const attempt = {
+    series, group, time, times: series.timeAxis.timeGroups.length, id: volumeNextId++,
+    generation: vp.mprGeneration, worker: volumeWorker, seriesId: volumeViewportSeries(vp),
+  };
+  vp.mprTimeAttempt = attempt;
+  volumeClearRayCost(vp);
+  volumeSyncTime(vp);
+  volumeTimeTail = volumeTimeTail.then(() => volumeLoadTime(vp, attempt)).catch(() => {
+    if (vp.mprTimeAttempt !== attempt) return;
+    volumeCancelTime(vp);
+    volumeSyncTime(vp);
+    if (!vp.mprResidency) volumeLeaveCell(vp);
+    volumeSentence("The timepoint could not be loaded.");
+  });
+}
+
+async function volumeLoadTime(vp, attempt) {
+  const { generation, series, time, times, worker } = attempt;
+  const current = () => volumeWorker === worker && vp.mprGeneration === generation &&
+    vp.mprTimeAttempt === attempt && seriesOf(vp) === series && mprCell(vp);
+  const reply = await volumeAssembleTime(vp, attempt, current);
+  if (!current()) { volumeDiscardTime(vp, attempt); return; }
+  if (reply?.ok !== true || reply.time !== time || reply.times !== times ||
+      !Number.isSafeInteger(reply.residencyId) || reply.residencyId <= 0) {
+    volumeCancelTime(vp);
+    volumeSyncTime(vp);
+    if (!vp.mprResidency) volumeLeaveCell(vp);
+    volumeRefuseSentence(reply);
+    return;
+  }
+  vp.mprTimeReady = { time, times, residencyId: reply.residencyId };
+  if (!vp.mprResidency) {
+    vp.mprResidency = reply.residencyId;
+    vp.mprExtents = reply.extents;
+    vp.mprSeriesKey = vp.seriesKey;
+    vp.mprEntryWindow = null;
+    if (vp.mprPendingStart) volumeStartIndex(vp);
+  }
+  vp.mprPlaneDirty = true;
+  volumeSchedule();
+}
+
+async function volumeAssembleTime(vp, attempt, current) {
+  const { generation, series, seriesId, time, times, group, preload, id } = attempt;
+  const post = (kind, facts = {}, transfer = null) => new Promise((resolve) => {
+    if (!current() || !volumeSend({ kind, id: volumeNextId++, viewport: vp.cell, generation,
+      series: seriesId, time, times, attempt: id, ...facts }, transfer, resolve)) resolve(null);
+  });
+  // A file can contain several of the selected frames. Transfer its body
+  // once, with separate file-frame and in-time stack positions.
+  const construct = preload ? { preload: true } : {};
+  let reply = await post("time-construct", construct);
+  if (!current()) return;
+  if (reply?.name === "not-staged") {
+    const sources = new Map();
+    for (const [slice, displayIndex] of group.entries()) {
+      const image = series.images[displayIndex];
+      if (!image?.file) throw new Error("missing timepoint source");
+      if (!sources.has(image.file)) sources.set(image.file, { source: displayIndex, frames: [] });
+      sources.get(image.file).frames.push(image.frame, slice);
+    }
+    for (const [file, source] of sources) {
+      const buffer = await file.arrayBuffer();
+      if (!current()) return;
+      reply = await post("time-stage", { source: source.source, frames: Uint32Array.from(source.frames), buffer }, [buffer]);
+      if (!current() || !reply?.ok) break;
+    }
+    if (!current()) return;
+    if (reply?.ok) reply = await post("time-construct", construct);
+  }
+  return reply;
+}
+
+function volumeWarmTime(vp, time) {
+  const series = seriesOf(vp);
+  const group = series?.timeAxis?.timeGroups?.[time];
+  if (!group?.length) return;
+  const pivot = vp.mprTime;
+  const attempt = {
+    series, group, time, times: series.timeAxis.timeGroups.length, preload: true, id: volumeNextId++,
+    generation: vp.mprGeneration, worker: volumeWorker, seriesId: volumeViewportSeries(vp),
+  };
+  const sameCell = () => volumeWorker === attempt.worker && vp.mprGeneration === attempt.generation &&
+    seriesOf(vp) === series && mprCell(vp);
+  const current = () => sameCell() && vp.mprTime === pivot && !vp.mprTimeAttempt;
+  volumeTimeTail = volumeTimeTail.then(async () => {
+    if (!current()) return;
+    try {
+      await volumeAssembleTime(vp, attempt, current);
+    } finally {
+      volumeDiscardTime(vp, attempt);
+    }
+  }).catch(() => {});
+}
+
+function volumeAcceptTime(vp, time, reply, kind, retry = false) {
+  const candidate = vp.mprTimeReady;
+  if (!candidate || time !== candidate.time) return reply;
+  candidate.draw = 0;
+  if (vp.mprPlaneDirty || vp.mprWindowDirty || vp.mprResizeDirty || vp.mprMaxDirty || vp.mprProbeDirty) {
+    volumeSchedule();
+  }
+  if (retry) return reply;
+  if (candidate.modeChange) {
+    const { mode, remoteSource } = candidate.modeChange;
+    const generation = vp.mprGeneration;
+    queueMicrotask(() => {
+      if (generation === vp.mprGeneration && mprCell(vp)) volumeSetMode(vp, mode, remoteSource);
+    });
+  }
+  if (reply?.ok !== true || reply.kind !== kind || reply.time !== candidate.time || reply.times !== candidate.times ||
+      reply.residencyId !== candidate.residencyId) {
+    volumeCancelTime(vp);
+    volumeSyncTime(vp);
+    return reply?.ok ? { ok: false, name: "wrong-residency" } : reply;
+  }
+  const axis = seriesOf(vp)?.timeAxis;
+  const slice = axis?.inverse[vp.mprStackIndex]?.[1];
+  vp.mprResidency = candidate.residencyId;
+  const direction = candidate.time < vp.mprTime ? -1 : 1;
+  vp.mprTime = candidate.time;
+  vp.mprTimeCount = candidate.times;
+  volumeRememberTimeSlice(vp, slice);
+  vp.mprTimeReady = null;
+  vp.mprTimeAttempt = null;
+  vp.mprRayAppearanceFlight = null;
+  volumeSyncTime(vp);
+  volumeWarmTime(vp, candidate.time + direction);
+  return reply;
+}
+
+function volumeRememberTimeSlice(vp, slice) {
+  const series = seriesOf(vp);
+  const stackIndex = series?.timeAxis?.timeGroups[vp.mprTime]?.[slice];
+  if (!Number.isInteger(stackIndex)) return;
+  vp.mprStackIndex = stackIndex;
+  positions.set(series.key, stackIndex);
+}
+
 // The entry still index, the ruling on D8: a named plane starts at the
 // centre of its own axis, floor(extent / 2), and the acquired plane at
 // the slice holding the cell's current image, found through the staged
@@ -22592,19 +23098,21 @@ function volumeStageSeries(vp, generation) {
 function volumeStartIndex(vp) {
   vp.mprPendingStart = false;
   if (vp.mprMode === "acquired") {
+    const stackIndex = Number.isInteger(vp.mprStackIndex) ? vp.mprStackIndex : vp.viewIndex;
+    const series = vp.mprRemote ? null : seriesOf(vp);
     const staged = vp.mprRemote
       ? vp.mprRemote.cohort?.selectedIndex ?? null
-      : volumeStagedPosition(seriesOf(vp), vp.mprStackIndex);
+      : series?.timeAxis?.inverse[stackIndex]?.[1] ?? volumeStagedPosition(series, stackIndex);
     if (staged === null) return;
     vp.mprIndex = staged;
-    vp.viewIndex = vp.mprRemote ? staged : vp.mprStackIndex;
-    const series = vp.mprRemote ? null : seriesOf(vp);
-    if (series) positions.set(series.key, vp.viewIndex);
+    vp.viewIndex = vp.mprRemote || series?.timeAxis ? staged : stackIndex;
+    if (series) positions.set(series.key, stackIndex);
     return;
   }
   const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
   if (!extent) return;
-  vp.mprIndex = Math.floor(extent / 2);
+  const temporalSlice = vp.mprMode === "axial" ? seriesOf(vp)?.timeAxis?.inverse[vp.mprStackIndex]?.[1] : undefined;
+  vp.mprIndex = temporalSlice ?? Math.floor(extent / 2);
   vp.viewIndex = vp.mprIndex;
 }
 
@@ -22757,6 +23265,7 @@ function volumeLayout(vp) {
   vp.mprSentHeight = height;
   vp.mprSentDpr = dpr;
   vp.mprResizeDirty = true;
+  volumeClearRayCost(vp);
   volumeSchedule();
 }
 
@@ -22786,6 +23295,7 @@ function volumeSyncDepthControl(vp) {
 
 function volumeSetRayControls(vp, controls) {
   if (vp.mprMode !== "ray" && vp.mprMode !== "solid") return;
+  volumeClearRayCost(vp);
   vp.mprRayControls = { ...(vp.mprRayControls || volumeRayFit()), ...controls };
   volumeSyncDepthControl(vp);
   vp.mprPlaneDirty = true;
@@ -22799,13 +23309,145 @@ function volumeRayAppearanceShown(vp) {
     && vp.mprRayFacts.generation === vp.mprGeneration;
 }
 
+function volumeRayCostSettled(vp) {
+  return volumeRayAppearanceShown(vp) && vp.mprRaySettledSeq === vp.mprSendSeq &&
+    !vp.mprTimeAttempt &&
+    vp.mprCaptureSent === vp.mprCaptureReplied &&
+    !vp.mprPlaneDirty && !vp.mprResizeDirty && !vp.mprWindowDirty && !vp.mprMaxDirty &&
+    !vp.mprRayAppearanceFlight &&
+    vp.mprRayFacts.width === Math.round(vp.mprSentWidth * vp.mprSentDpr) &&
+    vp.mprRayFacts.height === Math.round(vp.mprSentHeight * vp.mprSentDpr);
+}
+
+function volumeRayCostCurrent(proposal, vp) {
+  return proposal.vp === vp && vp.mprMode === "ray" && proposal.worker === volumeWorker &&
+    proposal.generation === vp.mprGeneration && proposal.residencyId === vp.mprResidency &&
+    proposal.snapshot === vp.mprShownSnap && proposal.appearance === vp.mprRayAppearance &&
+    proposal.time === vp.mprTime &&
+    proposal.width === vp.mprSentWidth && proposal.height === vp.mprSentHeight &&
+    proposal.dpr === vp.mprSentDpr;
+}
+
+function volumeSyncRayCost() {
+  const vp = activeViewport();
+  const shown = vp?.mprMode === "ray";
+  if (rayCostProposal && !volumeRayCostCurrent(rayCostProposal, vp)) rayCostProposal = null;
+  if (rayCostPanel.hidden === shown) rayCostPanel.hidden = !shown;
+  const pending = rayCostProposal?.applying || !shown || !volumeRayCostSettled(vp);
+  const previewDisabled = pending || Boolean(rayCostProposal?.waiting) || !rayCostZoom.validity.valid;
+  const applyDisabled = pending || !rayCostProposal?.facts;
+  const cancelDisabled = !rayCostProposal || Boolean(rayCostProposal.applying);
+  const editingDisabled = Boolean(rayCostProposal?.applying);
+  if (rayCostZoom.disabled !== editingDisabled) rayCostZoom.disabled = editingDisabled;
+  if (rayCostPreview.disabled !== previewDisabled) rayCostPreview.disabled = previewDisabled;
+  if (rayCostApply.disabled !== applyDisabled) rayCostApply.disabled = applyDisabled;
+  if (rayCostCancel.disabled !== cancelDisabled) rayCostCancel.disabled = cancelDisabled;
+  const summary = rayCostProposal?.summary || "";
+  if (rayCostShownSummary !== summary) {
+    rayCostShownSummary = summary;
+    rayCostSummary.textContent = summary;
+  }
+}
+
+function volumeClearRayCost(vp) {
+  if (rayCostProposal?.vp === vp) rayCostProposal = null;
+  if (vp?.cell === activeCell) volumeSyncRayCost();
+}
+
+function volumePreviewRayCost() {
+  const vp = activeViewport();
+  if (!vp || !volumeRayCostSettled(vp) || !rayCostZoom.validity.valid ||
+      !Number.isFinite(rayCostZoom.valueAsNumber)) return;
+  if (rayCostProposal && volumeRayCostCurrent(rayCostProposal, vp) &&
+      (rayCostProposal.waiting || rayCostProposal.facts) &&
+      rayCostProposal.controls.zoom === rayCostZoom.valueAsNumber) return;
+  const id = volumeNextId++;
+  const proposal = {
+    vp, worker: volumeWorker, generation: vp.mprGeneration, residencyId: vp.mprResidency,
+    snapshot: vp.mprShownSnap, appearance: vp.mprRayAppearance,
+    width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+    time: vp.mprTime,
+    controls: { ...vp.mprShownSnap.controls, zoom: rayCostZoom.valueAsNumber },
+    summary: "Estimating chunk cost…", waiting: true,
+  };
+  rayCostProposal = proposal;
+  volumeSyncRayCost();
+  const sent = volumeSend({
+    kind: "ray-cost", id, sequence: id, viewport: vp.cell, series: volumeViewportSeries(vp),
+    generation: proposal.generation, residencyId: proposal.residencyId, ...proposal.controls,
+    ...(vp.mprTimeCount > 1 && { time: proposal.time }),
+  }, null, (reply) => {
+    if (rayCostProposal !== proposal) return;
+    if (!volumeRayCostCurrent(proposal, activeViewport()) || !volumeRayCostSettled(vp)) {
+      volumeClearRayCost(vp);
+      return;
+    }
+    proposal.waiting = false;
+    if (reply?.ok === true && reply.kind === "rayCost" && reply.id === id &&
+        reply.sequence === id && reply.viewport === vp.cell && reply.generation === proposal.generation &&
+        reply.residencyId === proposal.residencyId && (vp.mprTimeCount <= 1 || reply.time === proposal.time)) {
+      proposal.facts = reply;
+      proposal.summary = `Level ${reply.level}, ${reply.visible} of ${reply.total} bricks. ` +
+        `Estimated footprint ${reply.estimatedBytes} bytes: ${reply.cellBytes} bytes for padded cells, ` +
+        `${reply.indirectionBytes} bytes for indirection. GPU budget ${reply.budgetBytes} bytes, ${reply.usedBytes} used.`;
+    } else {
+      proposal.summary = `Chunk cost unavailable (${reply?.name ?? "no-view"}).`;
+    }
+    volumeSyncRayCost();
+  });
+  if (!sent && rayCostProposal === proposal) {
+    proposal.waiting = false;
+    proposal.summary = "Chunk cost unavailable (no-view).";
+    volumeSyncRayCost();
+  }
+}
+
+function volumeApplyRayCost() {
+  const proposal = rayCostProposal;
+  const vp = activeViewport();
+  if (!proposal?.facts || proposal.applying || !volumeRayCostCurrent(proposal, vp) ||
+      !volumeRayCostSettled(vp)) return;
+  proposal.applying = true;
+  volumeSchedule();
+  volumeSyncRayCost();
+}
+
+function volumeFlushRayCost(vp) {
+  const proposal = rayCostProposal;
+  if (proposal?.vp !== vp || !proposal.applying || proposal.seq !== undefined) return;
+  if (vp.cell !== activeCell || !volumeRayCostCurrent(proposal, vp)) {
+    volumeClearRayCost(vp);
+    return;
+  }
+  // A panel can resize the live cell before its ResizeObserver runs.
+  volumeLayout(vp);
+  if (rayCostProposal !== proposal || !volumeRayCostSettled(vp)) {
+    volumeClearRayCost(vp);
+    return;
+  }
+  vp.mprRayControls = proposal.controls;
+  volumeSyncDepthControl(vp);
+  volumeSendRay(vp, proposal);
+}
+
+rayCostZoom.addEventListener("input", () => volumeClearRayCost(activeViewport()));
+rayCostPreview.addEventListener("click", volumePreviewRayCost);
+rayCostApply.addEventListener("click", volumeApplyRayCost);
+rayCostCancel.addEventListener("click", () => volumeClearRayCost(activeViewport()));
+rayCostPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || rayCostProposal?.applying) return;
+  event.stopPropagation();
+  volumeClearRayCost(activeViewport());
+});
+
 function volumeSendRayAppearance(vp, change, after) {
-  if (!volumeWorker || !volumeRayAppearanceShown(vp) || vp.mprRayAppearanceFlight) return false;
+  if (!volumeWorker || !volumeRayAppearanceShown(vp) || vp.mprRayAppearanceFlight || vp.mprTimeAttempt) return false;
   const flight = {
     worker: volumeWorker, generation: vp.mprGeneration, residencyId: vp.mprResidency,
     seriesKey: vp.mprSeriesKey, viewport: vp.cell, id: volumeNextId++,
   };
   vp.mprRayAppearanceFlight = flight;
+  volumeClearRayCost(vp);
   volumeRenderRayAppearance(vp);
   const sent = volumeSend({ kind: "rayAppearance", id: flight.id, generation: flight.generation,
     viewport: flight.viewport, series: volumeViewportSeries(vp), residencyId: flight.residencyId, change }, null, (reply) => {
@@ -22831,6 +23473,7 @@ function volumeSendRayAppearance(vp, change, after) {
     // finishes. Only publish to the UI if that ray is still displayed.
     if (!volumeRayAppearanceShown(vp)) { volumeRayAppearanceBusy(vp); return; }
     volumeRenderRayAppearance(vp);
+    if (vp.cell === activeCell) volumeSyncRayCost();
     if (applied) after?.(reply);
     else volumeRefuseSentence(reply?.ok === false ? reply : { name: "ray-not-presented" });
   });
@@ -22951,14 +23594,19 @@ function volumeRayAppearanceAction(vp, target) {
   volumeSendRayAppearance(vp, { kind: "clip", planes });
 }
 
-function volumeSendRay(vp) {
+function volumeSendRay(vp, proposal = null) {
+  if (vp.mprTimeReady?.draw) { vp.mprPlaneDirty = true; return; }
   const generation = vp.mprGeneration;
   const seq = ++vp.mprSendSeq;
+  if (vp.mprTimeReady) vp.mprTimeReady.draw = seq;
   const controls = vp.mprRayControls || volumeRayFit();
+  const time = vp.mprTimeReady || vp.mprTimeCount > 1 ? volumeTimeFields(vp) : {};
+  if (proposal) proposal.seq = seq;
+  else if (rayCostProposal?.vp === vp) volumeClearRayCost(vp);
   volumeSend({
     kind: "ray", id: volumeNextId++, generation, viewport: vp.cell,
-    series: volumeViewportSeries(vp), ...controls,
-  }, null, (reply) => volumeRayReply(vp, generation, seq, reply, controls));
+    series: volumeViewportSeries(vp), ...controls, ...time,
+  }, null, (reply) => volumeRayReply(vp, generation, seq, reply, controls, time.time));
 }
 
 // F-120. A first 3D entry whose view reaches more bricks of the selected
@@ -22967,8 +23615,14 @@ function volumeSendRay(vp) {
 // draw.
 const VOLUME_RAY_CAPACITY_ZOOM = 8;
 
-function volumeRayReply(vp, generation, seq, reply, controls) {
-  if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
+function volumeRayReply(vp, generation, seq, reply, controls, time) {
+  if (generation !== vp.mprGeneration) return;
+  const retryEntry = reply?.name === "ray-capacity" && vp.mprShownSnap?.mode !== "ray" &&
+    (vp.mprMode !== "ray" || (vp.mprRayControls?.zoom ?? 1) < VOLUME_RAY_CAPACITY_ZOOM);
+  if (vp.mprTimeReady?.draw && vp.mprTimeReady.draw === seq) reply = volumeAcceptTime(vp, time, reply, "rayFacts", retryEntry);
+  if (vp.mprMode !== "ray" || seq !== vp.mprSendSeq) return;
+  vp.mprRaySettledSeq = seq;
+  const proposed = rayCostProposal?.vp === vp && rayCostProposal.seq === seq ? rayCostProposal : null;
   const capacityZoom = vp.mprCapacityZoom || 0;
   vp.mprCapacityZoom = 0;
   if (reply?.ok !== true || reply.kind !== "rayFacts" || reply.residencyId !== vp.mprResidency) {
@@ -22992,6 +23646,12 @@ function volumeRayReply(vp, generation, seq, reply, controls) {
       volumeLeaveCell(vp);
     }
     volumeRefuseSentence(reply, vp.mprShownSnap?.mode === "ray");
+    if (proposed && rayCostProposal === proposed) {
+      proposed.applying = false;
+      proposed.seq = undefined;
+      if (reply?.name !== "ray-pressure" && reply?.name !== "ray-capacity") rayCostProposal = null;
+    }
+    if (vp.cell === activeCell) volumeSyncRayCost();
     return;
   }
   if (capacityZoom && reply.zoom === capacityZoom) {
@@ -23006,6 +23666,7 @@ function volumeRayReply(vp, generation, seq, reply, controls) {
   const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
   vp.mprShownSnap = { mode: "ray", ray: reply, controls, rotation: 0 };
+  if (vp.mprTimeCount > 1) commitLabels(vp);
   vp.mprShownStamp = null;
   vp.mprFacts = null;
   vp.mprDrawnStamp = null;
@@ -23027,6 +23688,8 @@ function volumeRayReply(vp, generation, seq, reply, controls) {
     vp.mprPlaneDirty = true;
     volumeSchedule();
   }
+  if (proposed && rayCostProposal === proposed) rayCostProposal = null;
+  if (vp.cell === activeCell) volumeSyncRayCost();
 }
 
 function volumeSendSolid(vp, kind, fields) {
@@ -23060,6 +23723,7 @@ function volumeSendSolid(vp, kind, fields) {
 }
 
 function volumeSendPlane(vp) {
+  if (vp.mprTimeReady?.draw) { vp.mprPlaneDirty = true; return; }
   if (vp.mprMode === "ray") { volumeSendRay(vp); return; }
   if (vp.mprMode === "solid") {
     const { azimuthDeg, elevationDeg, panXmm, panYmm, zoom } = vp.mprRayControls || volumeRayFit();
@@ -23068,7 +23732,7 @@ function volumeSendPlane(vp) {
   }
   const fields = volumePlaneFields(vp);
   if (!fields) return;
-  if (fields.mode === 5 && vp.mprShownSnap?.acquired?.spatialIndex === fields.index &&
+  if (!vp.mprTimeReady && fields.mode === 5 && vp.mprShownSnap?.acquired?.spatialIndex === fields.index &&
       vp.mprShownSnap.seq === vp.mprSendSeq) return;
   const generation = vp.mprGeneration;
   // F-253. The selection between the plane and the slab rides the same
@@ -23084,12 +23748,15 @@ function volumeSendPlane(vp) {
   // image the cell named, which an acquired snapshot restores, D1 and D2
   // of slice 5 review pass 5.
   vp.mprSendSeq += 1;
+  if (vp.mprTimeReady) vp.mprTimeReady.draw = vp.mprSendSeq;
+  const time = vp.mprTimeReady || vp.mprTimeCount > 1 ? volumeTimeFields(vp) : {};
   if (volumeSlabSelection(vp.mprThicknessMm) === "slab") {
     const drawn = {
       mode: vp.mprMode, index: fields.index,
       seq: vp.mprSendSeq, viewIndex: vp.viewIndex,
       horizontal: fields.horizontal, vertical: fields.vertical,
       thickness: vp.mprThicknessMm, blend: vp.mprBlend, slab: true,
+      ...time,
     };
     volumeSend({
       kind: "slab", id: volumeNextId++, generation,
@@ -23097,6 +23764,7 @@ function volumeSendPlane(vp) {
       mode: fields.mode, index: fields.index,
       horizontal: fields.horizontal, vertical: fields.vertical,
       thicknessMm: drawn.thickness, blend: drawn.blend,
+      ...time,
     }, null, (reply) => volumeSlabReply(vp, generation, drawn, reply));
     return;
   }
@@ -23112,12 +23780,14 @@ function volumeSendPlane(vp) {
     seq: vp.mprSendSeq, viewIndex: vp.viewIndex,
     horizontal: fields.horizontal, vertical: fields.vertical,
     thickness: 0, blend: vp.mprBlend, slab: false,
+    ...time,
   };
   volumeSend({
     kind: "plane", id: volumeNextId++, generation,
     series: volumeViewportSeries(vp), viewport: vp.cell,
     mode: fields.mode, index: fields.index,
     horizontal: fields.horizontal, vertical: fields.vertical,
+    ...time,
   }, null, (reply) => volumePlaneReply(vp, generation, drawn, reply));
 }
 
@@ -23133,6 +23803,7 @@ function volumeSendPlane(vp) {
 // record.
 function volumeSlabReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (vp.mprTimeReady?.draw && vp.mprTimeReady.draw === drawn.seq) reply = volumeAcceptTime(vp, drawn.time, reply, "slabFacts");
   if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
@@ -23180,6 +23851,10 @@ function volumeSlabReply(vp, generation, drawn, reply) {
   // the lead ruling after slice 5 review pass 4, and the turn the reader
   // shows the picture at, D1 of slice 5 review pass 6.
   vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
+  if (vp.mprTimeCount > 1) {
+    if (drawn.mode === "acquired" || drawn.mode === "axial") volumeRememberTimeSlice(vp, drawn.index);
+    commitLabels(vp);
+  }
   vp.mprRayFacts = null;
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
@@ -23205,6 +23880,7 @@ function volumeSlabReply(vp, generation, drawn, reply) {
 // again.
 function volumePlaneReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (vp.mprTimeReady?.draw && vp.mprTimeReady.draw === drawn.seq) reply = volumeAcceptTime(vp, drawn.time, reply, "facts");
   if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
   const fractional = Number.isFinite(drawn.spatialIndex);
   const acquired = fractional ? reply?.acquired : null;
@@ -23267,6 +23943,10 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   // D1 of slice 5 review pass 6.
   const betweenWasDrawn = Boolean(vp.mprShownSnap?.acquired);
   vp.mprShownSnap = { ...drawn, ...(acquired && { acquired }), facts: vp.mprFacts, rotation: vp.rotation };
+  if (vp.mprTimeCount > 1) {
+    if (drawn.mode === "acquired" || drawn.mode === "axial") volumeRememberTimeSlice(vp, drawn.index);
+    commitLabels(vp);
+  }
   vp.mprRayFacts = null;
   if (updateRemoteOverlay || (remoteStagedMeta && vp.cell === activeCell && acquired)) {
     syncRemoteSegmentationActions();
@@ -23315,6 +23995,7 @@ function volumeSendWindow(vp) {
       syncVolumeBar(vp);
     }
   } : null);
+  if (vp.mprMode === "ray") volumeClearRayCost(vp);
   // The commit and the drag preview repaint the corners from the state
   // the reader set, D4: the window reply carries no numbers, so the shown
   // window is the commit's own until the next facts reply confirms it.
@@ -23464,6 +24145,7 @@ function volumePoint(vp, event) {
 function syncVolumeBar(vp) {
   const dom = vp && vp.dom;
   if (!dom || !dom.mprBar) return;
+  if (vp.cell === activeCell) volumeSyncRayCost();
   const source = vp.remoteDisplayed
     ? Boolean(vp.remoteMprSource)
     : Boolean(vp.mprRemote || (vp.seriesKey && seriesByKey.has(vp.seriesKey)));
@@ -23477,6 +24159,7 @@ function syncVolumeBar(vp) {
   if (dom.mprRayDepthField) dom.mprRayDepthField.hidden = !ray;
   if (dom.mprRayDepthReadout) dom.mprRayDepthReadout.hidden = !ray;
   if (ray) volumeSyncDepthControl(vp);
+  if (dom.mprTimeField) volumeSyncTime(vp);
   if (dom.mprRayAppearance) {
     const hidden = !volumeRayAppearanceShown(vp);
     if (dom.mprRayAppearance.hidden !== hidden) dom.mprRayAppearance.hidden = hidden;
@@ -23577,6 +24260,7 @@ function volumeEnsure() {
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumePending.clear();
+  volumeTimeTail = Promise.resolve();
   let worker;
   try {
     worker = new Worker("/volume-worker.js", { type: "module" });
@@ -23614,6 +24298,7 @@ function volumeTrap() {
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   }
   volumePending.clear();
+  volumeTimeTail = Promise.resolve();
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumeSeriesIds.clear();
@@ -23642,6 +24327,8 @@ function volumeTrap() {
       }
     }
     vp.mprResidency = 0;
+    vp.mprTimeAttempt = null;
+    vp.mprTimeReady = null;
     vp.mprConstructPending = null;
     vp.mprFacts = null;
     if (vp.mprRayFacts) {
@@ -23730,6 +24417,14 @@ function volumeRayLodChip(facts) {
 
 function volumeRefuseSentence(reply, held = false) {
   const name = reply && reply.name ? reply.name : "";
+  if (name === "temporal-residency-exceeded") {
+    volumeSentence("The volume memory budget could not admit the requested timepoint.");
+    return;
+  }
+  if (name === "temporal-fusion-unsupported") {
+    volumeSentence("Fusion requires both series to have a single timepoint.");
+    return;
+  }
   if (name === "ray-capacity" && reply.lod?.state === "available") {
     const outcome = held
       ? `More level ${reply.lod.level} bricks are in view than the GPU can bind, so the previous 3D view stays.`
@@ -23766,6 +24461,7 @@ function volumeDispose() {
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   }
   volumePending.clear();
+  volumeTimeTail = Promise.resolve();
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumeSeriesIds.clear();

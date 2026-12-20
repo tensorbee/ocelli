@@ -92,6 +92,8 @@ fn fixture_record(
     )?;
     Ok(PlaneRecord {
         frame_of_reference: FrameOfReferenceUid("1.2.3".to_owned()),
+        temporal_position: None,
+        temporal_count: None,
         plane,
         description: fixture_description(),
         rescale_slope: slope,
@@ -501,4 +503,33 @@ fn group_planes_refuses_no_records_as_too_few_slices() {
         group_planes(Vec::new(), 1_000_000),
         Err(VolumeError::TooFewSlices)
     );
+}
+
+#[test]
+fn temporal_assembly_holds_a_sparse_axis_on_one_patient_grid()
+-> Result<(), ocelli_volume::TemporalError> {
+    use ocelli_volume::{TemporalError, TemporalVolume};
+    let mut volume = TemporalVolume::new(12)?;
+    let first = group_planes(axial_records()?, 36)?;
+    volume.assemble_timepoint(0, first.clone())?;
+    volume.assemble_timepoint(11, first.clone())?;
+    assert_eq!(volume.times(), 12);
+    assert_eq!(volume.slices(), 3);
+    assert_eq!(volume.resident_bytes(), 72);
+    assert!(volume.volume_at(10).is_none());
+    let mut different = first.clone();
+    different.frame_of_reference = FrameOfReferenceUid("1.2.4".to_owned());
+    assert_eq!(
+        volume.assemble_timepoint(10, different),
+        Err(TemporalError::TemporalGeometryMismatch)
+    );
+    assert_eq!(
+        volume.assemble_timepoint(11, first.clone()),
+        Err(TemporalError::TemporalDuplicate)
+    );
+    assert!(volume.release_timepoint(0).is_some());
+    assert_eq!(volume.resident_bytes(), 36);
+    volume.assemble_timepoint(0, first)?;
+    assert_eq!(volume.resident_bytes(), 72);
+    Ok(())
 }

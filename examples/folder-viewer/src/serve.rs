@@ -687,6 +687,11 @@ fn route(
             retire_request_body(charge, request.body);
             (reply, None)
         }
+        ("POST", "/time-groups") => {
+            let reply = time_groups_route(&request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
         ("POST", "/cursor") => {
             let reply = cursor_route(&request);
             retire_request_body(charge, request.body);
@@ -3243,6 +3248,18 @@ fn link_route(request: &Request) -> Reply {
     }
 }
 
+fn time_groups_route(request: &Request) -> Reply {
+    let (status, body) = match crate::time_groups::time_groups_json(&request.body) {
+        Ok(value) => (200, value),
+        Err(reason) => (400, serde_json::json!({"reason": reason})),
+    };
+    bare(
+        status,
+        "application/json; charset=utf-8",
+        body.to_string().into_bytes(),
+    )
+}
+
 /// `POST /cursor`: the patient-space linked cursor for stack targets.
 ///
 /// The body carries every plane the answer needs, so this process holds
@@ -4855,6 +4872,16 @@ fn read_request_charged(
                 400,
                 Some("link"),
                 "the link request is too large",
+            )));
+        }
+        Some(value)
+            if parsed.path == "/time-groups"
+                && value > crate::time_groups::TIME_GROUPS_BODY_CAP =>
+        {
+            return Err(ReadStop::Reply(text_reply(
+                413,
+                Some("time-groups-too-large"),
+                "the time group request is too large",
             )));
         }
         Some(value) if parsed.path == "/cursor" && value > CURSOR_BODY_CAP => {

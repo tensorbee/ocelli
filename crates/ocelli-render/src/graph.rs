@@ -45,7 +45,8 @@ use wgpu::util::DeviceExt;
 
 use crate::brick_upload::{
     AtlasBank, BrickUploadError, atlas_format, brick_bytes_match, brick_format, brick_plan,
-    create_indirection, indirection_extent, write_indirection,
+    create_indirection, indirection_extent, indirection_offset, indirection_texels,
+    write_indirection,
 };
 use crate::caps::Tier;
 use crate::clip::{CLIP_UNIFORM_BYTES, ClipList, PatientFrame};
@@ -1451,6 +1452,8 @@ struct GpuSlot {
     ray_capacity: Option<u32>,
     /// Speculative cells this row still expects to use.
     ray_prefetch: Vec<BrickKey>,
+    /// Pins for the formerly presented timepoint until the candidate draws or rolls back.
+    ray_time_hold: Vec<BrickKey>,
     /// Slab value texture, mask and bind groups. Absent until [`RenderGraph::show_slab`].
     slab: Option<SlabBinding>,
     /// The optional RGBA overlay for the exact held orthographic plane.
@@ -1531,6 +1534,8 @@ pub struct VolumeBrick {
 /// slice with `Volume::ready_bricks`. A shorter slice is bound as given
 /// when it fits the sampled-texture room and the compiled slot count.
 pub struct VolumeRaySource<'a> {
+    /// The zero-based timepoint encoded by every selected brick.
+    pub time: u32,
     /// The bricks to bind, in any order. The length is the ready count.
     pub bricks: &'a [VolumeBrick],
     /// Brick edge in voxels. Eight-bit volumes use 128.
@@ -1597,8 +1602,9 @@ struct VolumeRayBinding {
     /// F-122. One texel per brick of the level grid, mapping a brick
     /// coordinate to an atlas cell plus one. Kept beside the bind group so
     /// the row owns the texture it samples.
-    #[allow(dead_code)]
     indirection: wgpu::Texture,
+    indirection_upload: Vec<u32>,
+    residency_upload: Vec<u32>,
     params: wgpu::Buffer,
     camera: wgpu::Buffer,
     camera_state: Option<VolumeRayCamera>,
@@ -2345,10 +2351,26 @@ impl RenderGraph {
     /// Release a retired source's unbound bricks, including an upload
     /// whose candidate binding refused. Other rows keep their ready keys.
     pub fn release_unused_volume_ray_bricks(&mut self, volume: VolumeId) {
+        self.release_unused_ray_bricks(volume, None);
+    }
+
+    /// Release unbound cells of a discarded temporal member.
+    pub fn release_unused_volume_time_bricks(&mut self, volume: VolumeId, time: u32) {
+        for slot in self.gpu.iter_mut().flatten() {
+            slot.ray_prefetch
+                .retain(|key| key.volume != volume || key.time != time);
+        }
+        self.release_unused_ray_bricks(volume, Some(time));
+    }
+
+    fn release_unused_ray_bricks(&mut self, volume: VolumeId, time: Option<u32>) {
         let mut keys = core::mem::take(&mut self.volume_keys);
         self.residency.keys_of_volume_into(volume, &mut keys);
         for &key in &keys {
-            if self.key_is_bound(&key) || self.key_is_prefetched(&key) {
+            if time.is_some_and(|time| key.time != time)
+                || self.key_is_bound(&key)
+                || self.key_is_prefetched(&key)
+            {
                 continue;
             }
             if self.residency.release(&key) {
@@ -2393,6 +2415,15 @@ impl RenderGraph {
     /// Release a row's speculative demand after queue safety. Retain cells
     /// another row still expects to use, and reuse the row's key buffer.
     pub fn release_ray_prefetch(&mut self, row: ViewportId) -> usize {
+        self.release_ray_prefetch_except(row, None)
+    }
+
+    /// Keep a ready temporal group while the row switches to it.
+    pub fn release_ray_prefetch_except(
+        &mut self,
+        row: ViewportId,
+        keep: Option<(VolumeId, u32)>,
+    ) -> usize {
         let index = usize::try_from(row.0).unwrap_or(usize::MAX);
         let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) else {
             return 0;
@@ -2402,17 +2433,21 @@ impl RenderGraph {
         }
         let mut keys = core::mem::take(&mut slot.ray_prefetch);
         let mut released = 0;
-        for key in keys.drain(..) {
-            if self.residency.is_speculative(&key)
-                && !self.key_is_prefetched(&key)
-                && self.residency.pinned(&key) == 0
-                && self.residency.release(&key)
+        keys.retain(|key| {
+            if keep == Some((key.volume, key.time)) {
+                return true;
+            }
+            if self.residency.is_speculative(key)
+                && !self.key_is_prefetched(key)
+                && self.residency.pinned(key) == 0
+                && self.residency.release(key)
             {
-                self.remove_stamp(&key);
-                self.brick_extents.remove(&key);
+                self.remove_stamp(key);
+                self.brick_extents.remove(key);
                 released += 1;
             }
-        }
+            false
+        });
         if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
             slot.ray_prefetch = keys;
         }
@@ -3144,6 +3179,7 @@ impl RenderGraph {
             stored,
             ray: None,
             ray_capacity: None,
+            ray_time_hold: Vec::new(),
             // A row can never hold more speculative keys than the graph can
             // admit cells in its smallest format.
             ray_prefetch: if is_ray {
@@ -3197,6 +3233,7 @@ impl RenderGraph {
         }
         self.clear_fusion_viewport(id);
         self.release_ray_prefetch(id);
+        self.finish_volume_time_transition(id);
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if let Some(volume_surface) = &mut self.volume_surface {
             volume_surface.remove_row(id);
@@ -4988,6 +5025,7 @@ impl RenderGraph {
     ) -> Result<(), GraphError> {
         let VolumeRaySource {
             bricks,
+            time,
             edge,
             dims,
             flags,
@@ -5072,6 +5110,9 @@ impl RenderGraph {
         }
         let mut format = None;
         for (position, ready) in bricks.iter().enumerate() {
+            if ready.key.time != time {
+                return Err(GraphError::RayUnavailable);
+            }
             for earlier in bricks.iter().take(position) {
                 if earlier.coord == ready.coord {
                     return Err(GraphError::RayUnavailable);
@@ -5135,37 +5176,108 @@ impl RenderGraph {
         if grid.iter().any(|axis| *axis > max_3d) {
             return Err(GraphError::IndirectionLimit);
         }
+        let held_ray = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.ray.as_ref());
+        let time_switch = held_ray
+            .and_then(|held| held.keys.first())
+            .zip(bricks.first())
+            .is_some_and(|(held, next)| held.volume == next.key.volume && held.time != time);
+        let same_table = held_ray.is_some_and(|held| {
+            let size = held.indirection.size();
+            [size.width, size.height, size.depth_or_array_layers] == grid && held.format == format
+        });
+        if time_switch && same_table {
+            let target = self.ray_target(
+                id,
+                self.gpu
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or(GraphError::ViewportNotRebound)?,
+            );
+            let slot = self
+                .gpu
+                .get_mut(index)
+                .and_then(Option::as_mut)
+                .ok_or(GraphError::ViewportNotRebound)?;
+            let held = slot.ray.as_mut().ok_or(GraphError::ViewportNotRebound)?;
+            let camera = held
+                .camera_state
+                .and_then(|camera| camera.uniform(geometry, target));
+            write_ray_indirection(
+                &self.residency,
+                ctx.queue(),
+                &held.indirection,
+                grid,
+                &mut held.indirection_upload,
+                bricks,
+            );
+            write_ray_flags(
+                ctx.queue(),
+                &held.residency,
+                &mut held.residency_upload,
+                flags,
+            );
+            let (near, far) = depth_band_for(held.camera_state, depth_mm);
+            held.header.axis = axis.code();
+            held.header.from_far = u32::from(from_far);
+            held.header.dim_x = dims[0];
+            held.header.dim_y = dims[1];
+            held.header.dim_z = dims[2];
+            held.header.steps = steps;
+            held.header.edge = edge;
+            [
+                held.header.spacing_x,
+                held.header.spacing_y,
+                held.header.spacing_z,
+            ] = spacing_mm;
+            held.header.opacity_reference_step_mm = opacity_reference_step_mm;
+            held.header.depth_near_mm = near;
+            held.header.depth_far_mm = far;
+            held.geometry = geometry;
+            held.depth = depth_mm;
+            ctx.queue()
+                .write_buffer(&held.params, 0, bytemuck::bytes_of(&held.header));
+            if let Some(camera) = camera {
+                ctx.queue()
+                    .write_buffer(&held.camera, 0, bytemuck::bytes_of(&camera));
+            }
+            ctx.queue()
+                .write_buffer(&held.clip, 0, &appearance.clip.uniform_bytes(&frame));
+            if slot.ray_time_hold.is_empty() {
+                core::mem::swap(&mut slot.ray_time_hold, &mut held.keys);
+            } else {
+                for key in held.keys.drain(..) {
+                    self.residency.unpin(&key);
+                }
+            }
+            for brick in bricks {
+                self.residency.pin(&brick.key);
+                held.keys.push(brick.key);
+            }
+            if let Some(state) = self.registry.state_mut(id) {
+                state.frame = frame;
+                state.dirty.data = true;
+            }
+            return Ok(());
+        }
         let row_bytes = indirection_bytes(grid);
         let row = id.0;
         if self.residency.charge_indirection(row, row_bytes).is_err() {
             return Err(GraphError::ResourcePressure);
         }
-        let entries: Vec<(BrickKey, [u32; 3], u32)> = bricks
-            .iter()
-            .filter_map(|ready| {
-                self.residency
-                    .cell_index(&ready.key)
-                    .map(|cell| (ready.key, ready.coord, cell))
-            })
-            .collect();
         let device = ctx.device();
         let queue = ctx.queue();
         let (indirection, indirection_view) = create_indirection(device, grid);
-        write_indirection(queue, &indirection, grid, &entries);
         let atlas_view = bank.texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ocelli brick atlas"),
             dimension: Some(wgpu::TextureViewDimension::D3),
             ..Default::default()
         });
         let texel_count = usize::try_from(capacity).map_err(|_| GraphError::RayUnavailable)?;
-        let mut texels = vec![0u32; texel_count];
-        for (offset, flag) in flags.iter().copied().enumerate() {
-            let Some(cell) = texels.get_mut(offset) else {
-                return Err(GraphError::RayUnavailable);
-            };
-            *cell = flag;
-        }
-        let row_stride = capacity.checked_mul(4).ok_or(GraphError::RayUnavailable)?;
+        let mut residency_upload = vec![0; texel_count];
         let residency = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ocelli ray residency"),
             size: wgpu::Extent3d {
@@ -5180,25 +5292,7 @@ impl RenderGraph {
             usage: needed,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &residency,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&texels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_stride),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: capacity,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
+        write_ray_flags(queue, &residency, &mut residency_upload, flags);
         let residency_view = residency.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ocelli ray residency"),
             format: Some(wgpu::TextureFormat::R32Uint),
@@ -5359,12 +5453,17 @@ impl RenderGraph {
                 },
             ],
         });
-        let keys: Vec<BrickKey> = bricks.iter().map(|ready| ready.key).collect();
-        let bound_keys = keys.clone();
-        let binding = VolumeRayBinding {
+        let key_capacity = usize::try_from(self.residency.max_cells(format))
+            .unwrap_or(0)
+            .max(bricks.len());
+        let mut keys = Vec::with_capacity(key_capacity);
+        keys.extend(bricks.iter().map(|ready| ready.key));
+        let mut binding = VolumeRayBinding {
             capacity,
             residency,
             indirection,
+            indirection_upload: indirection_texels(grid),
+            residency_upload,
             params: params_buffer,
             camera: camera_buffer,
             camera_state: retained.map(|(camera, _)| camera),
@@ -5394,8 +5493,8 @@ impl RenderGraph {
             return Err(GraphError::RayUnavailable);
         }
         // Pin the new keys before the previous binding lets go of its own.
-        let mut pinned = Vec::with_capacity(bound_keys.len());
-        for key in &bound_keys {
+        let mut pinned = Vec::with_capacity(binding.keys.len());
+        for key in &binding.keys {
             if !self.residency.pin(key) {
                 for held in pinned {
                     self.residency.unpin(&held);
@@ -5405,32 +5504,47 @@ impl RenderGraph {
             }
             pinned.push(*key);
         }
-        let previous_keys = {
-            let slot = self
-                .gpu
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(GraphError::ViewportNotRebound)?;
-            slot.ray
-                .as_ref()
-                .map(|ray| ray.keys.clone())
-                .unwrap_or_default()
-        };
-        for key in &previous_keys {
-            self.residency.unpin(key);
-        }
         let slot = self
             .gpu
             .get_mut(index)
             .and_then(Option::as_mut)
             .ok_or(GraphError::ViewportNotRebound)?;
-        slot.ray = Some(binding);
+        write_ray_indirection(
+            &self.residency,
+            queue,
+            &binding.indirection,
+            grid,
+            &mut binding.indirection_upload,
+            bricks,
+        );
+        if slot.ray_time_hold.is_empty() {
+            slot.ray_time_hold.reserve(key_capacity);
+        }
+        if let Some(previous) = slot.ray.replace(binding) {
+            if time_switch && slot.ray_time_hold.is_empty() {
+                slot.ray_time_hold = previous.keys;
+            } else {
+                for key in &previous.keys {
+                    self.residency.unpin(key);
+                }
+            }
+        }
         slot.ray_capacity = Some(capacity);
         if let Some(state) = self.registry.state_mut(id) {
             state.frame = frame;
             state.dirty.data = true;
         }
         Ok(())
+    }
+
+    /// Release the previous temporal binding's pins after candidate presentation or rollback.
+    pub fn finish_volume_time_transition(&mut self, id: ViewportId) {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
+            for key in slot.ray_time_hold.drain(..) {
+                self.residency.unpin(&key);
+            }
+        }
     }
 
     fn ray_target(&self, id: ViewportId, slot: &GpuSlot) -> [u32; 2] {
@@ -8198,6 +8312,50 @@ fn indirection_bytes(extent: [u32; 3]) -> usize {
 
 /// The shader depth band for a camera and an accepted Depth position. A full
 /// volume is `[0, f32::MAX]`, which clips nothing.
+fn write_ray_flags(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    upload: &mut [u32],
+    flags: &[u32],
+) {
+    let Some((used, unused)) = upload.split_at_mut_checked(flags.len()) else {
+        return;
+    };
+    used.copy_from_slice(flags);
+    unused.fill(0);
+    let size = texture.size();
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(upload),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width.saturating_mul(4)),
+            rows_per_image: Some(1),
+        },
+        size,
+    );
+}
+
+fn write_ray_indirection(
+    residency: &Residency,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    grid: [u32; 3],
+    upload: &mut [u32],
+    bricks: &[VolumeBrick],
+) {
+    upload.fill(0);
+    for brick in bricks {
+        if let Some(cell) = residency.cell_index(&brick.key)
+            && let Some(offset) = indirection_offset(grid, brick.coord)
+            && let Some(texel) = upload.get_mut(offset)
+        {
+            *texel = cell.saturating_add(1);
+        }
+    }
+    write_indirection(queue, texture, grid, upload);
+}
+
 fn depth_band_for(camera: Option<VolumeRayCamera>, depth: Option<f64>) -> (f32, f32) {
     match (camera, depth) {
         (Some(camera), Some(depth)) => {

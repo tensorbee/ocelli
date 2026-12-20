@@ -70,6 +70,7 @@ fn a_one_brick_volume_uses_the_same_constructor() {
     assert_eq!(missing.len(), 1);
     let key = BrickKey {
         volume,
+        time: 0,
         level: grid.level,
         brick: [0, 0, 0],
     };
@@ -205,11 +206,13 @@ fn missing_follows_index_order_and_is_not_a_use() {
     // that key last, so the next eviction would take the other brick.
     let later = BrickKey {
         volume,
+        time: 0,
         level: 0,
         brick: [0, 1, 0],
     };
     let earlier = BrickKey {
         volume,
+        time: 0,
         level: 0,
         brick: [1, 0, 0],
     };
@@ -222,6 +225,7 @@ fn missing_follows_index_order_and_is_not_a_use() {
     let _ = cache.missing(volume, &grid);
     let stranger = BrickKey {
         volume: VolumeId(2),
+        time: 0,
         level: 0,
         brick: [0, 0, 0],
     };
@@ -262,6 +266,7 @@ fn eviction_removes_the_least_recently_used_brick_and_clears_residency() {
     let volume = VolumeId(4);
     let key = BrickKey {
         volume,
+        time: 0,
         level: 0,
         brick: [0, 0, 0],
     };
@@ -270,6 +275,7 @@ fn eviction_removes_the_least_recently_used_brick_and_clears_residency() {
     assert!(cache.is_resident(volume, &grid));
     let other = BrickKey {
         volume: VolumeId(5),
+        time: 0,
         level: 0,
         brick: [0, 0, 0],
     };
@@ -284,6 +290,7 @@ fn an_oversized_brick_is_refused_and_evicts_nothing() {
     let mut cache = BrickCache::new(4);
     let key = BrickKey {
         volume: VolumeId(1),
+        time: 0,
         level: 0,
         brick: [0, 0, 0],
     };
@@ -435,6 +442,7 @@ fn release_volume_releases_every_level_and_leaves_other_volumes() {
     let _ = cache.insert(
         BrickKey {
             volume: VolumeId(2),
+            time: 0,
             level: 0,
             brick: [0, 0, 0],
         },
@@ -443,6 +451,7 @@ fn release_volume_releases_every_level_and_leaves_other_volumes() {
     let _ = cache.insert(
         BrickKey {
             volume: VolumeId(2),
+            time: 0,
             level: 0,
             brick: [1, 0, 0],
         },
@@ -451,6 +460,7 @@ fn release_volume_releases_every_level_and_leaves_other_volumes() {
     let _ = cache.insert(
         BrickKey {
             volume: VolumeId(2),
+            time: 0,
             level: 0,
             brick: [0, 1, 1],
         },
@@ -459,6 +469,7 @@ fn release_volume_releases_every_level_and_leaves_other_volumes() {
     let _ = cache.insert(
         BrickKey {
             volume: VolumeId(2),
+            time: 0,
             level: 1,
             brick: [0, 0, 0],
         },
@@ -467,6 +478,7 @@ fn release_volume_releases_every_level_and_leaves_other_volumes() {
     let _ = cache.insert(
         BrickKey {
             volume: VolumeId(2),
+            time: 0,
             level: u32::MAX,
             brick: [u32::MAX; 3],
         },
@@ -476,6 +488,7 @@ fn release_volume_releases_every_level_and_leaves_other_volumes() {
     let _ = cache.insert(
         BrickKey {
             volume: VolumeId(3),
+            time: 0,
             level: 0,
             brick: [0, 0, 0],
         },
@@ -524,6 +537,7 @@ fn key_at(keys: &[BrickKey], index: usize) -> BrickKey {
         Some(key) => *key,
         None => BrickKey {
             volume: VolumeId(0),
+            time: 0,
             level: 0,
             brick: [0, 0, 0],
         },
@@ -613,6 +627,7 @@ proptest! {
         for (which, len) in steps {
             let key = BrickKey {
                 volume: VolumeId(u64::from(which)),
+                time: 0,
                 level: 0,
                 brick: [0, 0, 0],
             };

@@ -1,7 +1,7 @@
 # Events
 
-**F-IDs that contributed:** F-032, F-034, F-101, F-103, F-226, F-231
-**Last updated:** 2026-11-07
+**F-IDs that contributed:** F-032, F-034, F-101, F-103, F-226, F-231, F-124
+**Last updated:** 2026-12-20
 
 The shell's names for what the ring delivers and for what stays in the shell.
 Decision D4. The catalogue is `packages/core/src/events.ts`. This file says
@@ -78,6 +78,10 @@ a commit pushes only kind 6.
 A pressure reading's `evicted` and `refused` are the counts since the
 previous reading. A burst larger than the free ring space is counted in the
 header's `dropped`, and the events already held are not overwritten.
+
+## Temporal draw reply
+
+The volume worker request carries zero-based time at byte 60 of the 64-byte ray request. The 188-byte reply carries applied time at byte 180 and the temporal count at byte 184. Recovery uses the same fields. The event ring keeps the 48-byte stride and existing kinds.
 
 ## What stays state
 

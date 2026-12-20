@@ -1,46 +1,54 @@
-# Current sprint, S54.2
+# Current sprint, S55
 
-**Milestones**: M23, stack cine performance follow-up. M21, showcase usability.
-**Branch**: `sprint/s54.2`
+**Milestones**: M14, out-of-core volume streaming. M21, showcase usability.
+**Branch**: `sprint/s55`
 **Opened**: 2026-12-19
-**Goal**: Move the target app's opt-in PET smoothing into Ocelli, verify playback and mask alignment, and organise the showcase tools.
+**Goal**: Expose chunk cost and a chunked time axis, organise cine timing in Playback, and evaluate separate 4D frame controls.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-328 | E17.21 | Upstream the target app's opt-in PET stack smoothing patch into Ocelli and verify playback and mask alignment | All | 1w | done |
-| F-331 | E38.90 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | TS | 1w | done |
+| F-123 | E30.5 | Chunk-cost indicator surface | Rust | 3w | done |
+| F-124 | E30.6 | 4D and time-series as a first-class chunked axis | Rust | 12w | done |
+| F-332 | E38.91 | Put File timing and Custom FPS in the folder viewer Playback ribbon | TS | 1w | done |
+| F-333 | E38.92 | Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies | TS | 1w | done |
 
 ## What this sprint is
 
-F-328 brings the target app's opt-in PET interpolation into the Core and
-React stack APIs. F-331 gives the Ocelli folder viewer a ribbon and
-contextual sidebar. Run the equipped browser checks serially on the Mac.
+F-123 exposes the chunk cost of a proposed resolution. F-124 adds time
+as an axis of the chunked volume. F-332 puts file timing and custom speed
+in the Playback ribbon. F-333 uses the 4D model to evaluate separate Slice
+and Time controls below the image.
 
 ## What is carried in
 
-The S54 close supplies the current stack renderer and package build.
-S54.1 is deferred until an equipped Windows machine is ready. F-312
-remains allocated to S54.1. F-311's remaining Linux HEVC qualification
-stays outside S54.2.
+S54.2 delivered the ribbon and the persistent frame rail. The Windows
+native video sprint remains deferred. F-312 stays allocated to S54.1,
+and the remaining F-311 Linux HEVC qualification stays outside S55.
 
 ## Dependency order
 
-F-307, F-325 and F-262 are complete. Verify the existing target patch and the
-baseline playback before changing the packaged stack path.
+F-123 and F-124 depend on the completed F-122 residency work. F-332
+depends on the completed F-331 ribbon and can proceed independently of
+the volume stories. F-333 can be designed with F-124, then evaluated
+against its working time axis.
 
 ## The defect class this sprint is exposed to
 
-A prefetched frame can change the sampler or raster scale of the visible
-frame if modality is associated with a stack instead of a frame. Changing
-raster resolution can also shift the CSS-pixel map used by masking and the
-two panes in Assurance. In the showcase, tabbing must keep unavailable
-tools unavailable and retain the selected tool, layout and keyboard shortcuts.
+A chunk lookup or prefetch request can reuse the same spatial brick from
+the wrong timepoint. Test distinguishable data at the same chunk coordinates
+across timepoints, and verify that a slice change preserves the timepoint
+and a time change preserves the slice. Changing the timing source or
+switching ribbon tabs must preserve the current position.
 
 ## What done means
 
-Install the packed candidate in an isolated target app checkout and test
-approved anonymised PET, CT and MR in the masking and two-pane Assurance
-viewers. Verify cine presentation, fit, pan, zoom and mask alignment.
-Exercise the showcase ribbon and sidebar with a pointer and keyboard.
-Run the equipped sprint profile and reference comparison after feature
-acceptance is complete.
+- F-123 shows the estimated chunk cost before the user commits to a resolution
+  and exercises the actual folder viewer control.
+- F-124 uses time in chunk identity, addressing and residency, with evidence
+  that spatial coordinates at different timepoints remain distinct.
+- F-332 places **File timing** and **Custom FPS** beside FPS and preserves
+  the existing timing fallback. The scrubber and counter stay available
+  below the image in Image and Compare.
+- F-333 checks separate Slice and Time controls with a 4D study, including
+  independent axis changes, readable counters, keyboard access and playback.
+  Record the recommendation and confirm ordinary stacks have one scrubber.

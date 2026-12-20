@@ -81,6 +81,7 @@ pub fn sync_ready_bricks(
         let brick = volume.cut_ready_brick(coord)?;
         let key = BrickKey {
             volume: volume_id,
+            time: 0,
             level: 0,
             brick: coord,
         };

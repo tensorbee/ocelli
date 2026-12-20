@@ -7143,6 +7143,46 @@
       "notes": "Operator approved the revised Ocelli-only ribbon and sidebar. Preserve existing controls, shortcuts, workflows and contextual capability states. Use a provisional one-week estimate."
     },
     {
+      "fid": "F-332",
+      "eid": "E38.91",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "story": "Put File timing and Custom FPS in the folder viewer Playback ribbon",
+      "sprint": "S55",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M21",
+      "depends_eids": [
+        "E38.90"
+      ],
+      "depends_fids": [
+        "F-331"
+      ],
+      "notes": "Replace the Use the slider toggle with File timing and Custom FPS beside FPS. Preserve valid DICOM and video timing, the existing custom-rate fallback and the cine keyboard shortcut. Keep the scrubber and frame counter below the image and verify pointer and keyboard scrubbing from Image and Compare. One engineer-week is provisional."
+    },
+    {
+      "fid": "F-333",
+      "eid": "E38.92",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "story": "Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies",
+      "sprint": "S55",
+      "weeks": 1,
+      "layer": "TS",
+      "milestone": "M21",
+      "depends_eids": [
+        "E30.6",
+        "E38.90"
+      ],
+      "depends_fids": [
+        "F-124",
+        "F-331"
+      ],
+      "notes": "Exercise separate Slice and Time controls against the 4D model in the folder viewer. Test preserving the other axis, labels and counters, keyboard access and playback with a 4D study. Check the single scrubber for ordinary stacks. Record the behavior and recommendation in the story evidence. One engineer-week is provisional."
+    },
+    {
       "fid": "F-329",
       "eid": "E19.19",
       "phase": "P1",

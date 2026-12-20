@@ -130,9 +130,15 @@ pub struct ParsedDicom {
     object: DefaultDicomObject,
     transfer_syntax: TransferSyntaxInfo,
     tags_out_of_order: bool,
+    decoded_dataset_bytes: usize,
 }
 
 impl ParsedDicom {
+    /// The decoded data set's length before collection and the private sentinel.
+    #[must_use]
+    pub const fn decoded_dataset_bytes(&self) -> usize {
+        self.decoded_dataset_bytes
+    }
     /// Borrow the complete dicom-rs object, including File Meta Information.
     #[must_use]
     pub const fn object(&self) -> &DefaultDicomObject {
@@ -408,6 +414,7 @@ fn parse_part10_inner(
     let info = adapted.info;
     let tags_out_of_order = adapted.tags_out_of_order;
     let mut data_set = adapted.data_set;
+    let decoded_dataset_bytes = data_set.len();
     append_completion_sentinel(&mut data_set, info.dispatch_path());
 
     let mut collector = DicomCollectorOptions::new()
@@ -431,6 +438,7 @@ fn parse_part10_inner(
         object,
         transfer_syntax: info,
         tags_out_of_order,
+        decoded_dataset_bytes,
     })
 }
 

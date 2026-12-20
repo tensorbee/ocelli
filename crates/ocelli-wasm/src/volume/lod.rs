@@ -8,7 +8,7 @@
 //! Host-compiled, so the binding rule and the readout encoding are tested
 //! without a browser. The wasm32 glue in `ray.rs` applies them.
 
-use ocelli_cache::{BrickKey, VolumeId};
+use ocelli_cache::BrickKey;
 use ocelli_volume::{Footprint, PyramidSlice, PyramidSource, ViewBox, Volume};
 
 use super::VolumeRefusal;
@@ -163,6 +163,34 @@ impl PyramidState {
             None => Self::Unavailable(LodUnavailable::Descriptors),
         }
     }
+
+    /// Check whether the existing pyramid can be priced, using the F-123
+    /// cost record's state codes. The check never generates a level.
+    pub(super) fn cost_ready(
+        &self,
+        volume: &Volume,
+        resident_bytes: u64,
+        budget: u64,
+    ) -> Result<(), u32> {
+        if !volume.is_complete() {
+            return Err(6); // incomplete-volume
+        }
+        let reason = match self {
+            Self::Generated => return Ok(()),
+            Self::Unavailable(reason) => *reason,
+            Self::Pending(_, None) => LodUnavailable::Refused,
+            Self::Pending(_, Some(bytes)) => {
+                if resident_bytes
+                    .checked_add(*bytes)
+                    .is_some_and(|total| total <= budget)
+                {
+                    return Err(5); // pyramid-pending
+                }
+                LodUnavailable::Budget
+            }
+        };
+        Err(LodReadout::Unavailable(reason).words()[0])
+    }
 }
 
 impl super::VolumeWorker {
@@ -175,7 +203,9 @@ impl super::VolumeWorker {
     /// a refused pyramid is not regenerated per frame. On success the
     /// residency's byte count grows by exactly the bytes added.
     pub(super) fn ensure_pyramid(&mut self, residency: u64) -> Result<(), LodUnavailable> {
-        let held_bytes = self.resident_bytes();
+        let held_bytes = self
+            .resident_bytes()
+            .saturating_add(self.temporal_staged_bytes(None));
         let budget = self.residency_budget;
         let held = self
             .residencies
@@ -236,7 +266,7 @@ impl super::VolumeWorker {
             let [x, y, z] = volume.brick_grid_at(level).ok()?.grid;
             let total = x.checked_mul(y)?.checked_mul(z)?;
             volume
-                .select_bricks(view, level, footprint, VolumeId(residency), keys)
+                .select_bricks_at_time(view, level, footprint, held.brick_volume(), held.time, keys)
                 .ok()?;
             let visible = u32::try_from(keys.len()).ok()?;
             Some(LodReadout::Available {

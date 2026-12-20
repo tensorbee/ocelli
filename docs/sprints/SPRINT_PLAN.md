@@ -755,7 +755,7 @@ _S46 to S55, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S54.2, 35 stories, 130 engineer-weeks._
+_S47 to S55, 37 stories, 132 engineer-weeks._
 
 #### Sprint S47
 
@@ -950,17 +950,20 @@ they supply a new implementation of an existing feature.
 
 #### Sprint S55
 
-**Goal**: Chunk-cost indicator surface, 4D and time-series as a first-class chunked axis.
+**Goal**: Chunk-cost indicator surface, 4D and time-series as a first-class chunked axis, Put File timing and Custom FPS in the folder viewer Playback ribbon, Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies.
 
-**Viewer integration.** Keep playback commands in Playback. During the 4D
-design, evaluate separate Slice and Time controls on the persistent frame
-rail. Use View or Inspect for chunk cost details if the indicator is exposed
+**Viewer integration.** Put the timing source beside FPS in Playback and
+keep the scrubber and frame counter below the image across ribbon tabs.
+Evaluate separate Slice and Time controls on that rail using the 4D axis.
+Use View or Inspect for chunk cost details if the indicator is exposed
 in the folder viewer.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
 | F-123 | E30.5 | Chunk-cost indicator surface | Rust | 3w |
 | F-124 | E30.6 | 4D and time-series as a first-class chunked axis | Rust | 12w |
+| F-332 | E38.91 | Put File timing and Custom FPS in the folder viewer Playback ribbon | TS | 1w |
+| F-333 | E38.92 | Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies | TS | 1w |
 
 ### M15, The WebGPU compute subsystem
 

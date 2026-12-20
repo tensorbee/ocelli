@@ -50,10 +50,13 @@ use ocelli_codec::Capability;
 use ocelli_codec::{FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::{Pt, Stored, World};
 use ocelli_dicom::{
-    DicomwebSource, DispatchPath, ExpectedInstanceIdentity, MetadataElement, MetadataSet,
-    MetadataValue, MultiframeMetadata, ParsedDicom, SourceBatch, SourceResponseKind,
-    SourceResponseLimits, Tag, VR, frame_has_modality_lut_sequence, group_has, parse_part10,
-    project_metadata, requested_instance_identity,
+    DicomwebSource, DispatchPath, EncapsulatedFrameIndex, ExpectedInstanceIdentity, FrameGeometry,
+    MetadataElement, MetadataSet, MetadataValue, MultiframeMetadata, ParseError, ParseLimits,
+    ParsedDicom, SourceBatch, SourceResponseKind, SourceResponseLimits, Tag, TemporalError, VR,
+    classic_temporal_position, enhanced_temporal_position, first_usable_window_index,
+    frame_has_modality_lut_sequence, frame_rescale, frame_voi_function, frame_window_slots,
+    group_has, parse_part10, parse_part10_with_limits, project_metadata,
+    project_selected_frame_metadata, requested_instance_identity, temporal_count,
 };
 use ocelli_pixel::{
     AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
@@ -92,6 +95,7 @@ mod lod;
 mod ray;
 mod ray_appearance;
 mod retained_capture;
+mod temporal;
 // The typed MPR provider is independently qualified before the draw bridge.
 mod segmentation;
 
@@ -403,6 +407,12 @@ pub enum VolumeRefusal {
     /// does not apply, so the series refuses before construction rather
     /// than drawing through a window pair the table overrides.
     VoiLutSequence,
+    /// DICOM temporal evidence or geometry was refused.
+    Temporal(TemporalError),
+    /// Staged and decoded temporal members would exceed the shared budget.
+    TemporalResidencyExceeded,
+    /// Two volumes cannot fuse while either uses a temporal axis.
+    TemporalFusionUnsupported,
 }
 
 impl VolumeRefusal {
@@ -546,6 +556,15 @@ impl VolumeRefusal {
             Self::VoiLutSequence => 100,
             // F-122, the next code after 100.
             Self::RayPressure => 101,
+            Self::Temporal(reason) => match reason {
+                TemporalError::TemporalPositionMissing => 102,
+                TemporalError::TemporalCountDisagreement => 103,
+                TemporalError::TemporalGap => 104,
+                TemporalError::TemporalDuplicate => 105,
+                TemporalError::TemporalGeometryMismatch => 106,
+            },
+            Self::TemporalResidencyExceeded => 107,
+            Self::TemporalFusionUnsupported => 108,
         }
     }
 
@@ -666,6 +685,15 @@ impl VolumeRefusal {
             Self::PlaneNotPresented => "plane-not-presented",
             Self::FractionalResizeUnpresented => "fractional-resize-unpresented",
             Self::VoiLutSequence => "voi-lut-sequence",
+            Self::Temporal(reason) => match reason {
+                TemporalError::TemporalPositionMissing => "temporal-position-missing",
+                TemporalError::TemporalCountDisagreement => "temporal-count-disagreement",
+                TemporalError::TemporalGap => "temporal-gap",
+                TemporalError::TemporalDuplicate => "temporal-duplicate",
+                TemporalError::TemporalGeometryMismatch => "temporal-geometry-mismatch",
+            },
+            Self::TemporalResidencyExceeded => "temporal-residency-exceeded",
+            Self::TemporalFusionUnsupported => "temporal-fusion-unsupported",
         }
     }
 }
@@ -748,11 +776,39 @@ struct StagedInstance {
     index: u32,
     stack: u32,
     body: StagedBody,
+    /// The selected file-frame/stack slots of a temporal source, sharing this body.
+    temporal_frames: Option<Vec<TemporalFrameSlot>>,
+}
+
+impl StagedInstance {
+    fn project(&self, parsed: &ParsedDicom) -> Result<MetadataSet, VolumeRefusal> {
+        self.temporal_frames
+            .as_ref()
+            .map_or_else(
+                || project_metadata(parsed),
+                |frames| {
+                    project_selected_frame_metadata(
+                        parsed,
+                        frames.iter().map(|frame| frame.file_frame),
+                    )
+                },
+            )
+            .map_err(|_| VolumeRefusal::Attribute)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TemporalFrameSlot {
+    file_frame: u32,
+    stack: u32,
 }
 
 /// The staged set of one series key, in arrival order.
 struct StagedSeries {
     series: u32,
+    time: u32,
+    times: u32,
+    attempt: u32,
     instances: Vec<StagedInstance>,
 }
 
@@ -767,6 +823,8 @@ impl StagedSeries {
 /// One constructed volume, held by the viewports that asked for it.
 struct Residency {
     series: u32,
+    time: u32,
+    times: u32,
     /// The id every reply and ring event about this volume carries. Ids are
     /// u32-ranged so the construct export can return one, and the ring
     /// payload still carries each as a `u64` at bytes 0..8.
@@ -1765,6 +1823,8 @@ struct Cell {
     viewport: u32,
     /// The residency id the cell draws from, 0 until a construct links one.
     residency: u64,
+    /// An assembled timepoint awaiting a successful draw for this viewport.
+    temporal_candidate: Option<u64>,
     /// The cell's current named plane, the base an oblique request rotates
     /// over, axial by default.
     base: PlaneName,
@@ -2162,7 +2222,10 @@ impl VolumeWorker {
             self.last_refusal = refusal.code();
             return false;
         }
-        if let Some(set) = self.staged.iter().find(|set| set.series == series)
+        if let Some(set) = self
+            .staged
+            .iter()
+            .find(|set| set.series == series && set.times == 1)
             && set.is_remote() != is_remote
         {
             self.last_refusal = VolumeRefusal::RemoteIdentity.code();
@@ -2183,7 +2246,11 @@ impl VolumeWorker {
             boundary: boundary.to_owned(),
             expected,
         };
-        match self.staged.iter_mut().find(|set| set.series == series) {
+        match self
+            .staged
+            .iter_mut()
+            .find(|set| set.series == series && set.times == 1)
+        {
             Some(set) => match set
                 .instances
                 .iter_mut()
@@ -2197,14 +2264,19 @@ impl VolumeWorker {
                     index: instance,
                     stack,
                     body,
+                    temporal_frames: None,
                 }),
             },
             None => self.staged.push(StagedSeries {
                 series,
+                time: 0,
+                times: 1,
+                attempt: 0,
                 instances: vec![StagedInstance {
                     index: instance,
                     stack,
                     body,
+                    temporal_frames: None,
                 }],
             }),
         }
@@ -2270,7 +2342,7 @@ impl VolumeWorker {
         if let Some(residency) = self
             .residencies
             .iter_mut()
-            .find(|residency| residency.series == series)
+            .find(|residency| residency.series == series && residency.times == 1)
         {
             residency.last_used = stamp;
             if !residency.holds.contains(&viewport) {
@@ -2280,18 +2352,24 @@ impl VolumeWorker {
             // staged slots drop here too. A residency exists only after a
             // construct already consumed a staged set, so anything staged
             // since is superseded and never held beside the volume.
-            self.staged.retain(|set| set.series != series);
+            self.staged
+                .retain(|set| set.series != series || set.times != 1);
             let id = residency.id;
             self.link_cell(viewport, id);
             return Ok(u32::try_from(id).unwrap_or(0));
         }
-        let mut built = self.build_residency(series, self.residency_budget, retain_seg_sources)?;
+        let staged_bytes = self.temporal_staged_bytes(None);
+        let budget = self.residency_budget.saturating_sub(staged_bytes);
+        let mut built = self.build_residency(series, budget, retain_seg_sources)?;
         // Choose all victims before dropping any. Refusal keeps the old
         // residency and staged bodies. Only the required volume and its
         // segmentation geometry can displace another residency.
-        self.evict_for(built.required_bytes(), viewport)
-            .map_err(VolumeRefusal::Volume)?;
-        if self.resident_bytes().saturating_add(built.bytes) > self.residency_budget {
+        self.evict_for(
+            built.required_bytes().saturating_add(staged_bytes),
+            viewport,
+        )
+        .map_err(VolumeRefusal::Volume)?;
+        if self.resident_bytes().saturating_add(built.bytes) > budget {
             built.drop_capture_sources();
         }
         let id = self.install_residency(built, stamp, Some(viewport));
@@ -2305,10 +2383,21 @@ impl VolumeWorker {
         budget: u64,
         retain_seg_sources: bool,
     ) -> Result<Residency, VolumeRefusal> {
+        self.build_residency_at(series, budget, retain_seg_sources, 0, 1)
+    }
+
+    fn build_residency_at(
+        &self,
+        series: u32,
+        budget: u64,
+        retain_seg_sources: bool,
+        time: u32,
+        times: u32,
+    ) -> Result<Residency, VolumeRefusal> {
         let staged = self
             .staged
             .iter()
-            .find(|set| set.series == series)
+            .find(|set| set.series == series && set.time == time && set.times == times)
             .ok_or(VolumeRefusal::NotStaged)?;
         if retain_seg_sources && staged.is_remote() {
             return Err(VolumeRefusal::SegSource);
@@ -2318,13 +2407,18 @@ impl VolumeWorker {
         // not register, and extract the plane record. No samples exist
         // yet, so no decode has run.
         let mut records = Vec::new();
+        let mut slots = Vec::new();
+        let mut has_multiframe_source = false;
+        let mut largest_data_set = 0;
+        let parse_cap = (times > 1).then(|| usize::try_from(budget / 3).unwrap_or(usize::MAX));
         #[cfg(not(target_arch = "wasm32"))]
         let mut registry: Option<Registry> = None;
         #[cfg(target_arch = "wasm32")]
         let registry = None;
-        for staged in &staged.instances {
+        for (source, staged) in staged.instances.iter().enumerate() {
             let body = &staged.body;
-            let parsed = parse_body(body)?;
+            let parsed = parse_volume_source(body, parse_cap)?;
+            largest_data_set = largest_data_set.max(parsed.decoded_dataset_bytes());
             if parsed.transfer_syntax().dispatch_path() == DispatchPath::Encapsulated {
                 #[cfg(target_arch = "wasm32")]
                 match crate::volume_decode_bridge::codec_availability(
@@ -2352,14 +2446,63 @@ impl VolumeWorker {
                     }
                 }
             }
-            let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
-            refuse_multiframe(&metadata)?;
-            records.push(plane_record(&metadata)?);
+            let metadata = staged.project(&parsed)?;
+            if times > 1 {
+                let multi =
+                    MultiframeMetadata::new(&metadata).map_err(|_| VolumeRefusal::Attribute)?;
+                has_multiframe_source |= multi.frame_count() > 1;
+            }
+            let plain = [TemporalFrameSlot {
+                file_frame: 0,
+                stack: staged.stack,
+            }];
+            let selected = staged.temporal_frames.as_deref().unwrap_or(&plain);
+            for frame in selected {
+                let record = if times == 1 {
+                    refuse_multiframe(&metadata)?;
+                    plane_record(&metadata)?
+                } else {
+                    let record = plane_record_at(&metadata, Some(frame.file_frame))?;
+                    if record.temporal_count != Some(times) {
+                        return Err(VolumeRefusal::Temporal(
+                            TemporalError::TemporalCountDisagreement,
+                        ));
+                    }
+                    if record.temporal_position != time.checked_add(1) {
+                        return Err(VolumeRefusal::Temporal(
+                            TemporalError::TemporalPositionMissing,
+                        ));
+                    }
+                    record
+                };
+                records.push(record);
+                slots.push((source, *frame));
+            }
         }
         // The header-computed size check runs here, over the plane-only
         // records, and refuses ResidencyExceeded before any decode runs.
         // Ordinary construction allows the full per-series budget here.
         // A fusion candidate reserves only the room left by its owners.
+        let budget = if times > 1 {
+            // At most one source is open. Reserve the adapted data set, its
+            // collected values and the native-word or fragment copy beside
+            // the already charged staged bytes. Reserve the selected frame's
+            // decoder output, unpacked f32s and volume containers too.
+            let source = u64::try_from(largest_data_set).unwrap_or(u64::MAX);
+            let frame_samples = records
+                .first()
+                .and_then(|record| record.description.sample_count().ok())
+                .and_then(|samples| u64::try_from(samples).ok())
+                .ok_or(VolumeRefusal::TemporalResidencyExceeded)?;
+            let scratch = source
+                .saturating_mul(3)
+                .saturating_add(frame_samples.saturating_mul(16));
+            budget
+                .checked_sub(scratch)
+                .ok_or(VolumeRefusal::TemporalResidencyExceeded)?
+        } else {
+            budget
+        };
         let candidate = group_planes(records, budget).map_err(VolumeRefusal::Volume)?;
         let mut volume =
             Volume::assemble_planes(candidate.clone()).map_err(VolumeRefusal::Volume)?;
@@ -2374,9 +2517,9 @@ impl VolumeWorker {
         // boundary before any decode runs.
         let slices = usize::try_from(volume.dims[2]).map_err(|_| VolumeRefusal::Decode)?;
         let mut seen = vec![false; slices];
-        for instance in &staged.instances {
+        for (_, frame) in &slots {
             let position =
-                usize::try_from(instance.stack).map_err(|_| VolumeRefusal::StackPositions)?;
+                usize::try_from(frame.stack).map_err(|_| VolumeRefusal::StackPositions)?;
             match seen.get_mut(position) {
                 Some(slot) if !*slot => *slot = true,
                 _ => return Err(VolumeRefusal::StackPositions),
@@ -2394,11 +2537,11 @@ impl VolumeWorker {
         // arrivals index the staged set's own slots.
         let mut stack_slice = vec![u32::MAX; slices];
         for (sorted, arrival) in volume.order.iter().enumerate() {
-            let Some(entry) = staged.instances.get(*arrival) else {
+            let Some((_, frame)) = slots.get(*arrival) else {
                 return Err(VolumeRefusal::Decode);
             };
             let position =
-                usize::try_from(entry.stack).map_err(|_| VolumeRefusal::StackPositions)?;
+                usize::try_from(frame.stack).map_err(|_| VolumeRefusal::StackPositions)?;
             let Some(slot) = stack_slice.get_mut(position) else {
                 return Err(VolumeRefusal::StackPositions);
             };
@@ -2457,24 +2600,59 @@ impl VolumeWorker {
         // reader the automatic window uses. A slice whose padding cannot be
         // read leaves the pyramid without descriptors rather than averaging
         // padding into a coarse level.
-        let mut pyramid_slices: Option<Vec<ocelli_volume::PyramidSlice>> =
-            Some(Vec::with_capacity(slices));
-        // Pass 2, one slice at a time in the public order: parse again for
-        // the Pixel Data, decode the frame through the one codec edge,
-        // native or encapsulated, unpack through the library's one reader,
-        // convert to the volume's kind, and place.
-        for (sorted, arrival) in volume.order.clone().into_iter().enumerate() {
-            let body = staged
-                .instances
-                .get(arrival)
-                .map(|entry| &entry.body)
+        let mut pyramid_slices = vec![None; slices];
+        let mut opened: Option<OpenedVolumeSource> = None;
+        let mut decode_order: Vec<_> = volume.order.iter().copied().enumerate().collect();
+        if has_multiframe_source {
+            let (first_source, _) = decode_order
+                .first()
+                .and_then(|(_, arrival)| slots.get(*arrival))
                 .ok_or(VolumeRefusal::Decode)?;
-            let parsed = parse_body(body)?;
-            if sorted == 0 {
+            // Decode the source holding spatial slice zero first for its
+            // initial window. Visit every source once and write each result
+            // to its sorted volume position.
+            decode_order.sort_by_key(|(sorted, arrival)| {
+                let source = slots
+                    .get(*arrival)
+                    .map_or(usize::MAX, |(source, _)| *source);
+                (source != *first_source, source, *sorted)
+            });
+        }
+        // Pass 2 acquires pixels and decodes only the selected frames.
+        for (sorted, arrival) in decode_order {
+            let (source, frame) = *slots.get(arrival).ok_or(VolumeRefusal::Decode)?;
+            if opened.as_ref().is_none_or(|open| open.source != source) {
+                let instance = staged.instances.get(source).ok_or(VolumeRefusal::Decode)?;
+                // Drop the prior source before the next adapted data set is allocated.
+                drop(opened.take());
+                let parsed = parse_volume_source(&instance.body, parse_cap)?;
+                let metadata = instance.project(&parsed)?;
+                let frame_count = MultiframeMetadata::new(&metadata)
+                    .map_err(|_| VolumeRefusal::Decode)?
+                    .frame_count();
+                opened = Some(OpenedVolumeSource {
+                    source,
+                    parsed,
+                    metadata,
+                    frame_count,
+                    native_words: None,
+                });
+            }
+            let OpenedVolumeSource {
+                parsed,
+                metadata,
+                frame_count,
+                native_words,
+                ..
+            } = opened.as_mut().ok_or(VolumeRefusal::Decode)?;
+            let frame_index =
+                usize::try_from(frame.file_frame).map_err(|_| VolumeRefusal::Decode)?;
+            // The legacy capture source record cannot cite enhanced frames.
+            if !has_multiframe_source && sorted == 0 {
                 capture_sources =
-                    ocelli_dicom::VolumeCaptureSources::start(&parsed, slices, capture_budget);
+                    ocelli_dicom::VolumeCaptureSources::start(parsed, slices, capture_budget);
             } else if let Some(sources) = capture_sources.as_mut()
-                && sources.push(&parsed, capture_budget).is_none()
+                && sources.push(parsed, capture_budget).is_none()
             {
                 capture_sources = None;
             }
@@ -2482,45 +2660,65 @@ impl VolumeWorker {
             // and its VOI LUT Function, PS3.3 C.11.2, from the projected
             // headers the plane records came from.
             if sorted == 0 {
-                let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
-                slice_zero_window = window_pair_of(&metadata);
-                slice_zero_function = voi_function_of(&metadata);
+                if times == 1 {
+                    slice_zero_window = window_pair_of(metadata);
+                    slice_zero_function = voi_function_of(metadata);
+                } else {
+                    let multi =
+                        MultiframeMetadata::new(metadata).map_err(|_| VolumeRefusal::Attribute)?;
+                    let (centres, widths) = frame_window_slots(&multi, frame_index)
+                        .map_err(|_| VolumeRefusal::Window)?;
+                    let index = first_usable_window_index(&centres, &widths);
+                    slice_zero_window = centres
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .zip(widths.get(index).copied().flatten());
+                    slice_zero_function = Some(
+                        frame_voi_function(&multi, frame_index)
+                            .map_err(|_| VolumeRefusal::Window)?,
+                    );
+                }
             }
             let record = candidate
                 .records
                 .get(arrival)
                 .ok_or(VolumeRefusal::Decode)?;
             let description = record.description;
-            if let Some(descriptors) = pyramid_slices.as_mut() {
-                let padding = project_metadata(&parsed).ok().and_then(|metadata| {
-                    decode_support::padding_stored_range(
-                        &metadata,
-                        description.layout.photometric_interpretation(),
-                        description.bits.pixel_representation() == PixelRepresentation::Signed,
-                        u16::from(description.bits.bits_stored()),
-                    )
+            let padding = decode_support::padding_stored_range(
+                metadata,
+                description.layout.photometric_interpretation(),
+                description.bits.pixel_representation() == PixelRepresentation::Signed,
+                u16::from(description.bits.bits_stored()),
+            );
+            *pyramid_slices
+                .get_mut(sorted)
+                .ok_or(VolumeRefusal::Decode)? =
+                padding
+                    .as_ref()
                     .ok()
-                });
-                match padding {
-                    Some(padding) => descriptors.push(ocelli_volume::PyramidSlice {
+                    .map(|padding| ocelli_volume::PyramidSlice {
                         modality_lut: record.modality_lut,
                         slope: record.rescale_slope,
                         intercept: record.rescale_intercept,
-                        padding,
-                    }),
-                    None => pyramid_slices = None,
-                }
-            }
+                        padding: *padding,
+                    });
             if let Some(sources) = &mut seg_sources {
-                if let Some(source) =
-                    segmentation::SourcePlane::read(&parsed, record.plane, &volume)
+                if let Some(source) = segmentation::SourcePlane::read(parsed, record.plane, &volume)
                 {
                     sources.push(source);
                 } else {
                     seg_sources = None;
                 }
             }
-            let containers = decode_slice_frame(&parsed, &description, registry.as_ref())?;
+            let containers = decode_slice_frame(
+                parsed,
+                &description,
+                registry.as_ref(),
+                *frame_count,
+                frame_index,
+                native_words,
+            )?;
             let count = description
                 .sample_count()
                 .map_err(|_| VolumeRefusal::Attribute)?;
@@ -2541,11 +2739,7 @@ impl VolumeWorker {
             // stack view. A slice whose padding cannot be read is skipped,
             // the local route's fold rule, so a malformed padding element
             // costs that slice's samples, not the series' window.
-            let stack_position = staged
-                .instances
-                .get(arrival)
-                .map(|entry| entry.stack)
-                .unwrap_or(u32::MAX);
+            let stack_position = frame.stack;
             if sampled.contains(&usize::try_from(stack_position).unwrap_or(usize::MAX))
                 && slice_zero_window.is_none()
             {
@@ -2554,33 +2748,25 @@ impl VolumeWorker {
                 {
                     auto_pool = Some(pool);
                 }
-                if let Some(pool) = auto_pool.as_mut() {
-                    let metadata =
-                        project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
-                    let padding = decode_support::padding_stored_range(
-                        &metadata,
-                        description.layout.photometric_interpretation(),
-                        description.bits.pixel_representation() == PixelRepresentation::Signed,
-                        u16::from(description.bits.bits_stored()),
-                    );
-                    if let Ok(padding) = padding {
-                        // The pool's own contract: a refused frame leaves
-                        // the pool unchanged and is skipped, the local
-                        // route's fold rule. The declared count is the
-                        // sampled set's, and the staged positions are a
-                        // permutation of `0..dims[2]`, S3's ruling, so
-                        // `TooManyFrames` cannot name a frame the set
-                        // legitimately holds. It is refused, not skipped,
-                        // because swallowing it would pool the first
-                        // frames in spatial order and silently change the
-                        // window.
-                        match pool.add_frame(&stored, &series_modality, padding) {
-                            Ok(()) => {}
-                            Err(AutoWindowError::TooManyFrames) => {
-                                return Err(VolumeRefusal::StackPositions);
-                            }
-                            Err(_) => {}
+                if let Some(pool) = auto_pool.as_mut()
+                    && let Ok(padding) = padding
+                {
+                    // The pool's own contract: a refused frame leaves
+                    // the pool unchanged and is skipped, the local
+                    // route's fold rule. The declared count is the
+                    // sampled set's, and the staged positions are a
+                    // permutation of `0..dims[2]`, S3's ruling, so
+                    // `TooManyFrames` cannot name a frame the set
+                    // legitimately holds. It is refused, not skipped,
+                    // because swallowing it would pool the first
+                    // frames in spatial order and silently change the
+                    // window.
+                    match pool.add_frame(&stored, &series_modality, padding) {
+                        Ok(()) => {}
+                        Err(AutoWindowError::TooManyFrames) => {
+                            return Err(VolumeRefusal::StackPositions);
                         }
+                        Err(_) => {}
                     }
                 }
             }
@@ -2622,9 +2808,11 @@ impl VolumeWorker {
                     function: VoiFunction::LinearExact,
                 }),
         };
-        let pyramid = lod::PyramidState::new(pyramid_slices, &volume);
+        let pyramid = lod::PyramidState::new(pyramid_slices.into_iter().collect(), &volume);
         Ok(Residency {
             series,
+            time,
+            times,
             id: 0,
             volume,
             holds: Vec::new(),
@@ -2657,7 +2845,11 @@ impl VolumeWorker {
         residency.id = id;
         residency.last_used = stamp;
         residency.holds = viewport.map_or_else(Vec::new, |viewport| vec![viewport]);
-        self.staged.retain(|set| set.series != residency.series);
+        self.staged.retain(|set| {
+            set.series != residency.series
+                || set.time != residency.time
+                || set.times != residency.times
+        });
         self.residencies.push(residency);
         id
     }
@@ -2720,11 +2912,10 @@ impl VolumeWorker {
     /// means the volume is gone. The payload's residency id is what ties
     /// the event to the volume that may still be resident.
     fn release(&mut self, series: u32, viewport: u32) -> bool {
-        let Some(position) = self
-            .residencies
-            .iter()
-            .position(|residency| residency.series == series)
-        else {
+        self.cancel_time_for_series(viewport, series);
+        let Some(position) = self.residencies.iter().position(|residency| {
+            residency.series == series && residency.holds.contains(&viewport)
+        }) else {
             return false;
         };
         let Some(residency) = self.residencies.get_mut(position) else {
@@ -2734,6 +2925,7 @@ impl VolumeWorker {
             return false;
         };
         let id = residency.id;
+        let was_temporal = residency.times > 1;
         #[cfg(target_arch = "wasm32")]
         if let Some(cell) = self
             .cells
@@ -2781,13 +2973,22 @@ impl VolumeWorker {
         }
         residency.holds.remove(hold);
         let last = residency.holds.is_empty();
-        if last && !self.fusion.pins(id) {
+        if last && !was_temporal && !self.fusion.pins(id) {
             self.residencies.remove(position);
         }
         if self.cell_residency(viewport) == Some(id) {
             self.retire_fusion_viewport(viewport);
         }
         self.push_released(viewport, id);
+        if was_temporal
+            && !self
+                .residencies
+                .iter()
+                .any(|member| member.series == series && !member.holds.is_empty())
+        {
+            self.trim_temporal_cache(series, 0, viewport);
+            self.staged.retain(|set| set.series != series);
+        }
         true
     }
 
@@ -2886,6 +3087,7 @@ impl VolumeWorker {
             // constructing viewport holds.
             .filter(|(_, residency)| {
                 !self.fusion.pins(residency.id)
+                    && (residency.times == 1 || residency.holds.is_empty())
                     && residency.holds.iter().all(|held| *held == viewport)
             })
             .map(|(position, residency)| {
@@ -2922,7 +3124,8 @@ impl VolumeWorker {
         // evicted event each.
         candidates.sort_by_key(|&(position, ..)| core::cmp::Reverse(position));
         for &(position, id, _, _) in &candidates {
-            self.residencies.remove(position);
+            let member = self.residencies.remove(position);
+            self.release_temporal_bricks(&member, viewport);
             self.push_evicted(id);
         }
         self.reclaim_optional_capture_sources(needed);
@@ -3021,6 +3224,7 @@ impl VolumeWorker {
             #[cfg(target_arch = "wasm32")]
             solid: None,
             viewport,
+            temporal_candidate: None,
             residency: 0,
             base: PlaneName::Axial,
             request: None,
@@ -3095,6 +3299,7 @@ impl VolumeWorker {
             #[cfg(target_arch = "wasm32")]
             solid: None,
             viewport,
+            temporal_candidate: None,
             residency: 0,
             base: PlaneName::Axial,
             request: None,
@@ -3508,7 +3713,7 @@ impl VolumeWorker {
                 .get(cell_index)
                 .and_then(Option::as_ref)
                 .ok_or(VolumeRefusal::NoCell)?;
-            if cell.residency != id {
+            if cell.residency != id && cell.temporal_candidate != Some(id) {
                 return Err(VolumeRefusal::WrongResidency);
             }
             if mode == 5 {
@@ -3573,7 +3778,9 @@ impl VolumeWorker {
         let (needs_chain, css_width, css_height, dpr) = {
             let cell = self.cells.get(cell_index).and_then(Option::as_ref);
             let needs_chain = cell
-                .map(|cell| cell.cpu.is_none() && cell.needs_chain)
+                .map(|cell| {
+                    cell.cpu.is_none() && (cell.needs_chain || cell.temporal_candidate == Some(id))
+                })
                 .unwrap_or(false);
             let (css_width, css_height, dpr) = cell
                 .map(|cell| (cell.css_width, cell.css_height, cell.dpr))
@@ -3667,7 +3874,8 @@ impl VolumeWorker {
             .is_some_and(|cell| {
                 cell.cpu.is_none()
                     && (matches!(prep.request, PlaneRequest::AcquiredSpatial(_))
-                        || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_))))
+                        || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_)))
+                        || cell.temporal_candidate == Some(id))
             });
         #[cfg(target_arch = "wasm32")]
         let attempted = prep.cell_plane.stamp;
@@ -3680,6 +3888,7 @@ impl VolumeWorker {
                 Some(slot) => {
                     let css_width = cell.css_width;
                     let css_height = cell.css_height;
+                    slot.presentation_stale |= cell.temporal_candidate == Some(id);
                     let presented = present_cpu_slot(
                         slot,
                         css_width,
@@ -3751,26 +3960,23 @@ impl VolumeWorker {
             && GRAPH_PLANE_STAGE.with(|stage| stage.take()) == Some(draw)
             && result.is_err()
         {
-            self.restore_plane_attempt(
-                viewport,
-                prep.cell_index,
-                attempted,
-                &prep.modality,
-                prep.photometric,
-            );
+            self.restore_plane_attempt(viewport, prep.cell_index, attempted);
+        }
+        if result.is_err()
+            && self.accepts_time_candidate(viewport, id)
+            && let Some(slot) = self
+                .cells
+                .get_mut(prep.cell_index)
+                .and_then(Option::as_mut)
+                .and_then(|cell| cell.cpu.as_mut())
+        {
+            slot.presentation_stale = true;
         }
         result
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn restore_plane_attempt(
-        &mut self,
-        viewport: u32,
-        cell_index: usize,
-        attempted: PlaneStamp,
-        modality: &ModalityTransform,
-        photometric: PhotometricInterpretation,
-    ) {
+    fn restore_plane_attempt(&mut self, viewport: u32, cell_index: usize, attempted: PlaneStamp) {
         // A later generic tick must never present a rejected upload, even
         // if the same surface also refuses the rollback's acquisition.
         glue::discard_plane_attempt(viewport, attempted);
@@ -3780,7 +3986,14 @@ impl VolumeWorker {
         let (Some(plane), Some(window)) = (cell.held.as_ref(), cell.window.as_ref()) else {
             return;
         };
-        let Ok(chain) = chain_of(modality, photometric, window) else {
+        let Some(held) = self
+            .residencies
+            .iter()
+            .find(|member| member.id == cell.residency)
+        else {
+            return;
+        };
+        let Ok(chain) = chain_of(&held.modality, held.photometric, window) else {
             return;
         };
         self.draw_nonce = self.draw_nonce.wrapping_add(1);
@@ -3840,7 +4053,8 @@ impl VolumeWorker {
                 DrawnFrame::Gpu(take_graph_drawn(draw))
             }
         });
-        if matches!(request, PlaneRequest::AcquiredSpatial(_))
+        if cell.temporal_candidate == Some(id)
+            || matches!(request, PlaneRequest::AcquiredSpatial(_))
             || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_)))
         {
             let matching = match frame.as_ref() {
@@ -3881,6 +4095,7 @@ impl VolumeWorker {
         if cell.cpu.is_none() {
             cell.needs_chain = false;
         }
+        self.commit_time_candidate(viewport, id);
         // The presented event follows a drawn frame, S1's pass 8
         // ruling: every drawn frame lands one, and a draw whose
         // record does not answer reports itself as unmatched, the
@@ -4204,7 +4419,7 @@ impl VolumeWorker {
                 id,
                 None,
             ))?;
-            if cell.residency != id {
+            if cell.residency != id && cell.temporal_candidate != Some(id) {
                 return Err((VolumeRefusal::WrongResidency, id, None));
             }
             if mode == 5 || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_))) {
@@ -4232,7 +4447,11 @@ impl VolumeWorker {
         // identical wire values resolve to the same frame, so a re-request
         // that would resolve differently never takes this path.
         let blend_change = {
-            let cell = self.cells.get(cell_index).and_then(Option::as_ref);
+            let cell = self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .filter(|cell| cell.residency == id);
             match cell.and_then(|cell| cell.slab.as_ref()) {
                 Some(held)
                     if blend <= 3
@@ -4442,10 +4661,24 @@ impl VolumeWorker {
                 Ok(false)
             }
         };
+        #[cfg(target_arch = "wasm32")]
+        if !matches!(outcome, Ok(true))
+            && self.accepts_time_candidate(viewport, id)
+            && self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .is_some_and(|cell| cell.slab.is_some())
+        {
+            let _ = self.reshow_slab_gpu_draw(viewport);
+        }
         let drew = match outcome {
             Ok(drew) => drew,
             Err(refusal) => return Err((refusal, id, None)),
         };
+        if !drew && self.accepts_time_candidate(viewport, id) {
+            return Err((VolumeRefusal::PlaneNotPresented, id, None));
+        }
         {
             let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id, None));
@@ -4504,6 +4737,7 @@ impl VolumeWorker {
         // the GPU arm's event names the identity the graph holds, read
         // through the tick's record, and the host arm drew nothing.
         if drew {
+            self.commit_time_candidate(viewport, id);
             let frame = DrawnFrame::Gpu(take_graph_drawn(draw));
             self.report_drawn(viewport, id, Some(cell_index), frame);
         }
@@ -6902,6 +7136,25 @@ fn parse_body(body: &StagedBody) -> Result<ParsedDicom, VolumeRefusal> {
     }
 }
 
+fn parse_volume_source(
+    body: &StagedBody,
+    cap: Option<usize>,
+) -> Result<ParsedDicom, VolumeRefusal> {
+    let Some(decoded_dataset_max) = cap else {
+        return parse_body(body);
+    };
+    parse_part10_with_limits(
+        &body.bytes,
+        &ParseLimits {
+            decoded_dataset_max,
+        },
+    )
+    .map_err(|error| match error {
+        ParseError::SizeLimit => VolumeRefusal::TemporalResidencyExceeded,
+        _ => VolumeRefusal::Parse,
+    })
+}
+
 /// Refuse a multiframe source by name, PS3.3 C.7.6.6, before any
 /// attribute extraction. A present NumberOfFrames of 1 is a single frame.
 fn refuse_multiframe(metadata: &MetadataSet) -> Result<(), VolumeRefusal> {
@@ -7012,6 +7265,13 @@ fn semantic_frame_uid(element: &MetadataElement) -> Option<&str> {
 /// non-finite IPP, IOP or PixelSpacing, a zero spacing on a non-singleton
 /// dimension, and a missing Frame of Reference UID.
 fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
+    plane_record_at(metadata, None)
+}
+
+fn plane_record_at(
+    metadata: &MetadataSet,
+    file_frame: Option<u32>,
+) -> Result<PlaneRecord, VolumeRefusal> {
     let rows = unsigned_value(metadata, Tag(0x0028, 0x0010))?;
     let columns = unsigned_value(metadata, Tag(0x0028, 0x0011))?;
     let samples = unsigned_value(metadata, Tag(0x0028, 0x0002))?;
@@ -7054,21 +7314,6 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
     // and PixelSpacing as Table C.7-10 words it, the spacing between
     // adjacent rows, then the spacing between adjacent columns, the order
     // `frame_plane` keeps.
-    let position = fixed_decimals::<3>(
-        metadata,
-        Tag(0x0020, 0x0032),
-        ocelli_pixel::PixelError::InvalidImagePosition,
-    )?;
-    let [row0, row1, row2, col0, col1, col2] = fixed_decimals::<6>(
-        metadata,
-        Tag(0x0020, 0x0037),
-        ocelli_pixel::PixelError::InvalidImageOrientation,
-    )?;
-    let spacing = fixed_decimals::<2>(
-        metadata,
-        Tag(0x0028, 0x0030),
-        ocelli_pixel::PixelError::InvalidPixelSpacing,
-    )?;
     let frame_of_reference = metadata
         .get(FRAME_OF_REFERENCE_UID)
         .and_then(semantic_frame_uid)
@@ -7080,38 +7325,79 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
     // stands. F-314 also corrects this read, which named (0028,3010), the
     // VOI LUT Sequence.
     let multi = MultiframeMetadata::new(metadata).map_err(|_| VolumeRefusal::Attribute)?;
+    let frame = usize::try_from(file_frame.unwrap_or(0)).map_err(|_| VolumeRefusal::Attribute)?;
     // F-314, the operator's decision of 2026-12-09. A VOI LUT Sequence
     // (0028,3010), PS3.3 C.11.2, refuses the series by name, read where the
     // Modality LUT Sequence is read: the frame's Frame VOI LUT functional
     // group, the shared item, then the top level, PS3.3 C.7.6.16. A
     // zero-length element counts as present. The XA and XRF rule of D-39
     // concerns the Modality LUT alone and does not reach this check.
-    if group_has(&multi, 0, FRAME_VOI_LUT, VOI_LUT_SEQUENCE)
+    if group_has(&multi, frame, FRAME_VOI_LUT, VOI_LUT_SEQUENCE)
         .map_err(|_| VolumeRefusal::Attribute)?
     {
         return Err(VolumeRefusal::VoiLutSequence);
     }
     let modality_lut =
-        if frame_has_modality_lut_sequence(&multi, 0).map_err(|_| VolumeRefusal::Attribute)? {
+        if frame_has_modality_lut_sequence(&multi, frame).map_err(|_| VolumeRefusal::Attribute)? {
             ModalityLutKind::Sequence
         } else {
             ModalityLutKind::Rescale
         };
-    let rescale_slope = optional_rescale(metadata, Tag(0x0028, 0x1053), 1.0)?;
-    let rescale_intercept = optional_rescale(metadata, Tag(0x0028, 0x1052), 0.0)?;
-    let plane = frame_plane(
-        position,
-        [row0, row1, row2],
-        [col0, col1, col2],
-        spacing,
-        u32::from(rows),
-        u32::from(columns),
-        frame_of_reference,
-        &description,
-    )
-    .map_err(VolumeRefusal::Volume)?;
+    let (plane, (rescale_slope, rescale_intercept), temporal_position, temporal_count) =
+        if let Some(file_frame) = file_frame {
+            let plane = FrameGeometry::derive(&multi, frame)
+                .map_err(|_| VolumeRefusal::Temporal(TemporalError::TemporalGeometryMismatch))?
+                .plane();
+            let rescale = frame_rescale(&multi, frame).map_err(|_| VolumeRefusal::Attribute)?;
+            let enhanced = enhanced_temporal_position(metadata, file_frame)
+                .map_err(VolumeRefusal::Temporal)?;
+            let classic = classic_temporal_position(metadata).map_err(VolumeRefusal::Temporal)?;
+            if classic.is_some() && (multi.frame_count() != 1 || enhanced.is_some()) {
+                return Err(VolumeRefusal::Temporal(
+                    TemporalError::TemporalPositionMissing,
+                ));
+            }
+            (
+                plane,
+                rescale,
+                enhanced.or(classic),
+                temporal_count(metadata).map_err(VolumeRefusal::Temporal)?,
+            )
+        } else {
+            let position = fixed_decimals::<3>(
+                metadata,
+                Tag(0x0020, 0x0032),
+                ocelli_pixel::PixelError::InvalidImagePosition,
+            )?;
+            let [row0, row1, row2, col0, col1, col2] = fixed_decimals::<6>(
+                metadata,
+                Tag(0x0020, 0x0037),
+                ocelli_pixel::PixelError::InvalidImageOrientation,
+            )?;
+            let spacing = fixed_decimals::<2>(
+                metadata,
+                Tag(0x0028, 0x0030),
+                ocelli_pixel::PixelError::InvalidPixelSpacing,
+            )?;
+            let rescale_slope = optional_rescale(metadata, Tag(0x0028, 0x1053), 1.0)?;
+            let rescale_intercept = optional_rescale(metadata, Tag(0x0028, 0x1052), 0.0)?;
+            let plane = frame_plane(
+                position,
+                [row0, row1, row2],
+                [col0, col1, col2],
+                spacing,
+                u32::from(rows),
+                u32::from(columns),
+                frame_of_reference,
+                &description,
+            )
+            .map_err(VolumeRefusal::Volume)?;
+            (plane, (rescale_slope, rescale_intercept), None, None)
+        };
     Ok(PlaneRecord {
         frame_of_reference: FrameOfReferenceUid(frame_of_reference.to_owned()),
+        temporal_position,
+        temporal_count,
         plane,
         description,
         rescale_slope,
@@ -7174,10 +7460,21 @@ fn frame_desc(
 /// ordering, so Explicit VR Big Endian behaves as the remote route does.
 /// An encapsulated slice decodes its one frame through `Registry::decode`
 /// with the frame description the headers describe.
+struct OpenedVolumeSource {
+    source: usize,
+    parsed: ParsedDicom,
+    metadata: MetadataSet,
+    frame_count: usize,
+    native_words: Option<Vec<u8>>,
+}
+
 fn decode_slice_frame(
     parsed: &ParsedDicom,
     description: &StoredPixelDescription,
     _registry: Option<&Registry>,
+    frame_count: usize,
+    frame_index: usize,
+    native_words: &mut Option<Vec<u8>>,
 ) -> Result<Vec<u8>, VolumeRefusal> {
     let element = parsed
         .object()
@@ -7187,48 +7484,75 @@ fn decode_slice_frame(
     match parsed.transfer_syntax().dispatch_path() {
         DispatchPath::Encapsulated => {
             let uid = parsed.transfer_syntax().uid();
+            #[cfg(not(target_arch = "wasm32"))]
+            if frame_count == 1 {
+                let registry = _registry.ok_or(VolumeRefusal::Decode)?;
+                let encoded = decode_support::cache_encoded_frames(parsed, 1)
+                    .map_err(map_codec_support)?
+                    .ok_or(VolumeRefusal::Decode)?;
+                let source = encoded
+                    .ranges
+                    .first()
+                    .and_then(|range| encoded.bytes.get(range.clone()))
+                    .ok_or(VolumeRefusal::Decode)?;
+                let mut frame = vec![0_u8; desc.output_len()];
+                registry
+                    .decode(uid, source, &desc, &mut frame)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                return Ok(frame);
+            }
+            let index = EncapsulatedFrameIndex::from_parsed(parsed, frame_count)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            let fragments = index
+                .frame_fragments(frame_index)
+                .map_err(|_| VolumeRefusal::Decode)?;
             #[cfg(target_arch = "wasm32")]
             {
-                let index = ocelli_dicom::EncapsulatedFrameIndex::from_parsed(parsed, 1)
-                    .map_err(|_| VolumeRefusal::Decode)?;
-                let fragments = index
-                    .frame_fragments(0)
-                    .map_err(|_| VolumeRefusal::Decode)?;
                 crate::volume_decode_bridge::decode_frame(uid, fragments, &desc)
                     .ok_or(VolumeRefusal::Decode)
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let encoded = decode_support::cache_encoded_frames(parsed, 1)
-                    .map_err(map_codec_support)?
-                    .ok_or(VolumeRefusal::Decode)?;
-                let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
-                let encoded = encoded
-                    .bytes
-                    .get(range.clone())
-                    .ok_or(VolumeRefusal::Decode)?;
                 let registry = _registry.ok_or(VolumeRefusal::Decode)?;
+                let bytes = fragments
+                    .iter()
+                    .try_fold(0usize, |length, fragment| {
+                        length.checked_add(fragment.len())
+                    })
+                    .ok_or(VolumeRefusal::Decode)?;
+                let mut encoded = Vec::new();
+                encoded
+                    .try_reserve_exact(bytes)
+                    .map_err(|_| VolumeRefusal::Decode)?;
+                for fragment in fragments {
+                    encoded.extend_from_slice(fragment);
+                }
                 let mut frame = vec![0_u8; desc.output_len()];
                 registry
-                    .decode(uid, encoded, &desc, &mut frame)
+                    .decode(uid, &encoded, &desc, &mut frame)
                     .map_err(|_| VolumeRefusal::Decode)?;
                 Ok(frame)
             }
         }
         path => {
             let decoder = decode_support::native_decoder(path).map_err(map_codec_support)?;
-            let native = decode_support::cache_native_words(
-                parsed,
-                decode_support::byte_order_for(path),
-                usize::try_from(VOLUME_RESIDENCY_BYTES).unwrap_or(usize::MAX),
-            )
-            .map_err(map_codec_support)?;
+            if native_words.is_none() {
+                *native_words = Some(
+                    decode_support::cache_native_words(
+                        parsed,
+                        decode_support::byte_order_for(path),
+                        usize::try_from(VOLUME_RESIDENCY_BYTES).unwrap_or(usize::MAX),
+                    )
+                    .map_err(map_codec_support)?,
+                );
+            }
+            let native = native_words.as_deref().ok_or(VolumeRefusal::Decode)?;
             let index = decoder
-                .index_native_value(&native, 1, &desc)
+                .index_native_value(native, frame_count, &desc)
                 .map_err(|_| VolumeRefusal::Decode)?;
             let mut frame = vec![0_u8; desc.output_len()];
             index
-                .decode_frame(0, &mut frame)
+                .decode_frame(frame_index, &mut frame)
                 .map_err(|_| VolumeRefusal::Decode)?;
             Ok(frame)
         }
@@ -9689,6 +10013,9 @@ mod tests {
         slope: &'static str,
         intercept: &'static str,
         number_of_frames: Option<&'static str>,
+        temporal_position: Option<u32>,
+        temporal_count: Option<u32>,
+        per_frame_groups: Option<Vec<u8>>,
         frame_of_reference: &'static str,
         /// Plants a Modality LUT Sequence, PS3.6 (0028,3000), as
         /// [`PS3_6_MODALITY_LUT_SEQUENCE`] writes it.
@@ -9741,6 +10068,9 @@ mod tests {
                 slope: "1",
                 intercept: "0",
                 number_of_frames: None,
+                temporal_position: None,
+                temporal_count: None,
+                per_frame_groups: None,
                 frame_of_reference: FRAME_OF_REFERENCE,
                 modality_lut_sequence: false,
                 voi_lut_sequence: false,
@@ -9815,6 +10145,12 @@ mod tests {
         if !spec.drop_frame_of_reference {
             file.extend(text(0x0020, 0x0052, "UI", spec.frame_of_reference));
         }
+        if let Some(position) = spec.temporal_position {
+            file.extend(text(0x0020, 0x0100, "IS", &position.to_string()));
+        }
+        if let Some(count) = spec.temporal_count {
+            file.extend(text(0x0020, 0x0105, "IS", &count.to_string()));
+        }
         file.extend(us(0x0028, 0x0002, 1));
         file.extend(text(0x0028, 0x0004, "CS", "MONOCHROME2"));
         if let Some(frames) = spec.number_of_frames {
@@ -9882,6 +10218,9 @@ mod tests {
             let frame_voi = item(&el(group, element, "SQ", &item(&lut)));
             let shared = item(&el(0x0028, 0x9132, "SQ", &frame_voi));
             file.extend(el(0x5200, 0x9229, "SQ", &shared));
+        }
+        if let Some(groups) = &spec.per_frame_groups {
+            file.extend(el(0x5200, 0x9230, "SQ", groups));
         }
         if spec.encapsulated_pixel {
             file.extend(encapsulated_pixel(&spec.pixel));
@@ -9978,6 +10317,239 @@ mod tests {
     /// The S3 tests stage explicit stack positions through `stage` instead.
     fn stage_slice(series: u32, instance: u32, spec: &SliceSpec) {
         stage(series, instance, instance, &slice_file(spec), 0, "");
+    }
+
+    fn stage_timepoint(series: u32, time: u32, times: u32, viewport: u32) {
+        for slice in 0..3_u32 {
+            let marker = u8::try_from(20 * time + slice).unwrap_or(u8::MAX);
+            let body = slice_file(&SliceSpec {
+                instance: time * 3 + slice,
+                ipp: [0.0, 0.0, f64::from(slice) * 3.0],
+                pixel: vec![marker; 6],
+                temporal_position: Some(time + 1),
+                temporal_count: Some(times),
+                window: Some(("70", "140")),
+                ..SliceSpec::default()
+            });
+            assert_ne!(
+                temporal::volume_alloc_time(
+                    u32::try_from(body.len()).unwrap_or(u32::MAX),
+                    viewport
+                ),
+                0
+            );
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &body));
+            assert_eq!(
+                temporal::volume_stage_time(
+                    ticket,
+                    series,
+                    slice,
+                    time,
+                    times,
+                    time + 1,
+                    &[0, slice]
+                ),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_rows_hold_independent_members_until_a_matching_draw() {
+        reset();
+        bind_cpu_cells(2, 8.0, 8.0);
+        let series = 318;
+        for slice in 0..3_u32 {
+            stage_slice(
+                series + 1,
+                slice,
+                &SliceSpec {
+                    instance: slice,
+                    ipp: [0.0, 0.0, f64::from(slice) * 3.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(series + 1, 0), 0);
+        stage_timepoint(series, 0, 3, 0);
+        let first = temporal::volume_construct_time(series, 0, 0, 3, 1, false);
+        assert_ne!(first, 0);
+        assert_eq!(volume_plane(first, 0, 2, 1.0, 0.0, 0.0), 1);
+        stage_timepoint(series, 1, 3, 1);
+        let second = temporal::volume_construct_time(series, 1, 1, 3, 2, false);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+        assert_eq!(volume_plane(second, 1, 2, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(first, 1, 2, 1.0, 0.0, 0.0), 0);
+        let held = cell_held_image(0);
+        let peer = cell_held_image(1);
+        assert_ne!(held.samples, peer.samples);
+        stage_timepoint(series, 2, 3, 0);
+        let third = temporal::volume_construct_time(series, 0, 2, 3, 3, false);
+        assert_ne!(third, 0);
+        assert_eq!(volume_release(series + 1, 0), 1);
+        assert_eq!(volume_plane(third, 0, 2, 10.0, 0.0, 0.0), 0);
+        assert_eq!(cell_held_image(0).samples, held.samples);
+        assert_eq!(volume_plane(third, 0, 2, 1.0, 0.0, 0.0), 1);
+        assert_ne!(cell_held_image(0).samples, held.samples);
+        assert_eq!(cell_held_image(1).samples, peer.samples);
+        assert_eq!(temporal::volume_time_usage(series).get(2), Some(&2));
+        assert_eq!(volume_release(series, 0), 1);
+        assert_eq!(volume_plane(second, 1, 2, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_release(series, 1), 1);
+        assert_eq!(temporal::volume_time_usage(series), [0, 0, 0]);
+    }
+
+    #[test]
+    fn temporal_bulk_charges_live_replacement_bytes_and_cancels_without_a_hold() {
+        reset();
+        bind_cpu_cells(1, 8.0, 8.0);
+        let series = 319;
+        stage_timepoint(series, 1, 3, 0);
+        let usage = temporal::volume_time_usage(series);
+        let staged = usage.get(1).copied().unwrap_or(0);
+        assert!(staged > 0);
+        with_worker(|worker| worker.set_residency_budget(staged));
+        assert_eq!(temporal::volume_alloc_time(1, 0), 0);
+        assert_eq!(
+            volume_refusal_code(),
+            VolumeRefusal::TemporalResidencyExceeded.code()
+        );
+        assert_eq!(temporal::volume_time_usage(series), usage);
+        temporal::volume_discard_time_stage(series, 1, 2);
+        temporal::volume_cancel_time(0);
+        assert_eq!(temporal::volume_time_usage(series), [0, 0, 0]);
+    }
+
+    #[test]
+    fn temporal_stage_uses_only_its_own_attempt_and_charges_parse_scratch() {
+        reset();
+        bind_cpu_cells(2, 8.0, 8.0);
+        let series = 321;
+        stage_timepoint(series, 1, 3, 0);
+        let staged = temporal::volume_time_usage(series)
+            .get(1)
+            .copied()
+            .unwrap_or(0);
+        assert!(staged > 0);
+        assert_eq!(
+            temporal::volume_construct_time(series, 1, 1, 3, 41, false),
+            0
+        );
+        assert_eq!(volume_refusal_code(), VolumeRefusal::NotStaged.code());
+        temporal::volume_discard_time_stage(series, 1, 41);
+        assert_eq!(temporal::volume_time_usage(series).get(1), Some(&staged));
+        with_worker(|worker| worker.set_residency_budget(staged + 18));
+        assert_eq!(
+            temporal::volume_construct_time(series, 0, 1, 3, 2, false),
+            0
+        );
+        assert_eq!(
+            volume_refusal_code(),
+            VolumeRefusal::TemporalResidencyExceeded.code()
+        );
+        let largest_source = with_worker(|worker| {
+            worker
+                .staged
+                .iter()
+                .find(|set| set.series == series)
+                .and_then(|set| {
+                    set.instances
+                        .iter()
+                        .filter_map(|slot| parse_body(&slot.body).ok())
+                        .map(|parsed| parsed.decoded_dataset_bytes())
+                        .max()
+                })
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        assert!(largest_source > 0);
+        let parser_reserve = largest_source * 3;
+        with_worker(|worker| worker.set_residency_budget(staged + parser_reserve + 18));
+        assert_eq!(
+            temporal::volume_construct_time(series, 0, 1, 3, 2, false),
+            0
+        );
+        assert_eq!(
+            volume_refusal_code(),
+            VolumeRefusal::TemporalResidencyExceeded.code()
+        );
+        with_worker(|worker| worker.set_residency_budget(staged + parser_reserve + 6 * 16 + 18));
+        assert_ne!(
+            temporal::volume_construct_time(series, 0, 1, 3, 2, false),
+            0
+        );
+        temporal::volume_discard_time_stage(series, 1, 2);
+        assert_eq!(volume_release(series, 0), 1);
+        assert_eq!(temporal::volume_time_usage(series), [0, 0, 0]);
+    }
+
+    #[test]
+    fn an_enhanced_source_stages_once_and_decodes_only_the_selected_file_frames() {
+        // PS3.3 C.7.6.16. The frame's position and time are in the
+        // Plane Position and Frame Content macros. The frames alternate
+        // times, so decoding the first three as a group would mix markers.
+        fn item(body: &[u8]) -> Vec<u8> {
+            [
+                vec![0xfe, 0xff, 0x00, 0xe0],
+                u32::try_from(body.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes()
+                    .to_vec(),
+                body.to_vec(),
+            ]
+            .concat()
+        }
+        reset();
+        bind_cpu_cells(1, 8.0, 8.0);
+        let mut groups = Vec::new();
+        let mut pixels = Vec::new();
+        for slice in 0..3_u32 {
+            for time in 0..2_u32 {
+                let position = text(0x0020, 0x0032, "DS", &format!("0\\0\\{}", slice * 3));
+                let temporal = el(0x0020, 0x9128, "UL", &(time + 1).to_le_bytes());
+                let mut frame = el(0x0020, 0x9111, "SQ", &item(&temporal));
+                frame.extend(el(0x0020, 0x9113, "SQ", &item(&position)));
+                groups.extend(item(&frame));
+                pixels.extend([u8::try_from(time * 40 + slice + 1).unwrap_or(0); 6]);
+            }
+        }
+        let body = slice_file(&SliceSpec {
+            sop_class: "1.2.840.10008.5.1.4.1.1.4.1",
+            number_of_frames: Some("6"),
+            temporal_count: Some(2),
+            per_frame_groups: Some(groups),
+            pixel: pixels,
+            window: Some(("40", "80")),
+            ..SliceSpec::default()
+        });
+        let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        for time in 0..2 {
+            assert_ne!(temporal::volume_alloc_time(len, 0), 0);
+            let ticket = volume_bulk_ticket();
+            assert!(volume_write_bulk(ticket, &body));
+            let pairs = [time, 0, time + 2, 1, time + 4, 2];
+            assert_eq!(
+                temporal::volume_stage_time(ticket, 320, 0, time, 2, time + 1, &pairs),
+                1
+            );
+            assert_eq!(
+                temporal::volume_time_usage(320).get(1),
+                Some(&u64::from(len))
+            );
+            let handle = temporal::volume_construct_time(320, 0, time, 2, time + 1, false);
+            assert_ne!(handle, 0, "refusal {}", volume_refusal_code());
+            assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+            let marker = f32::from(u8::try_from(time * 40 + 2).unwrap_or(0));
+            assert!(
+                cell_held_image(0)
+                    .samples
+                    .iter()
+                    .all(|sample| *sample == PlaneSample::Present(marker))
+            );
+        }
     }
 
     #[test]
@@ -16280,6 +16852,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cost_requires_complete_samples_and_an_already_generated_pyramid() -> Result<(), String> {
+        reset();
+        stage_pyramid_series(41, None, |_| vec![100; 260]);
+        with_worker(|worker| {
+            let staged = worker.staged.first().ok_or("test slices were not staged")?;
+            let records = staged
+                .instances
+                .iter()
+                .map(|slot| {
+                    let parsed =
+                        parse_body(&slot.body).map_err(|error| error.name().to_string())?;
+                    let metadata = project_metadata(&parsed).map_err(|error| error.to_string())?;
+                    plane_record(&metadata).map_err(|error| error.name().to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let candidate = group_planes(records, u64::MAX).map_err(|error| error.to_string())?;
+            let mut volume =
+                Volume::assemble_planes(candidate).map_err(|error| error.to_string())?;
+            let generated = lod::PyramidState::Generated;
+            for slice in 0..2 {
+                volume
+                    .place(slice, &[0; 520])
+                    .map_err(|error| error.to_string())?;
+            }
+            assert_eq!(volume.present_count(), 2);
+            assert_eq!(generated.cost_ready(&volume, 0, u64::MAX), Err(6));
+            volume
+                .place(2, &[0; 520])
+                .map_err(|error| error.to_string())?;
+            let ready_bytes = 264;
+            let pending = lod::PyramidState::Pending(Vec::new(), Some(ready_bytes));
+            assert_eq!(pending.cost_ready(&volume, 100, 100 + ready_bytes), Err(5));
+            assert_eq!(pending.cost_ready(&volume, 100, 99 + ready_bytes), Err(3));
+            assert_eq!(generated.cost_ready(&volume, 100, u64::MAX), Ok(()));
+            Ok(())
+        })
+        .ok_or_else(|| "volume worker unavailable".to_string())?
+    }
+
     fn readout(handle: u32, mmpp: f64) -> Option<(lod::LodReadout, u64)> {
         with_worker(|worker| {
             let mut keys = Vec::with_capacity(2);
@@ -20090,6 +20702,13 @@ mod tests {
                 codes.push(VolumeRefusal::FractionalResizeUnpresented.code());
             }
             VolumeRefusal::VoiLutSequence => codes.push(VolumeRefusal::VoiLutSequence.code()),
+            VolumeRefusal::Temporal(reason) => codes.push(VolumeRefusal::Temporal(*reason).code()),
+            VolumeRefusal::TemporalResidencyExceeded => {
+                codes.push(VolumeRefusal::TemporalResidencyExceeded.code())
+            }
+            VolumeRefusal::TemporalFusionUnsupported => {
+                codes.push(VolumeRefusal::TemporalFusionUnsupported.code())
+            }
             VolumeRefusal::Volume(_) => {}
         }
     }
@@ -20318,6 +20937,13 @@ mod tests {
             VolumeRefusal::PlaneNotPresented,
             VolumeRefusal::FractionalResizeUnpresented,
             VolumeRefusal::VoiLutSequence,
+            VolumeRefusal::Temporal(TemporalError::TemporalPositionMissing),
+            VolumeRefusal::Temporal(TemporalError::TemporalCountDisagreement),
+            VolumeRefusal::Temporal(TemporalError::TemporalGap),
+            VolumeRefusal::Temporal(TemporalError::TemporalDuplicate),
+            VolumeRefusal::Temporal(TemporalError::TemporalGeometryMismatch),
+            VolumeRefusal::TemporalResidencyExceeded,
+            VolumeRefusal::TemporalFusionUnsupported,
         ] {
             push_outer_code(&mut codes, &token);
         }

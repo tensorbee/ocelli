@@ -32,6 +32,7 @@ mod ortho;
 mod select;
 mod slab;
 mod sync;
+mod temporal;
 
 pub use frames::frame_plane;
 pub use fusion::{FusionPlane, plane_from_named, plane_from_ortho, world_on_plane};
@@ -47,6 +48,7 @@ pub use sync::{
     PlaneLocation, PlaneSyncError, index_from_page, nearest_index, page_from_index, page_inside,
     within_display_threshold,
 };
+pub use temporal::{TemporalError, TemporalGeometry, TemporalVolume};
 
 /// The crate's own name. The scaffold test asserts it matches Cargo's, which
 /// is the one mistake a copy-pasted crate skeleton actually makes.
@@ -193,6 +195,10 @@ pub enum ModalityLutKind {
 /// slice has decoded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaneRecord {
+    /// One-based temporal position, when explicitly present in DICOM.
+    pub temporal_position: Option<u32>,
+    /// Number of temporal positions, when explicitly present in DICOM.
+    pub temporal_count: Option<u32>,
     /// The instance's `FrameOfReferenceUID`.
     pub frame_of_reference: FrameOfReferenceUid,
     /// The instance's validated image plane, from `frame_plane`.
@@ -1363,6 +1369,8 @@ fn median(gaps: &[f64]) -> f64 {
 pub struct VolumeKey {
     /// The series the volume was assembled from.
     pub series: SeriesId,
+    /// Zero-based timepoint of the assembled volume.
+    pub time: u32,
 }
 
 /// Assembled volumes in the decoded tier, in their own `Lru` with their own

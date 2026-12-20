@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324, F-325, F-122
-**Last updated:** 2026-12-18
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203, F-277, F-251, F-257, F-120, F-302, F-310, F-324, F-325, F-122, F-123, F-124
+**Last updated:** 2026-12-20
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -675,6 +675,11 @@ caller may insert it. This crate still links no wgpu.
 
 ## GPU ray residency
 
+`AtlasFormat::chunk_footprint` counts full padded atlas cells and four
+bytes per entry in the selected level's complete indirection grid. The
+estimate excludes speculative cells and reserves. Only the regular
+admission path can decide whether a proposal fits the device budget.
+
 F-122's `Residency` accounts for the physical atlas cells, indirection
 storage, staging reserve and still-retiring banks under one graph budget.
 The folder viewer configures 256 MiB by default. A brick's true extent
@@ -700,6 +705,10 @@ The accepted selection remains live through a refusal. GPU buffers
 still in use retain their charge until queue retirement. A remote
 overlay charges the staged multipart allocation before normalization and
 uses its admitted Part 10 byte range directly.
+
+## Temporal residency
+
+A brick key addresses a logical volume, timepoint, level and spatial brick. Separate times occupy distinct cells in the same atlas. A viewport pins the committed keys while a candidate binds. Timepoint retirement releases its unpinned cells through the existing retirement rule.
 
 ## Allocation, and the render loop
 

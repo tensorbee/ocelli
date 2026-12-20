@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331
-**Last updated:** 2026-12-19
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333
+**Last updated:** 2026-12-20
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. The
@@ -245,6 +245,12 @@ that refuses the worker included, makes the view unavailable the same way:
 its canvas is removed, `drawing` reads `"unavailable"` and every later
 `show` is refused `render-worker-unavailable`.
 
+## Local temporal viewing
+
+On an admitted local 4D series the Time control is available in 3D and MPR. Supported WebGPU and WebGL2 devices render each timepoint in 3D. The CPU tier keeps the same time axis in MPR and reports 3D unavailable. Temporal fusion reports `temporal-fusion-unsupported`.
+
+A verified local stack with multiple times and multiple slices shows both frame-rail controls. Each control preserves the other coordinate. Remote frames, waveform and MPR use their existing controls. A local series with a refused time mapping shows the ordinary scrubber and names the refusal.
+
 ## Ownership of the remaining work
 
 | Work | Owner |
@@ -453,6 +459,21 @@ The standing viewer browser gate runs these document controls with
 independent pydicom readback. It exercises CPU volume capture by
 default. Set `OCELLI_F258_TIER=A` or `OCELLI_F258_TIER=B` on an equipped
 host to run that volume control on the actual GPU tier.
+
+F-332 puts File timing and Custom FPS in the Playback ribbon beside the
+speed control. File timing is the default. It is shown disabled when the
+displayed step has no same-file Frame Time or same-stream video interval,
+and the existing line names the slider. A cross-file, cross-viewport or
+invalid-timing step uses the saved custom rate for that step without
+changing the preferred mode or writing the preference. The preferred mode
+is session-only and returns to File timing on reload. The saved play rate
+keeps its document and legacy keys and its 10 fallback.
+
+The View sidebar previews chunk cost for a complete 3D volume with a
+ready pyramid on WebGPU and WebGL2. The estimate includes the selected
+padded cells and indirection grid. Apply is subject to the resolved
+device's usual admission rules. The CPU tier reports 3D volume
+unavailable, with no estimate.
 
 ## Showcase workflow verification
 

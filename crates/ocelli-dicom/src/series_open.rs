@@ -87,9 +87,23 @@ impl std::fmt::Debug for ParsedFrame<'_> {
 pub struct FramePlace {
     input_index: u32,
     frame_index: u32,
+    temporal_position: Option<u32>,
+    temporal_count: Option<u32>,
 }
 
 impl FramePlace {
+    /// A usable, one-based position reported by the source frame.
+    #[must_use]
+    pub const fn temporal_position(self) -> Option<u32> {
+        self.temporal_position
+    }
+
+    /// A usable Number of Temporal Positions reported by the source object.
+    #[must_use]
+    pub const fn temporal_count(self) -> Option<u32> {
+        self.temporal_count
+    }
+
     /// Index into the slice passed to [`assemble_display`].
     #[must_use]
     pub const fn input_index(self) -> u32 {
@@ -389,6 +403,7 @@ struct Prepared {
     stack_id: Option<String>,
     in_stack: Option<u32>,
     temporal: Option<u32>,
+    temporal_count: Option<u32>,
     projection: Option<f64>,
     position: Option<DVec3>,
     row: Option<DVec3>,
@@ -478,6 +493,12 @@ fn prepare(
     let stack_id = resolved_text(&multi, frame_usize, STACK_ID, VR::SH, input_index)?;
     let in_stack = resolved_ul(&multi, frame_usize, IN_STACK_POSITION_NUMBER, input_index)?;
     let temporal = resolved_ul(&multi, frame_usize, TEMPORAL_POSITION_INDEX, input_index)?;
+    let temporal = temporal.or_else(|| {
+        (multi.frame_count() == 1)
+            .then(|| crate::classic_temporal_position(&metadata).ok().flatten())
+            .flatten()
+    });
+    let temporal_count = crate::temporal_count(&metadata).ok().flatten();
     let geometry = match FrameGeometry::derive(&multi, frame_usize) {
         Ok(geometry) => Some(geometry),
         Err(FrameGeometryError::MissingImagePosition) => {
@@ -496,6 +517,7 @@ fn prepare(
         stack_id,
         in_stack,
         temporal,
+        temporal_count,
         projection: None,
         position: None,
         row: None,
@@ -827,6 +849,8 @@ fn place_of(frame: Prepared) -> FramePlace {
     FramePlace {
         input_index: frame.input_index,
         frame_index: frame.frame_index,
+        temporal_position: frame.temporal.filter(|position| *position > 0),
+        temporal_count: frame.temporal_count,
     }
 }
 

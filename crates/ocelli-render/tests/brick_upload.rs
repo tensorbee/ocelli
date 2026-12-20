@@ -300,6 +300,7 @@ fn params(chain: &LutChain) -> VoiParams {
 fn key_at(id: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(id),
+        time: 0,
         level: 0,
         brick,
     }
@@ -698,6 +699,7 @@ fn the_ray_residency_budget_bounds_motion_and_reentry() {
             viewport,
             VolumeRaySource {
                 bricks: &bricks,
+                time: 0,
                 edge: 64,
                 dims: [256, 64, 64],
                 flags: &flags,
@@ -865,6 +867,7 @@ fn a_ready_brick_without_a_resident_cell_refuses_the_bind() {
             viewport,
             VolumeRaySource {
                 bricks: &bricks,
+                time: 0,
                 edge: 64,
                 dims: [64, 64, 64],
                 flags: &flags,
@@ -890,6 +893,7 @@ fn a_ready_brick_without_a_resident_cell_refuses_the_bind() {
         viewport,
         VolumeRaySource {
             bricks: &bricks,
+            time: 0,
             edge: 64,
             dims: [64, 64, 64],
             flags: &flags,

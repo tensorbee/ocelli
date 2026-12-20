@@ -564,6 +564,7 @@ fn place_pair(first: u8, second: u8) -> Volume {
 fn key_at(id: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(id),
+        time: 0,
         level: 0,
         brick,
     }
@@ -594,6 +595,7 @@ fn bind_ray(
                 id,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &flags,

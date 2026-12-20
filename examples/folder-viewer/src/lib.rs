@@ -34,6 +34,8 @@ mod series_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod serve;
 #[cfg(not(target_arch = "wasm32"))]
+mod time_groups;
+#[cfg(not(target_arch = "wasm32"))]
 mod video_source;
 #[cfg(not(target_arch = "wasm32"))]
 mod video_upload;

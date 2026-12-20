@@ -1,12 +1,23 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122
-**Last updated:** 2026-12-18
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124
+**Last updated:** 2026-12-20
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
 C.7.6.2.1.1. `SpacingBetweenSlices`, `SliceThickness`, `SliceLocation`,
 `InstanceNumber` and the gantry tilt tag are not read anywhere in the crate.
+
+## Local temporal volumes
+
+A selected timepoint assembles on the shared patient grid through the regular
+spatial rules. The worker charges held members, pyramids and staged bytes.
+Temporal admission reserves three times the largest decoded data-set length
+and space for the addressed frame's conversion buffers beside the staged files.
+The staging attempt owns its partial
+files, allowing cancellation after a viewport retires. Each viewport keeps its
+displayed member until a single candidate draw succeeds. The worker prepares
+one ready adjacent member when the budget and viewport holds allow it.
 
 ## The types
 
@@ -642,7 +653,7 @@ at the pixel centre. Its parameter stays in patient millimetres after
 the conversion to continuous voxel indices.
 
 The volume worker starts this route from the immutable F-203 residency.
-It binds only the level 0 bricks the camera's ray hull meets, or the hull's
+It binds only the selected-level bricks the camera's ray hull meets, or the hull's
 intersection with the F-122 Depth band, and checks that count against the
 admitted atlas cell capacity before uploading. A camera that sees none of
 the volume binds the first ready brick, which no ray reaches. A first entry
@@ -654,6 +665,13 @@ after the mandatory union, and a reversal, orbit, reset or level change
 releases the stale speculative cells before the next mandatory admission.
 The worker's applied facts report resident and total bricks separately, and
 the hit and miss counters move at the accepted bind rather than at upload.
+
+The View sidebar can price a proposed zoom for a settled 3D cell. The
+worker selects from the ready pyramid using the fitted camera and Depth,
+then counts the same keys the ray would bind at the selected level. The
+summary leaves the drawn camera, level and frame in place. Changing the
+source, camera, extent, Depth or appearance invalidates the proposal.
+Apply sends the proposed controls through the regular ray request.
 
 ## Tiers A, B and C
 

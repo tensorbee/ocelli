@@ -16,6 +16,8 @@ configured DICOMweb service.
 - Browse series and arrange images side by side. Adjust window and level,
   zoom, pan, rotate and flip. Link compatible local viewports by position,
   window or zoom.
+  In a supported local 4D stack, **Slice** and **Time** stay below the image.
+  Playback cycles through Time while keeping the selected Slice.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. Choose **Between slices** in Acquired MPR to inspect
   positions halfway between source slices. Use slab projections where your
@@ -24,7 +26,9 @@ configured DICOMweb service.
   presets, adjust shading, or clip the view with up to six patient-space planes.
   Use **Depth** to move a band through the volume along the viewing
   direction. **Reset view** restores the full depth. The viewer can load
-  nearby bricks ahead of movement within its GPU residency budget.
+  nearby bricks ahead of movement within its GPU residency budget. For a
+  supported local 4D series, **Time** changes the displayed timepoint while
+  keeping the slice, camera and window.
   If the full view is too large, the viewer tries 2×, 4× and 8× zoom
   in order. It opens the first view that fits and reports when none
   fits. The cell shows the level of detail for the current view.
@@ -64,7 +68,8 @@ controls. The **More** tab lists supported workflows and their limits.
 
 The viewer remembers your mouse profile, play rate, side panel visibility and
 default window preset at the same local address. Check the **Mouse** section
-for a profile change the browser could not save.
+for a profile change the browser could not save. The Playback ribbon's timing
+mode is not kept and returns to File timing on reload.
 
 ### Connect to DICOMweb
 

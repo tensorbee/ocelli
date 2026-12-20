@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299
-**Last updated:** 2026-12-10
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124
+**Last updated:** 2026-12-20
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -665,6 +665,8 @@ Fragment per frame, one 64-bit offset and length per frame, the same Fragment
 Item Tag offset origin, and exact ordered boundaries. A returned Fragment view
 excludes the one trailing Item pad byte when the encoded frame length is odd.
 Frame lookup never clamps an out-of-range index.
+
+Temporal staging projects the top-level and shared groups plus the addressed Per-frame Functional Groups items. The projection retains the source numbering and sequence cardinality. Native and encapsulated decode use the selected file-frame index and place the result in the timepoint's spatial order.
 
 ### cornerstone3D 5.8.2 and decision D14
 
