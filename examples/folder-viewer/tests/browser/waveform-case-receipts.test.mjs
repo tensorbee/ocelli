@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { ecgControl, normalizeWaveform, observeNativeEcg, observeWaveformAsset } from "./waveform-case-receipts.mjs";
+import { ecgControl, normalizeWaveform, observeNativeEcg, observeWaveformAsset, selectHeldWaveform } from "./waveform-case-receipts.mjs";
 import { receiptPrefix } from "./workflow-case-receipts.mjs";
 
 const sha = "a".repeat(64);
@@ -12,7 +12,7 @@ const binding = { tree: "b".repeat(40), runId: "c".repeat(32), script: "examples
 const control = { selector: ecgControl, visible: true, enabled: true };
 const held = "synthetic-held-id";
 
-async function nativeReply() {
+function nativeResponse() {
   const channels = ["I", "II", "III"].map(label => ({ label, unit: "mV" }));
   const header = Buffer.from(JSON.stringify({ samples: 501, samplingFrequency: 500, sampleInterpretation: "SS",
     bitsAllocated: 16, channels }).padEnd(256));
@@ -23,18 +23,42 @@ async function nativeReply() {
   for (let lane = 0; lane < 3; lane += 1) {
     for (let i = 1; i < 501; i += 1) bytes.writeFloatLE(i === 500 ? 1 : .5, 8 + header.length + (lane * 501 + i) * 4);
   }
-  return observeNativeEcg({
+  return {
     body: async () => bytes,
     status: () => 200,
     headerValue: async name => ({ "x-ocelli-source": "held", "content-type": "application/octet-stream" })[name],
-    request: () => ({ headers: () => ({ "x-ocelli-file": held }) }),
-  });
+    url: () => "http://localhost/waveform",
+    request: () => ({ method: () => "POST", headers: () => ({ "x-ocelli-file": held }) }),
+  };
 }
+
+test("capture the held POST before the click finishes, even if the body expires immediately afterwards", async () => {
+  let deliver;
+  const page = {
+    waitForResponse: matches => new Promise(resolve => {
+      deliver = response => {
+        assert.equal(matches({ ...response, url: () => "http://other/waveform" }), false);
+        assert.equal(matches({ ...response, request: () => ({ method: () => "POST", headers: () => ({}) }) }), false);
+        assert.ok(matches(response));
+        resolve(response);
+      };
+    }),
+  };
+  const response = nativeResponse();
+  const button = { async click() {
+    deliver(response);
+    await Promise.resolve();
+    response.body = async () => { throw new Error("body expired"); };
+  } };
+  const result = await selectHeldWaveform(page, button, "http://localhost/", held);
+  assert.deepEqual(result, await observeNativeEcg(nativeResponse()));
+  await assert.rejects(selectHeldWaveform(page, button, "http://localhost/", held), /body expired/u);
+});
 
 async function record() {
   return { ...binding, name: "local-ecg-three-lane-chart", control: { ...control },
     witness: {
-      native: await nativeReply(),
+      native: await observeNativeEcg(nativeResponse()),
       owner: { source: "local-current-waveform", viewport: 0, load: 3, file: "synthetic-ecg.dcm",
         sop: "2.25.265003", frame: 0, held, visible: true, samples: 1503 },
       picture: { width: 700, height: 460, fault: "",
