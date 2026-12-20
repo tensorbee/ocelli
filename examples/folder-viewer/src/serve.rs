@@ -162,6 +162,7 @@ struct Grey {
     frames: u32,
     /// `X-Ocelli-Auto-Window`, F-227: `series`, `image` or `none`.
     auto: &'static str,
+    filter: Option<ocelli_compute::Filter>,
     shown_frame: u32,
     window_center: f32,
     window_width: f32,
@@ -4202,6 +4203,7 @@ fn from_preview_with_source(
                     source,
                     frames: preview.frames,
                     auto: preview.auto.token(),
+                    filter: preview.filter,
                     shown_frame: preview.frame,
                     window_center: preview.window_center,
                     window_width: preview.window_width,
@@ -4549,6 +4551,19 @@ fn write_reply_by(
             frame = grey.shown_frame,
             function = grey.window_function,
         ));
+        if let Some(filter) = grey.filter {
+            use ocelli_compute::FilterKind;
+            let kind = match filter.kind() {
+                FilterKind::Denoise => "denoise",
+                FilterKind::Smooth => "smooth",
+                FilterKind::Sharpen => "sharpen",
+                FilterKind::Gradient => "gradient",
+            };
+            head.push_str(&format!(
+                "X-Ocelli-Filter: {kind}:{}\r\n",
+                filter.strength()
+            ));
+        }
         if let Some(row) = &grey.row_spacing {
             head.push_str("X-Ocelli-Row-Spacing: ");
             head.push_str(row);
@@ -6080,6 +6095,24 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
             once(&mut seen_preset)?;
             frame.window_preset =
                 Some(window_preset_from_token(text).map_err(|_| window_unusable())?);
+        } else if path == "/preview" && name.eq_ignore_ascii_case("x-ocelli-filter") {
+            use ocelli_compute::{Filter, FilterKind};
+            if frame.filter.is_some() {
+                return Err(header_unusable());
+            }
+            let (name, amount) = text.split_once(':').ok_or_else(header_unusable)?;
+            let kind = match name {
+                "denoise" => FilterKind::Denoise,
+                "smooth" => FilterKind::Smooth,
+                "sharpen" => FilterKind::Sharpen,
+                "gradient" => FilterKind::Gradient,
+                _ => return Err(header_unusable()),
+            };
+            let strength = amount.parse::<u8>().map_err(|_| header_unusable())?;
+            if strength.to_string() != amount {
+                return Err(header_unusable());
+            }
+            frame.filter = Some(Filter::new(kind, strength).map_err(|_| header_unusable())?);
         } else if name.eq_ignore_ascii_case("x-ocelli-overlays") {
             // F-247. `0` hides the mask, absence or `1` draws it.
             once(&mut seen_overlays)?;
@@ -6120,6 +6153,11 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
             }
             display.height = parse_display_number(text);
         }
+    }
+    if frame.filter.is_some()
+        && (display.seg_edit.is_some() || display.acquired_seg.is_some() || display.mode.is_some())
+    {
+        return Err(error_reply(PreviewError::FilterUnavailable));
     }
     Ok(HeaderParts {
         method: method.to_owned(),
@@ -10142,6 +10180,55 @@ mod tests {
             }
         }
         None
+    }
+
+    // PS3.3 C.11.2.1.2 LINEAR 128/256 maps 0..255 identically.
+    // Smooth spreads a 160 impulse by weights 1,2,4 over 16.
+    #[test]
+    fn filter_preview_impulse() -> Result<(), String> {
+        let (addr, _viewer) = grey_server(8)?;
+        let mut file = grey_file_with(3, 3, |i| if i == 4 { 160 } else { 0 })?;
+        let ask = |request: &[u8]| -> Result<Vec<u8>, String> {
+            let mut result = Vec::new();
+            send_bytes(addr, request)?
+                .read_to_end(&mut result)
+                .map_err(|e| e.to_string())?;
+            Ok(result)
+        };
+        let window = "X-Ocelli-Window-Center: 128\r\nX-Ocelli-Window-Width: 256\r\n";
+        let smooth = format!("{window}X-Ocelli-Filter: smooth:100\r\n");
+        let id = post_id(addr, &file)?;
+        let held = |headers: &str| ask(id_preview(&id, headers).as_bytes());
+        let original = [0, 0, 0, 0, 160, 0, 0, 0, 0];
+        let blurred = [10, 20, 10, 20, 40, 20, 10, 20, 10];
+        expect_grey(&held(window)?, &original, "off")?;
+        expect_grey(&held(&smooth)?, &blurred, "held smooth")?;
+        expect_grey(
+            &ask(&body_preview(&file, &smooth))?,
+            &blurred,
+            "posted smooth",
+        )?;
+        for extra in [
+            "zoom:100",
+            "smooth:0",
+            "smooth:50\r\nX-Ocelli-Filter: denoise:50",
+        ] {
+            assert!(held(&format!("X-Ocelli-Filter: {extra}\r\n"))?.starts_with(b"HTTP/1.1 400"));
+        }
+        expect_grey(&held(window)?, &original, "off again")?;
+        // Centre 208 shifts the display impulse down by 80.
+        expect_grey(
+            &held(&smooth.replace("128", "208"))?,
+            &[5, 10, 5, 10, 20, 10, 5, 10, 5],
+            "new window",
+        )?;
+        // C.7.5.1.1.2. Excluding the centre removes its contribution to all neighbours.
+        let at = file
+            .windows(4)
+            .position(|b| b == [40, 0, 80, 16])
+            .ok_or("centre")?;
+        file.splice(at..at, [40, 0, 32, 1, 85, 83, 2, 0, 160, 0]);
+        expect_grey(&ask(&body_preview(&file, &smooth))?, &original, "padding")
     }
 
     /// One Part 10 monochrome frame of `rows` by `columns`, 16-bit.

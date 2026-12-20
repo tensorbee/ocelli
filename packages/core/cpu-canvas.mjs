@@ -202,6 +202,19 @@ self.onmessage = async () => {
     report.staleFail = publish();
     setInvert(false);
     report.newer = publish();
+    // PS3.3 C.11.2.1.2 gives 255 here. A constant has zero gradient.
+    api.setCpuFilter(4 * 256 + 100);
+    report.filtered = publish();
+    api.setCpuFilter(4 * 256 + 100);
+    report.filterRepeat = publish();
+    for (const code of [257, 5 * 256 + 100, 65536, NaN, Infinity, -1, 2 ** 32, 1124.5, "1124", null]) {
+      let refused = false;
+      try { api.setCpuFilter(code); } catch { refused = true; }
+      if (!refused) throw new Error("invalid filter accepted");
+    }
+    report.filterRefused = publish();
+    api.setCpuFilter(0);
+    report.filterOff = publish();
     report.settledGeneration = settled;
   } catch (caught) {
     report.error = String(caught);
@@ -881,6 +894,15 @@ try {
   assert.deepEqual(happy.newer.pixels, [255, 255, 255, 255]);
   assert.equal(happy.newer.events[0].generation, happy.settledGeneration + 2);
   assert.equal(happy.newer.flags & 8, 0);
+  assert.equal(happy.filtered.events.length, 1);
+  for (const frame of [happy.filtered, happy.filterRepeat, happy.filterRefused]) {
+    assert.equal(frame.error, "");
+    assert.deepEqual(frame.pixels, [0, 0, 0, 255]);
+  }
+  assert.deepEqual(happy.filterRepeat.events, []);
+  assert.deepEqual(happy.filterRefused.events, []);
+  assert.deepEqual(happy.filterOff.pixels, [255, 255, 255, 255]);
+  assert.equal(happy.filterOff.events.length, 1);
 
   assert.equal(alloc.error, undefined);
   assert.equal(alloc.counterSeesClamped, true);

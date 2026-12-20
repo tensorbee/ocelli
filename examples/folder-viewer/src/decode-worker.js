@@ -1088,6 +1088,11 @@ async function runDecode(request) {
   const factsPtr = guarded("facts_ptr")();
   const record = bulkModule.exportDecodedFrame(memoryHolder, factsPtr, FACTS_RECORD_BYTES);
   const facts = parseFactsRecord(record);
+  // Only the decoder sees stored values. An older module cannot
+  // certify that the render side can safely filter modality samples.
+  if (Object.hasOwn(glue, "filter_without_padding") && typeof glue.filter_without_padding === "function") {
+    facts.filterWithoutPadding = guarded("filter_without_padding")();
+  }
   if (facts.sampleLen !== sampleLen) {
     throw "attribute";
   }

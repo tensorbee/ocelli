@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333, F-126
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333, F-126, F-127
 **Last updated:** 2026-12-20
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -178,6 +178,20 @@ typed context in-process and must not encode ad hoc integers into the record.
 
 See [errors.md](errors.md) for the code registry and current absence of a live
 producer.
+
+## Display filters
+
+Image offers Denoise, Smooth, Sharpen and Gradient for Nearest
+monochrome stacks. View adjusts strength. A local preview runs on
+the native CPU. A DICOMweb stack uses the Wasm CPU canvas and
+requires confirmed absence of stored padding. The catalogue records
+these two CPU routes separately from the Tier A library kernel.
+Callers without GPU compute can use the Rust CPU implementation.
+
+Tiled views, Linear interpolation, applied presentation states,
+segmentation composites, colour, video, waveforms and volume views
+do not offer filtering. A working segmentation can affect multiple
+cells. Turn filters off across that series before editing it.
 
 ## Segmentation display
 

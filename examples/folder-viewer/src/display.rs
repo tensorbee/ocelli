@@ -141,6 +141,9 @@ pub(crate) fn render_display_held(
 ) -> Result<DisplayPreview, PreviewError> {
     held.validate_owner()?;
     display.validate()?;
+    if request.filter.is_some() {
+        return Err(PreviewError::FilterUnavailable);
+    }
     let source = [held.width, held.height];
     let recipe = match &held.recipe {
         Ok(recipe) => recipe,

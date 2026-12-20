@@ -997,6 +997,7 @@ pub struct CpuRaster {
     needs_draw: bool,
     allocations: u32,
     interpolation: Interpolation,
+    filter: Option<crate::filter::Filter>,
     display_scratch: Vec<f32>,
     /// The frame's presentation mask, set at accept time, PS3.3 C.9.2 and
     /// C.7.6.11. Applied after the colormap and never user-inverted. Held
@@ -1075,6 +1076,7 @@ impl CpuRaster {
             needs_draw: true,
             allocations: 0,
             interpolation: Interpolation::Nearest,
+            filter: None,
             display_scratch: Vec::new(),
             mask: None,
             value_table: None,
@@ -1166,11 +1168,39 @@ impl CpuRaster {
     /// [`RasterError::Unavailable`] when `mode` is not 0 or 1.
     pub fn set_interpolation(&mut self, mode: u32) -> Result<(), RasterError> {
         let next = Interpolation::from_mode(mode).map_err(|_| RasterError::Unavailable)?;
-        if !available(next, Tier::Cpu) {
+        if !available(next, Tier::Cpu) || (next == Interpolation::Linear && self.filter.is_some()) {
             return Err(RasterError::Unavailable);
         }
         if next != self.interpolation {
             self.interpolation = next;
+            self.invalidate();
+        }
+        Ok(())
+    }
+
+    /// Set a monochrome display filter, zero for Off or kind * 256 + strength.
+    ///
+    /// # Errors
+    /// Refuses invalid codes and filtering with Linear before changing state.
+    pub fn set_filter(&mut self, code: u32) -> Result<(), RasterError> {
+        use crate::filter::{Filter, FilterKind};
+        let next = if code == 0 {
+            None
+        } else {
+            if self.interpolation != Interpolation::Nearest {
+                return Err(RasterError::Unavailable);
+            }
+            let kind = match code >> 8 {
+                1 => FilterKind::Denoise,
+                2 => FilterKind::Smooth,
+                3 => FilterKind::Sharpen,
+                4 => FilterKind::Gradient,
+                _ => return Err(RasterError::Unavailable),
+            };
+            Some(Filter::new(kind, code.to_le_bytes()[0]).map_err(|_| RasterError::Unavailable)?)
+        };
+        if next != self.filter {
+            self.filter = next;
             self.invalidate();
         }
         Ok(())
@@ -1333,11 +1363,15 @@ impl CpuRaster {
         let RasterGrid { source, target } = grid;
         let gated = self.gate(target, quality, out)?;
         Self::accept_mono_count(samples.len(), source)?;
+        if self.filter.is_some() && !matches!(presentation.colormap(), Colormap::Grey) {
+            return Err(RasterError::Unavailable);
+        }
         if let Some(done) = gated {
             return Ok(done);
         }
         let settled_nearest = matches!(quality, RasterQuality::Settled { .. })
             && self.interpolation == Interpolation::Nearest
+            && self.filter.is_none()
             && self.mask.is_none();
         let (map, aligned) = if settled_nearest {
             self.mono_geometry_for(view, source, target)?
@@ -1408,6 +1442,9 @@ impl CpuRaster {
         quality: RasterQuality,
         out: &mut [u8],
     ) -> Result<RasterResult, RasterError> {
+        if self.filter.is_some() {
+            return Err(RasterError::Unavailable);
+        }
         let RasterGrid { source, target } = grid;
         let transform = match color {
             RasterColor::Unsupported => return Err(RasterError::Unavailable),
@@ -1546,6 +1583,9 @@ impl CpuRaster {
         quality: RasterQuality,
         out: &mut [u8],
     ) -> Result<RasterResult, RasterError> {
+        if self.filter.is_some() {
+            return Err(RasterError::Unavailable);
+        }
         let RasterGrid { source, target } = grid;
         let gated = self.gate(target, quality, out)?;
         Self::accept_converted_source(stored, source)?;
@@ -2164,6 +2204,24 @@ impl CpuRaster {
                     let [r, g, b] = crate::colour::mask_display_bytes(display);
                     return Ok([r, g, b, 255]);
                 }
+            }
+            if let Some(filter) = self.filter {
+                let width = usize::try_from(source[0]).map_err(|_| RasterError::Extent)?;
+                let byte = filter
+                    .at(texel, width, samples.len(), |index| {
+                        if mask
+                            .and_then(|m| m.display_value(u32::try_from(index).ok()?))
+                            .is_some()
+                        {
+                            return Some(256);
+                        }
+                        let sample = samples.get(index)?;
+                        let rgba =
+                            shaded_cached(table, lut, chain, ramp, generation, &sample).ok()?;
+                        Some(u32::from(rgba[0]))
+                    })
+                    .ok_or(RasterError::Length)?;
+                return Ok([byte, byte, byte, 255]);
             }
             let sample = samples.get(texel).ok_or(RasterError::Length)?;
             shaded_cached(table, lut, chain, ramp, generation, &sample)
@@ -4231,6 +4289,26 @@ mod linear_identity {
         );
         assert!(drawn.is_ok_and(|result| result.wrote), "{drawn:?}");
         out
+    }
+
+    #[test]
+    fn filtered_source_precedes_downsampling() -> Result<(), RasterError> {
+        // PS3.3 C.11.2.1.2 LINEAR at 128/256. The lone 160 must
+        // contribute exactly 40 to its source texel even at half scale.
+        let mut view = View::new();
+        view.fit(16.0, 16.0, 32, 32);
+        let mut raster = wrap_raster(0, [32, 32]);
+        let grey = presentation(Colormap::Grey, 128.0, 256.0);
+        let mut samples = [Stored(0.0); 1024];
+        samples[17 * 32 + 17] = Stored(160.0);
+        raster.set_filter(2 * 256 + 100)?;
+        assert!(raster.set_interpolation(1).is_err());
+        let bytes = settled_draw(&mut raster, &view, &samples, &grey, [32, 32]);
+        assert_eq!(bytes.get(544..548), Some([40, 40, 40, 255].as_slice()));
+        raster.set_filter(0)?;
+        let bytes = settled_draw(&mut raster, &view, &samples, &grey, [32, 32]);
+        assert_eq!(bytes.get(544..548), Some([160, 160, 160, 255].as_slice()));
+        Ok(())
     }
 
     /// A raster for the wrap tests, in `mode`, with its source reserved.

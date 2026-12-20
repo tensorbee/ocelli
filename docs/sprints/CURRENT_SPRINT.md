@@ -8,7 +8,7 @@ viewer controls through to the displayed image.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-127 | E31.3 | End-to-end viewer filtering with denoise, smooth, sharpen and gradient | All | 10w | pending |
+| F-127 | E31.3 | End-to-end viewer filtering with denoise, smooth, sharpen and gradient | All | 10w | done |
 
 ## What this sprint is
 

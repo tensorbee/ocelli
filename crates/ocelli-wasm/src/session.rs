@@ -1959,6 +1959,17 @@ impl Session {
         Ok(generation)
     }
 
+    /// Choose a display filter for the bound CPU raster.
+    ///
+    /// # Errors
+    /// Refuses an unbound canvas, Linear interpolation or an invalid code.
+    pub fn set_filter(&mut self, code: u32) -> Result<(), RasterError> {
+        self.cpu
+            .as_mut()
+            .ok_or(RasterError::Canvas)?
+            .set_filter(code)
+    }
+
     /// Select the CPU raster's interpolation mode, F-246.
     ///
     /// `0` is nearest and `1` is linear. The choice is a trial: it changes the

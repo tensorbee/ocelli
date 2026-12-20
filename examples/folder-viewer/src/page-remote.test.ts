@@ -10,6 +10,39 @@ const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const parsed = ts.createSourceFile("page.js", script, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 
+describe("remote display filter ownership", () => {
+  it.each([{ tileMode: true }, { signalDisplayed: true }])("ignores retained local state %o", local => {
+    const vp = { ...local, cell: 0, remoteDisplayed: true, dom: { corners: {
+      tl: {}, tr: {}, bl: {}, br: { hidden: true, textContent: "" }
+    } } };
+    const owner = { sourceKind: 0, paintedFilter: 612, facts: { kind: 0, filterWithoutPadding: true } };
+    const pick = { disabled: true, value: "0" };
+    const strength = { disabled: true, value: "25" };
+    const note = { textContent: "" };
+    const context = createContext({ vp, remoteOwners: new Map([[vp, owner]]), activeCell: 0,
+      updateInterpControl: vi.fn(), paintScale: vi.fn(),
+      setViewerSelect: (el: typeof pick, value: string) => { el.value = value; },
+      document: { getElementById: (id: string) => id === "image-filter" ? pick : id === "filter-strength" ? strength : note }
+    });
+    for (const name of ["remoteOwns", "remoteOwnerAt", "mprCell", "filterStack", "filterReason", "filterLabel",
+      "syncFilter", "paintOverlays", "assignText", "remotePresentationNotice"]) {
+      runInContext(functions.get(name)!, context);
+    }
+    runInContext("syncFilter(vp); paintOverlays(vp)", context);
+    expect(pick).toEqual({ disabled: false, value: "2" });
+    expect(strength).toEqual({ disabled: false, value: "100" });
+    expect(vp.dom.corners.br).toEqual({ hidden: false, textContent: "Smooth 100%" });
+    owner.facts.filterWithoutPadding = false;
+    owner.paintedFilter = 0;
+    runInContext("syncFilter(vp)", context);
+    expect(pick.disabled).toBe(true);
+    expect(note.textContent).toContain("padding");
+    owner.facts.filterWithoutPadding = true;
+    runInContext("syncFilter(vp)", context);
+    expect(pick.disabled).toBe(false);
+  });
+});
+
 // The staged receipt shape the provider hands back. The page reads the
 // identity triple and the representation boundary and never the body bytes.
 const META = Object.freeze({
@@ -269,7 +302,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     },
     noteKey: () => "synthetic-local",
     remoteWaveformInput: () => null, placeSignalControls: vi.fn(),
-    syncControls: vi.fn(), syncSignalControls: vi.fn(), commitLabels: vi.fn(), volumeSyncRayCost: vi.fn(),
+    syncFilter: vi.fn(), syncControls: vi.fn(), syncSignalControls: vi.fn(), commitLabels: vi.fn(), volumeSyncRayCost: vi.fn(),
     syncCineLine: vi.fn(),
     timingFileButton: fakeNode(),
     timingCustomButton: fakeNode(),
@@ -1001,7 +1034,8 @@ describe("local writer isolation while a remote frame owns the cell", () => {
   });
 
   it("clears the corner, scale and edge writers over the remote canvas", () => {
-    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "mprCell", "paintOverlays", "paintScale", "paintEdges", "remotePresentationNotice"]);
+    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "mprCell", "paintOverlays", "paintScale", "paintEdges", "remotePresentationNotice"],
+      { remoteOwner: { sourceKind: 0 } });
     h.call("paintOverlays", vp);
     const dom = domOf(vp);
     expect(dom.corners.tl.textContent).toBe("");

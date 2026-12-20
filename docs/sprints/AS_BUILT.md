@@ -10186,3 +10186,42 @@ traversal on all display tiers. The focused browser run exercised Tier C.
 
 **User-facing documentation.** README, Use and More describe Grow region
 and its scope. More distinguishes the library kernel from native editing.
+
+## F-127, monochrome stack filters, completed 2026-12-20
+
+**What was built.** Denoise, Smooth, Sharpen and Gradient operate on
+windowed grey levels before zoom. View sets the strength. Each viewport
+owns its choice and Off restores the current source view. Local previews
+and the DICOMweb CPU canvas share Rust arithmetic.
+
+**HLD sections implemented.** Sections 4, 7, 24, 26 and 31.
+
+**Deviations.** Existing D-04, D-07, D-10, D-11, D-13, D-27, D-33,
+D-34 and D-40.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-compute`,
+`ocelli-wasm`, `ocelli-folder-viewer` and the core canvas test.
+
+**Tests added.** CPU and GPU grids, native held and posted previews,
+Wasm setter validation, visible controls, late responses, independent
+cells, remote frame changes, cached returns and Off.
+
+**Fixture provenance.** Synthetic constants, ramps and impulses with
+hand-derived expectations. DICOM PS3.3 C.11 supplies the display
+chain and C.7.5.1.1.2 supplies the padding rule. The filters and blend
+are viewer policy.
+
+**Verification.** Feature floor and corpus passed. Changing the Smooth
+centre weight from four to three failed the impulse fixture. Independent
+review corrections include rejecting malformed JavaScript numbers and
+protecting shared overlays and remote ownership.
+
+**Tier coverage.** The library kernel ran on physical Metal. Tiers B
+and C use CPU fallback. The two release viewer observations cover CPU
+paths. Remote filtering requires verified absence of stored padding.
+
+**LLD updated.** GPU ownership, viewport, feature availability, public
+API and the LLD index.
+
+**User-facing documentation.** README, Use and More describe filter
+controls and scope. More links the local and DICOMweb workflow cases.

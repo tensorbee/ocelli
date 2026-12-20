@@ -20,6 +20,27 @@ function page(names: string[], globals: Record<string, unknown>) {
 }
 
 describe("working segmentation page ownership", () => {
+  it("guards a shared edit and its history while a sibling is filtering", async () => {
+    const vp = { cell: 0, seriesKey: "s", interpolation: 0 };
+    const sibling = { cell: 1, seriesKey: "s", displayFilter: 612, grey: { filterCode: 0 } };
+    const context = page(["segEditorPresentationReason", "segEditorReason", "runSegEdit", "filterStack", "filterReason"], {
+      viewports: [vp, sibling], vp, sibling, currentImage: () => ({ info: {} }),
+      remoteOwns: () => false, remoteOwnerAt: () => null, mprCell: () => false, videoImage: () => false,
+      drawable: () => true, segEditUnavailable: new Set(), segEditJob: null, segNotice: {}
+    });
+    expect(runInContext("segEditorReason(vp)", context)).toContain("every viewport");
+    sibling.grey.filterCode = 612;
+    sibling.displayFilter = 0;
+    for (const kind of ["undo", "redo"]) {
+      await expect(runInContext(`runSegEdit(vp, { kind: "${kind}" }, null,
+        { session: { series: { key: "s" } }, owner: { cell: 0 } })`, context)).resolves.toBe(false);
+    }
+    sibling.grey.filterCode = 0;
+    expect(runInContext("segEditorReason(vp)", context)).toBe("");
+    runInContext("vp.presentationState = {}", context);
+    expect(runInContext("filterReason(vp)", context)).toContain("presentation state");
+  });
+
   it("keeps pending GSPS editable and blocks only the applied presentation and its held history", async () => {
     const image = { info: { monochrome: true } };
     const remove = vi.fn();
@@ -31,7 +52,7 @@ describe("working segmentation page ownership", () => {
       currentImage: () => image, remoteOwns: () => false, mprCell: () => false,
       videoImage: () => false, drawable: () => true, segEditUnavailable: new Set(),
       viewports: [vp, plain], activeCell: 0, segEditJob: null, historyLocked: () => false,
-      syncSegEditor: sync, segNotice: notice, vp, plain, remove
+      syncSegEditor: sync, syncFilter: vi.fn(), segNotice: notice, vp, plain, remove
     });
     const reason = "Clear the presentation state to edit a segmentation.";
     expect(runInContext("segEditorReason(vp)", context)).toBe("");

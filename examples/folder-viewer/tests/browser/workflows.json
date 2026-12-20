@@ -3367,7 +3367,7 @@
         },
         "C": {
           "state": "available",
-          "reason": "The CPU renderer used each frame\u2019s window when stepping through the tested Enhanced CT stack and returning to a cached frame.",
+          "reason": "The CPU renderer used each frame’s window when stepping through the tested Enhanced CT stack and returning to a cached frame.",
           "evidence": {
             "invocation": "remote-display/default",
             "case": "dicomweb-window-policy-cold-0-1-resident-0",
@@ -3614,6 +3614,100 @@
           "case": "gsps-local-apply-capture-clear",
           "source": "local",
           "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "filter-local",
+      "moreRow": "display-filters",
+      "features": [
+        "F-127"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The CPU preview showed all four filters and restored the original pixels with Off.",
+          "evidence": {
+            "invocation": "window/default",
+            "case": "local-display-filters",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Filter a local monochrome stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "[data-picker-for=\"image-filter\"]",
+      "cases": [
+        {
+          "invocation": "window/default",
+          "case": "local-display-filters",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/window.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
+      "workflow": "filter-dicomweb",
+      "moreRow": "display-filters",
+      "features": [
+        "F-127"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGPU result is recorded for this route in this inventory."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No qualifying WebGL2 result is recorded for this route in this inventory."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The CPU canvas showed Gradient through a frame change and a cached return, then restored the original pixels.",
+          "evidence": {
+            "invocation": "remote-display/default",
+            "case": "dicomweb-display-filters",
+            "source": "dicomweb"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Filter a DICOMweb monochrome stack",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "[data-picker-for=\"image-filter\"]",
+      "cases": [
+        {
+          "invocation": "remote-display/default",
+          "case": "dicomweb-display-filters",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/remote-display.mjs",
           "tier": "C"
         }
       ]

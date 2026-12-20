@@ -40,6 +40,8 @@
 // it by its PID, through tools/bench's pinned Playwright.
 // `bin/ocelli.sh gate viewer-browser` runs it after forget.mjs.
 
+import assert from "node:assert/strict";
+import { chooseFilterControl } from "./filter-case-receipts.mjs";
 import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -925,7 +927,7 @@ export async function observeProbePriority(url, chromium) {
  * replies are let through. They carry the old bytes, so none may be painted
  * or kept.
  */
-export async function observeLate(url, chromium, set) {
+export async function observeLate(url, chromium, set, filtering = false) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -950,7 +952,8 @@ export async function observeLate(url, chromium, set) {
       if (route.request().headers()["x-ocelli-file"] === oldId) caught = true;
       held.push({ route, response });
     });
-    await page.keyboard.press("i");
+    if (filtering) await chooseFilterControl(page, "image-filter", 2);
+    else await page.keyboard.press("i");
     await until(() => caught, "a held preview of file 0", 5000).catch(() => {});
     rewriteFirst(set, STAMP + 5);
     await focus(page);
@@ -1113,6 +1116,9 @@ async function main() {
     seen.restored = await withViewer(binary, (url) => observeRestored(url, chromium, restoredSet));
     console.log(`restored: viewport "${seen.restored.fault}", status "${seen.restored.status}"`);
     seen.late = await withViewer(binary, (url) => observeLate(url, chromium, lateSet));
+    const trial = writeFolder(root, "filter-trial", "2.25.12799", SMALL_FILES);
+    const changedFilter = await withViewer(binary, url => observeLate(url, chromium, trial, true));
+    assert.deepEqual(changedFilter, { caught: true, fault: CHANGED_SENTENCE, keys: 0 });
     console.log(`late: held ${seen.late.caught}, viewport "${seen.late.fault}", ${seen.late.keys} grey keys of file 0`);
     seen.thumb = await withViewer(binary, (url) => observeThumb(url, chromium, thumbSet));
     console.log(`thumb: red sum ${seen.thumb.before} then ${seen.thumb.after}, image 1 "${seen.thumb.fault}"`);

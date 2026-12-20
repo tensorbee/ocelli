@@ -970,7 +970,7 @@ describe("native reconstruction capacity retry", () => {
       hideFault: vi.fn(), greyAspect: () => ({ x: 1, y: 1 }), windowWord: () => "", syncStage: vi.fn(),
       layoutViewport: vi.fn(), noteKey: (image: { frame: number }) => image.frame, notes: new Map(), draft: null,
       selected: null, valueState: { cell: -1 }, cancelDraft: vi.fn(), clearImageLines: vi.fn(), scheduleLink: vi.fn(),
-      refreshMag: vi.fn(), commitLabels: vi.fn(), paintOverlays: vi.fn(), paintEdges: vi.fn(), syncKey: vi.fn(), checksShown: vi.fn(),
+      refreshMag: vi.fn(), commitLabels: vi.fn(), paintOverlays: vi.fn(), paintEdges: vi.fn(), syncKey: vi.fn(), checksShown: vi.fn(), syncFilter: vi.fn(),
     });
     return { p, vp, bitmap, old, current, oldBytes, newBytes, busy, postPreview, showFault, faultShown,
       drawGrey, sentence, inflight, rememberGrey, paintGrey, nodes, labels, tiles };

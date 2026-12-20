@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Choose **Denoise**, **Smooth**, **Sharpen** or **Gradient** in **Image**
+  and set strength in **View**. Filters affect only the displayed pixels
+  of supported local and DICOMweb monochrome stacks.
+
 - **Grow region** in **Segmentation** follows connected pixels within
   the threshold limits on the current slice or an aligned local stack.
   Other segments stop growth. One undo reverses the whole edit.

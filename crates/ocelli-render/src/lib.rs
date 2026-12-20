@@ -76,6 +76,7 @@ pub mod colour;
 mod contour;
 pub mod cpu;
 pub mod extent;
+pub mod filter;
 pub mod fusion;
 pub mod gpu;
 pub mod graph;

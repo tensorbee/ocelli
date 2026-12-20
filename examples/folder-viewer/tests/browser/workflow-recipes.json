@@ -369,7 +369,8 @@
   "remote-display/default": {
     "bindings": {
       "OCELLI_WORKFLOW_REMOTE_MASK_RUN": "run",
-      "OCELLI_WORKFLOW_REMOTE_WINDOW_RUN": "run"
+      "OCELLI_WORKFLOW_REMOTE_WINDOW_RUN": "run",
+      "OCELLI_FILTER_RUN": "run"
     },
     "normalizers": [
       {
@@ -382,11 +383,16 @@
         "packets": [
           "dicomweb-window-policy-cold-0-1-resident-0"
         ]
+      },
+      {
+        "export": "normalizeFilters",
+        "module": "filter-case-receipts.mjs"
       }
     ],
     "pilot": false,
     "prefixes": {
-      "F262_WORKFLOW_CASE ": 2
+      "F262_WORKFLOW_CASE ": 2,
+      "F262_FILTER ": 1
     }
   },
   "remote-waveform/dpr-1": {
@@ -634,17 +640,23 @@
   },
   "window/default": {
     "bindings": {
-      "OCELLI_LOCAL_WINDOW_RECEIPT_RUN": "run"
+      "OCELLI_LOCAL_WINDOW_RECEIPT_RUN": "run",
+      "OCELLI_FILTER_RUN": "run"
     },
     "normalizers": [
       {
         "export": "normalizeLocalWindow",
         "module": "local-window-case-receipts.mjs"
+      },
+      {
+        "export": "normalizeFilters",
+        "module": "filter-case-receipts.mjs"
       }
     ],
     "pilot": false,
     "prefixes": {
-      "F262_WORKFLOW_CASE ": null
+      "F262_WORKFLOW_CASE ": null,
+      "F262_FILTER ": 1
     }
   },
   "worker/default": {

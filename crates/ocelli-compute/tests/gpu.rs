@@ -356,3 +356,137 @@ fn region_mask_on_reused_bank() -> Result<(), Box<dyn std::error::Error>> {
     assert!(grow.encode(&mut ctx, unit, &[1]).is_err());
     Ok(())
 }
+
+/// PS3.3 C.11.2.1.2 identity window. See filter.rs for impulse weights.
+#[test]
+#[ignore = "requires physical Tier A"]
+fn filter_reuses_bank() -> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_compute::{Filter, FilterKernel, FilterKind::*};
+    let (_, gpu) = opened()?;
+    let kernel = FilterKernel::new(&gpu)?;
+    let mut pool = BufferPool::new(
+        &gpu,
+        1,
+        &[SizeClass {
+            bytes: 16384,
+            slots: 3,
+        }],
+        65536,
+    )?;
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16384,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let impulse = vec![0, 0, 0, 0, 160, 0, 0, 0, 0];
+    for (kind, strength, size, input, expected) in [
+        (
+            Smooth,
+            100,
+            [3, 3],
+            impulse.clone(),
+            vec![10, 20, 10, 20, 40, 20, 10, 20, 10],
+        ),
+        (
+            Gradient,
+            100,
+            [3, 3],
+            impulse.clone(),
+            vec![80, 80, 80, 80, 0, 80, 80, 80, 80],
+        ),
+        (
+            Sharpen,
+            100,
+            [3, 3],
+            impulse.clone(),
+            vec![0, 0, 0, 0, 255, 0, 0, 0, 0],
+        ),
+        (
+            Denoise,
+            50,
+            [3, 3],
+            impulse,
+            vec![0, 0, 0, 0, 80, 0, 0, 0, 0],
+        ),
+        (
+            Smooth,
+            100,
+            [3, 2],
+            vec![0, 0, 511, 0, 0, 0],
+            vec![0, 0, 255, 0, 0, 0],
+        ),
+        // Independent rank, unclipped response and Sobel saturation
+        // fixtures derived in tests/filter.rs, with PS3.3 C.11 input.
+        (
+            Denoise,
+            75,
+            [3, 3],
+            vec![20, 30, 40, 50, 200, 60, 70, 80, 511],
+            vec![20, 30, 40, 50, 95, 60, 70, 80, 255],
+        ),
+        (
+            Sharpen,
+            100,
+            [3, 3],
+            vec![0, 0, 0, 0, 64, 0, 0, 0, 0],
+            vec![0, 0, 0, 0, 112, 0, 0, 0, 0],
+        ),
+        (
+            Gradient,
+            100,
+            [3, 3],
+            vec![255, 255, 0, 255, 0, 0, 0, 0, 0],
+            vec![128, 255, 128, 255, 255, 128, 128, 128, 0],
+        ),
+        (Gradient, 75, [1025, 3], vec![80; 3075], vec![20; 3075]),
+        (
+            Smooth,
+            100,
+            [3, 2],
+            vec![0, 0, 160, 0, 0, 0],
+            vec![0, 20, 110, 0, 10, 20],
+        ),
+    ] {
+        let mut frame = pool.begin_frame()?;
+        let mut ctx = frame.context();
+        let out = kernel.encode(&mut ctx, size, &input, Filter::new(kind, strength)?)?;
+        let bytes = u64::try_from(input.len())? * 4;
+        ctx.encoder()
+            .copy_buffer_to_buffer(out, 0, &readback, 0, bytes);
+        let cmds = frame.finish()?;
+        let (tx, rx) = mpsc::channel();
+        cmds.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let index = gpu.queue().submit([cmds]);
+        gpu.device().poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(Duration::from_secs(10)),
+        })?;
+        rx.recv_timeout(Duration::from_secs(5))??;
+        {
+            let data = readback.get_mapped_range(..)?;
+            assert_eq!(
+                data.get(..usize::try_from(bytes)?),
+                Some(
+                    expected
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                )
+            );
+        }
+        readback.unmap();
+    }
+    let mut frame = pool.begin_frame()?;
+    let mut ctx = frame.context();
+
+    let filter = Filter::new(Smooth, 100)?;
+    assert!(kernel.encode(&mut ctx, [0, 1], &[], filter).is_err());
+    ctx.scratch(4)?;
+    assert!(kernel.encode(&mut ctx, [1, 1], &[80], filter).is_err());
+    Ok(())
+}

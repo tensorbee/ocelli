@@ -2710,6 +2710,27 @@ pub fn clear_cpu_canvas() -> Result<(), String> {
     })
 }
 
+/// Set the monochrome display filter. Zero disables filtering.
+///
+/// # Errors
+/// Refuses an unbound or busy session and incompatible filter codes.
+#[cfg(not(any(feature = "volume-worker", feature = "video-worker")))]
+#[wasm_bindgen(js_name = setCpuFilter)]
+pub fn set_cpu_filter(
+    #[wasm_bindgen(unchecked_param_type = "number")] value: JsValue,
+) -> Result<(), String> {
+    use wasm_bindgen::convert::TryFromJsValue;
+    canvas_is_bound()?;
+    // Check the original JS number before accepting the ABI's lossy
+    // integer conversion. NaN, fractions and overflow must never mean Off.
+    let code = u32::try_from_js_value_ref(&value)
+        .filter(|&code| value == code)
+        .ok_or_else(|| "invalid display filter code".to_owned())?;
+    with_session(|session| session.set_filter(code))
+        .ok_or_else(|| "session is busy".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
 /// Select the CPU raster's interpolation mode, F-246.
 ///
 /// `0` is nearest and `1` is linear. This is the canvas export the render

@@ -24,7 +24,7 @@
  *   stage    { kind, id, canvas?, width?, height?, dpr?, port?,
  *              probeAdapter?, decode?, testTrap? }
  *   commands { kind, id, generation, intent, buffer,
- *              interpolation?, interpolationGeneration? }
+ *              interpolation?, interpolationGeneration?, filter? }
  *   show     { kind, id, generation, frame }
  *   settle   { kind, id, frame, intent, refine? }
  *   ecg-view { kind, id, generation, intent, frame:0, view, readout, caliper }
@@ -399,7 +399,7 @@ const REQUEST_KEYS = {
   // either, both or neither. A mask-only batch carries an empty command
   // buffer.
   commands: ["kind", "id", "generation", "intent", "frame", "buffer", "interpolation",
-    "interpolationGeneration", "mask"],
+    "interpolationGeneration", "mask", "filter"],
   show: ["kind", "id", "generation", "frame"],
   settle: ["kind", "id", "frame", "intent", "refine"],
   capture: ["kind", "id", "generation", "intent", "frame", "revision", "width", "height", "provenance"],
@@ -517,6 +517,7 @@ let publication = null;
  * replacement clears it, because the next source's selection belongs to the
  * page's own first mode batch. */
 let interpolationPublished = null;
+let activeFilter = 0;
 /** The interpolation trial the raster holds but has not published, F-246.
  * A canvas failure leaves it here, so the next publish retries the same
  * trial with the same generation; a terminal refusal cancels it. */
@@ -1235,6 +1236,14 @@ function validateRequest(data) {
     request.generation = u32IndexOf(data.generation, "commands generation");
     request.intent = u32IndexOf(data.intent, "commands intent");
     if (Object.hasOwn(data, "frame")) request.frame = frameIndexOf(data);
+    if (Object.hasOwn(data, "filter")) {
+      const code = u32IndexOf(data.filter, "display filter");
+      if (request.frame === undefined || (code !== 0 && (code < 256 || code >= 1280 ||
+          ![25, 50, 75, 100].includes(code % 256) || data.interpolation === 1))) {
+        throw invalid("InvalidValue", "invalid display filter");
+      }
+      request.filter = code;
+    }
     // F-247. The optional flag-only mask accept, the page toggle's field.
     if (Object.hasOwn(data, "mask")) {
       if (data.mask !== 0 && data.mask !== 1) {
@@ -1491,6 +1500,10 @@ function disarmRingTimer() {
  * release, always through the guarded export, and never after a trap.
  */
 function dropSource() {
+  if (activeFilter) {
+    requireExport("setCpuFilter")(0);
+    activeFilter = 0;
+  }
   const published = interpolationPublished !== null;
   const trial = interpolationTrial !== null;
   heldWaveform = null;
@@ -1718,6 +1731,10 @@ async function runCommands(request) {
       || current.generation !== generation || !sourceReady) {
       throw invalid("InvalidValue", "frame commands do not own the current publication");
     }
+    if (request.filter && (current.facts.kind !== 0 || current.facts.filterWithoutPadding !== true ||
+        (interpolationTrial || interpolationPublished)?.mode === 1)) {
+      throw invalid("InvalidValue", "filter unavailable on this frame");
+    }
     current.eligible = false;
     frameCommandContext = current;
     let maskApplied = false;
@@ -1736,7 +1753,11 @@ async function runCommands(request) {
         if (code === 1) maskEnabled = enable;
         maskApplied = code === 1;
       }
-      if ((count > 0 || maskApplied) && publication === current) current.eligible = true;
+      if (request.filter !== undefined) {
+        requireExport("setCpuFilter")(request.filter);
+        activeFilter = request.filter;
+      }
+      if ((count > 0 || maskApplied || request.filter !== undefined) && publication === current) current.eligible = true;
     } finally { frameCommandContext = null; }
   } else {
     if (request.mask !== undefined) {

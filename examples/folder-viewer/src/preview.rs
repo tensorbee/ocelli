@@ -147,6 +147,8 @@ pub(crate) const MAX_PIXELS: u32 = 8_192 * 8_192;
 /// One display frame ready to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preview {
+    /// Source-grid display filter, absent for the original view.
+    pub filter: Option<ocelli_compute::Filter>,
     /// Columns.
     pub width: u32,
     /// Rows.
@@ -347,6 +349,8 @@ pub struct FrameFacts {
 /// follows `display_index`, while colour invert precedes byte rounding.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameRequest {
+    /// Source-grid display filter, absent for the original view.
+    pub filter: Option<ocelli_compute::Filter>,
     /// Zero-based frame index.
     pub frame: u32,
     /// Invert the presentation, per channel on colour.
@@ -387,6 +391,7 @@ impl PreviewError {
             Self::ColourUnavailable(_) => "colour-unavailable",
             Self::ColourNotApplicable => "colour-not-applicable",
             Self::TooLarge => "too-large",
+            Self::FilterUnavailable => "filter-unavailable",
             Self::InterpolationSource => "interpolation-source",
             Self::Decode => "decode",
             Self::Window => "window",
@@ -435,6 +440,9 @@ pub enum PreviewError {
     /// Linear.
     #[error("this display interpolation does not apply to this frame")]
     InterpolationSource,
+    /// A filter needs a monochrome source grid with known padding.
+    #[error("Filtering needs a monochrome image with readable padding and Nearest interpolation.")]
+    FilterUnavailable,
     /// A display request's target extent is empty, F-246.
     /// `DisplayRequest::new` refuses a zero axis first, so only a request
     /// another path built can reach this. It carries the route's own
@@ -901,8 +909,8 @@ pub(crate) struct HeldFrame {
     /// has no window. Otherwise an error, and never read.
     pub(crate) auto: Result<AutoWindow, PreviewError>,
     /// Request-independent scalar value facts. Colour uses its recipe for
-    /// RGB readouts and keeps ColourNotApplicable here. [`render_held`] does
-    /// not read these facts. Boxed, so
+    /// RGB readouts and keeps ColourNotApplicable here. Filters use the
+    /// padding range. Boxed, so
     /// a refused frame does not carry the facts' size inline. The facts'
     /// heap bytes are charged in [`HeldFrame::charged_bytes`].
     pub(crate) value: Result<Box<ValueFacts>, PreviewError>,
@@ -2069,6 +2077,9 @@ pub(crate) fn render_held(
     let recipe = match recipe {
         Recipe::Monochrome(recipe) => recipe,
         Recipe::Colour(recipe) => {
+            if request.filter.is_some() {
+                return Err(PreviewError::FilterUnavailable);
+            }
             let (center, width) = crate::colour::draw(held, recipe, request, colour, grey)?;
             return finish_preview(
                 held,
@@ -2093,12 +2104,16 @@ pub(crate) fn render_held(
     // stored integer. `display_index` quantises those entries, then each
     // sample selects one byte. Wider stored widths keep the per-sample loop.
     let table_started = profiling().then(Instant::now);
-    let table = chain.stored_sample_table(held.packed()?.description.bits);
+    let table = if request.filter.is_none() {
+        chain.stored_sample_table(held.packed()?.description.bits)
+    } else {
+        None
+    };
     let table_us = table_started.map(|started| started.elapsed().as_micros());
     if let Some(table) = table {
         grey_from_table(held, &table, request.invert, grey, chain_us, table_us)?;
     } else {
-        grey_from_samples(held, &chain, request.invert, scratch, grey, chain_us)?;
+        grey_from_samples(held, &chain, request, scratch, grey, chain_us)?;
     }
     finish_preview(held, request, std::mem::take(grey), window, 1, false, false)
 }
@@ -2231,6 +2246,7 @@ pub(crate) fn finish_preview_with(
         .map(|mm| (mm.row, mm.column));
     let (overlay_bits, shutter_state) = mask;
     Ok(Preview {
+        filter: request.filter,
         width: extent[0],
         height: extent[1],
         frames: held.frames,
@@ -2436,7 +2452,7 @@ fn grey_from_table(
 fn grey_from_samples(
     held: &HeldFrame,
     chain: &LutChain,
-    invert: bool,
+    request: FrameRequest,
     scratch: &mut Vec<Stored>,
     grey: &mut Vec<u8>,
     chain_us: Option<u128>,
@@ -2457,12 +2473,44 @@ fn grey_from_samples(
     let unpack_us = unpack_started.map(|started| started.elapsed().as_micros());
     let fused_started = profiling().then(Instant::now);
     fit_exact(grey, scratch.len())?;
-    for (cell, sample) in grey.iter_mut().zip(scratch.iter().copied()) {
-        let mut byte = display_byte(chain.apply(sample).0)?;
-        if invert {
-            byte = 255 - byte;
+    let displayed = |sample| -> Result<u8, PreviewError> {
+        let byte = display_byte(chain.apply(sample).0)?;
+        Ok(if request.invert { 255 - byte } else { byte })
+    };
+    if let Some(filter) = request.filter {
+        let columns = usize::try_from(held.width).map_err(|_| PreviewError::Decode)?;
+        let padding = held
+            .value
+            .as_ref()
+            .map_err(|_| PreviewError::FilterUnavailable)?
+            .padding();
+        let mask = if request.hide_presentation_mask {
+            None
+        } else {
+            held.mask.as_ref().ok().and_then(Option::as_ref)
+        };
+        // Read immutable unpacked samples. The mask post-pass still owns
+        // the final substituted bytes, even at a high contrast edge.
+        let read = |index: usize| {
+            let sample = *scratch.get(index)?;
+            let covered = mask
+                .and_then(|m| m.hit(u32::try_from(index).ok()?))
+                .is_some();
+            let padded = match padding {
+                Some(range) => range.contains(stored_integer(sample).ok()?),
+                None => false,
+            };
+            Some(u32::from(displayed(sample).ok()?) | (u32::from(covered || padded) << 8))
+        };
+        for (index, cell) in grey.iter_mut().enumerate() {
+            *cell = filter
+                .at(index, columns, count, read)
+                .ok_or(PreviewError::Decode)?;
         }
-        *cell = byte;
+    } else {
+        for (cell, sample) in grey.iter_mut().zip(scratch.iter().copied()) {
+            *cell = displayed(sample)?;
+        }
     }
     let fused_us = fused_started.map(|started| started.elapsed().as_micros());
     if profiling() {

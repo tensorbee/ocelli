@@ -1251,6 +1251,13 @@
     <button type="button" class="icon" id="toggle-mag" aria-label="Magnifier" data-key="M"><svg class="i"><use href="#i-mag"/></svg><span class="sr">Magnifier</span></button>
     <button type="button" class="icon" id="toggle-lens" aria-label="Magnify lens" aria-pressed="false"><svg class="i"><use href="#i-lens"/></svg><span class="sr">Magnify lens</span></button>
     <viewer-select><select id="lens-factor" aria-label="Lens factor"><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3" selected>3×</option><option value="3.5">3.5×</option><option value="4">4×</option><option value="4.5">4.5×</option><option value="5">5×</option></select></viewer-select>
+    <viewer-select><select id="image-filter" aria-label="Image filter">
+      <option value="0">Filter off</option>
+      <option value="1">Denoise</option>
+      <option value="2">Smooth</option>
+      <option value="3">Sharpen</option>
+      <option value="4">Gradient</option>
+    </select></viewer-select>
     <button type="button" class="icon" id="window-presets" aria-label="Window presets and histogram" aria-controls="sidebar-panel-view"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg><span class="sr">Presets and histogram</span></button>
   </div>
   <div role="tabpanel" id="ribbon-panel-compare" aria-labelledby="ribbon-tab-compare" class="ribbon-panel" hidden>
@@ -1459,6 +1466,16 @@
   </div>
   <section id="ecg-controls" hidden aria-label="Waveform controls"></section>
   <div role="tabpanel" id="sidebar-panel-view" aria-labelledby="sidebar-tab-view" class="sidebar-panel">
+  <section id="display-filter">
+    <h2>IMAGE FILTER</h2>
+    <label class="profile-row">Strength
+      <viewer-select><select id="filter-strength" aria-label="Filter strength">
+        <option value="25">25%</option><option value="50">50%</option>
+        <option value="75">75%</option><option value="100" selected>100%</option>
+      </select></viewer-select>
+    </label>
+    <p id="filter-note" class="note-text" role="status"></p>
+  </section>
   <section id="ray-cost" role="group" aria-label="Chunk cost" hidden>
     <h2>CHUNK COST</h2>
     <label class="profile-row">Proposed zoom
@@ -2712,6 +2729,7 @@ function blankViewport(cell) {
     // the source frame's extent. The tile grid's cell box is measured into
     // tileBoxW/H by the paths that lay the grid out, so the cache key never
     // touches the DOM.
+    displayFilter: 0,
     interpolation: 0, interpTrial: null,
     cssScaleX: 1, cssScaleY: 1,
     tileBoxW: 0, tileBoxH: 0,
@@ -3756,6 +3774,10 @@ function remoteStillOwner(owner, pair) {
 
 function remoteFailOwner(owner, pair, text) {
   if (!remoteStillOwner(owner, pair)) return;
+  if (owner.displayFilter !== undefined && owner.displayFilter !== owner.paintedFilter) {
+    owner.displayFilter = owner.paintedFilter || 0;
+    syncFilter(owner.vp, text);
+  }
   owner.reconstructionRetry = false;
   owner.frameFailed = true;
   if (owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
@@ -5272,6 +5294,7 @@ function remoteFlushBatch(pair) {
   if (batch.kind === "resize") { remoteSendWaveformResize(pair, batch); return; }
   const id = remoteNextRpcId();
   if (!id) { remoteFailOwner(batch.owner, pair, "The remote request budget is exhausted."); return; }
+  const filter = batch.owner.displayFilter;
   const showId = batch.owner.showId;
   pair.pending.set(id, { worker: "render", kind: "commands", owner: batch.owner, handle: (reply) => {
     if (!remoteFrameCurrent(batch.owner, pair, showId, batch.frame, batch.intent)
@@ -5316,10 +5339,12 @@ function remoteFlushBatch(pair) {
     }
     // Publication, unlike the logical choice, needs the command request's
     // existing qualified success. A refusal must never send a native settle.
+    batch.owner.sentFilter = filter;
     remoteSettle(batch.owner, pair, batch.generation, batch.intent, batch.frame, id, batch.choice);
   } });
   if (!remotePost(pair, "render", { kind: "commands", id, generation: batch.generation,
     intent: batch.intent, frame: batch.frame, buffer: batch.buffer,
+    ...(filter !== undefined ? { filter } : {}),
     ...(batch.mask !== undefined ? { mask: batch.mask } : {}),
     ...(batch.interp ? { interpolation: batch.interp.mode,
       interpolationGeneration: batch.interp.generation } : {}) }, [batch.buffer])) return;
@@ -5364,6 +5389,7 @@ function remoteSettleReply(pair, owner, reply, generation, intent, frame, choice
     remoteFailOwner(owner, pair, "The remote frame could not be published.");
     return;
   }
+  owner.paintedFilter = owner.sentFilter || 0;
   owner.publishedFrame = frame;
   owner.publishedFacts = owner.facts;
   owner.captureStamp = reply.captureSettled === true && reply.captureFrame === frame &&
@@ -5476,6 +5502,7 @@ function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
   }
   remoteSyncViewportChrome(vp);
   if (vp.cell === activeCell) syncCineLine();
+  syncFilter(vp);
   if (owner.sourceKind === 1) syncSignalControls();
   if (owner.sourceKind === 1) remoteLayoutWaveform(vp);
   remoteState((owner.sourceKind === 1
@@ -6084,6 +6111,12 @@ document.getElementById("seg-show-edit").addEventListener("change", (event) => {
   const vp = activeViewport();
   const session = vp && segEditSessions.get(vp.seriesKey);
   if (!session) return;
+  const reason = segEditorPresentationReason(vp);
+  if (event.target.checked && reason) {
+    event.target.checked = session.visible;
+    segNotice.textContent = reason;
+    return;
+  }
   session.visible = event.target.checked;
   redrawSegSession(session);
 });
@@ -7424,8 +7457,14 @@ async function identifyTimeAxes(series, stillOpen) {
 
 function segEditorPresentationReason(vp, historyStep = null) {
   const owner = historyStep && viewports[historyStep.owner.cell];
-  return vp?.presentationState || owner?.presentationState
-    ? "Clear the presentation state to edit a segmentation." : "";
+  if (vp?.presentationState || owner?.presentationState) return "Clear the presentation state to edit a segmentation.";
+  // Working overlays are series-wide, including history and Show local.
+  // Check both pending and painted choices before mutating the session.
+  const series = historyStep?.session?.series.key ?? vp?.seriesKey;
+  if (series && viewports.some(cell => cell.seriesKey === series && (cell.displayFilter || cell.grey?.filterCode))) {
+    return "Turn off filtering in every viewport of this series to edit a segmentation.";
+  }
+  return "";
 }
 
 function segEditorReason(vp) {
@@ -7740,6 +7779,7 @@ async function runSegEdit(vp, action, view = null, historyStep = null) {
     if (segEditJob === job) segEditJob = null;
     settled.resolve();
     syncSegEditor();
+    syncFilter(activeViewport());
     syncHistoryButtons();
   }
 }
@@ -7944,6 +7984,7 @@ function retireAcquiredSeg(vp) {
     releaseAcquiredRevision(selected.revision).finally(() => {
       if (acquiredSegJob === release) acquiredSegJob = null;
       syncAcquiredSegPicker();
+      syncFilter(release.vp);
     });
   }
   acquiredSeg = null;
@@ -8129,6 +8170,10 @@ async function changeAcquiredSeg(clear = false) {
     controls.notice.textContent = "Choose a local acquired image stack.";
     return;
   }
+  if (!clear && (vp.displayFilter || vp.grey?.filterCode)) {
+    controls.notice.textContent = "Turn off filtering before applying a segmentation.";
+    return;
+  }
   if (!clear && (vp.interpolation !== 0 || vp.interpTrial || paintHeld(vp))) {
     controls.notice.textContent = "Wait for the stack to draw in Nearest before applying a segmentation.";
     return;
@@ -8198,6 +8243,7 @@ async function changeAcquiredSeg(clear = false) {
     if (!still()) await releaseAcquiredRevision(revision || job.release);
     if (acquiredSegJob === job) acquiredSegJob = null;
     syncAcquiredSegPicker();
+    syncFilter(vp);
   }
 }
 
@@ -8440,6 +8486,7 @@ function loadSeries(vp, key) {
   vp.prefetchAbort.abort();
   vp.tileAbort.abort();
   if (vp.seriesKey !== key) vp.segGrowScope = "slice";
+  vp.displayFilter = 0;
   vp.seriesKey = key;
   if (!vp.paintedImage) { vp.shownWindow = null; vp.paletteFallback = false; }
   vp.zoomMode = "fit";
@@ -8577,6 +8624,10 @@ function gridAllowed(vp) {
 function setTileMode(vp, on, silent) {
   if (remoteOwns(vp)) return;
   const next = Boolean(on) && gridAllowed(vp);
+  if (next && (vp.displayFilter || vp.grey?.filterCode)) {
+    if (!silent) status.textContent = "Turn off the image filter before choosing Four images.";
+    return;
+  }
   if (next && (acquiredSeg || acquiredSegJob)) retireAcquiredSeg(vp);
   // The cell changes between one picture and four, so a readout placed over
   // it goes.
@@ -8585,6 +8636,7 @@ function setTileMode(vp, on, silent) {
     leavePointerFor(vp);
   }
   vp.tileMode = next;
+  syncFilter(vp);
   if (!next) {
     vp.tileToken += 1;
     vp.tileAbort.abort();
@@ -9282,6 +9334,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
   // genuine mono/colour transition between drawable images clears both
   // once, with a choice bump that rejects any trial still in flight.
   if (drawable(image.info)) {
+    if (image.info.colour || videoImage(image)) vp.displayFilter = 0;
     if (vp.lastDrawableColour !== null && vp.lastDrawableColour !== Boolean(image.info.colour)) {
       vp.overrideWindow = null;
       vp.draftWindow = null;
@@ -9417,8 +9470,7 @@ async function pumpMain(vp) {
       // Initialised so a failure before the request compares a real key.
       const choice = vp.windowChoice || 0;
       let key = cacheKey(image, vp);
-      const moved = () =>
-        token !== vp.loadToken || vp.viewIndex !== wanted || currentImage(vp) !== image || cacheKey(image, vp) !== key || (vp.windowChoice || 0) !== choice;
+      const moved = () => token !== vp.loadToken || vp.viewIndex !== wanted || currentImage(vp) !== image || cacheKey(image, vp) !== key || (vp.windowChoice || 0) !== choice;
       // F-280. The entry point owns the draw at the commit. When a reply is
       // dropped only because a newer choice superseded it, the state the
       // request named is still the state the viewport names, so re-asking
@@ -9588,6 +9640,14 @@ async function pumpMain(vp) {
           syncStage(vp);
           break;
         }
+        // Only a usable source may retain the previous presentation.
+        // A changed file must always reach the viewport fault path.
+        if (error?.name !== "FileChanged" && (vp.displayFilter || 0) !== (vp.grey?.filterCode || 0) &&
+            vp.paintedImage === image && !changedFiles.has(image.file)) {
+          vp.displayFilter = vp.grey?.filterCode || 0;
+          syncFilter(vp, error instanceof Error ? error.message : "The filter could not be applied.");
+          break;
+        }
         // F-246. A failed display trial keeps the committed mode and the
         // last usable pixels: the trial ends, the selector follows the
         // commit, and the fault names the refusal.
@@ -9697,12 +9757,103 @@ function refuseInterpolation(vp, sentence) {
   if (vp.cell === activeCell) status.textContent = sentence;
 }
 
+function filterLabel(code) {
+  return code ? ["", "Denoise", "Smooth", "Sharpen", "Gradient"][code >> 8] + " " + (code % 256) + "%" : "";
+}
+
+// DICOMweb preserves the local layout and waveform for Show local.
+function filterStack(vp, owner) {
+  return vp && !mprCell(vp) && (owner ? owner.sourceKind === 0 :
+    !vp.tileMode && !vp.signalDisplayed && !vp.signalRequest);
+}
+
+function filterReason(vp) {
+  const owner = remoteOwnerAt(vp);
+  if (!filterStack(vp, owner)) return "Filtering needs a single monochrome stack view.";
+  if (vp.interpolation || vp.interpTrial || owner?.interpPending) return "Choose Nearest interpolation to filter.";
+  if (owner) {
+    if (owner.sourceKind !== 0 || owner.facts?.kind !== 0) return "Filtering needs a monochrome image.";
+    if (!owner.facts.filterWithoutPadding) return "Remote filtering needs an image without stored padding.";
+    return "";
+  }
+  if (vp.presentationState) return "Clear the presentation state to filter.";
+  const image = currentImage(vp);
+  if (!image || image.info.colour || image.info.waveform || videoImage(image) || !drawable(image.info)) {
+    return "Choose a monochrome image to filter.";
+  }
+  if (acquiredSegJob?.vp === vp || (segEditJob && segEditJob.session.series.key === vp.seriesKey)) {
+    return "Wait for the segmentation request to finish.";
+  }
+  if (segEditRevision(image, vp) || (acquiredSeg && acquiredSegRevision(image, vp))) {
+    return "Clear the segmentation overlay to filter.";
+  }
+  return "";
+}
+
+function syncFilter(vp, notice) {
+  if (!vp || vp.cell !== activeCell) return;
+  const owner = remoteOwnerAt(vp);
+  const stack = filterStack(vp, owner);
+  const painted = stack ? (owner ? owner.paintedFilter : vp.grey?.filterCode) || 0 : 0;
+  const selected = stack ? (owner ? owner.displayFilter : vp.displayFilter) : 0;
+  const reason = filterReason(vp);
+  const pick = document.getElementById("image-filter");
+  const strength = document.getElementById("filter-strength");
+  // Expose the pending choice so Off can supersede the first request.
+  setViewerSelect(pick, String((selected ?? painted) >> 8));
+  setViewerSelect(strength, String((selected ?? painted) % 256 || 100));
+  if (pick.disabled !== Boolean(reason && !painted)) pick.disabled = Boolean(reason && !painted);
+  if (strength.disabled !== (!painted || Boolean(reason))) strength.disabled = !painted || Boolean(reason);
+  document.getElementById("filter-note").textContent = notice || reason ||
+    (selected && selected !== painted ? "Applying " + filterLabel(selected) + "…" :
+      painted ? filterLabel(painted) + ". Measurements use the original image." : "Choose a filter in Image.");
+}
+
+function chooseFilter(code) {
+  const vp = activeViewport();
+  const reason = filterReason(vp);
+  if (!vp || (code && reason)) { syncFilter(vp, reason); return; }
+  const owner = remoteOwnerAt(vp);
+  if (owner) {
+    const pair = remotePairs.get(owner.spawn);
+    if (!pair || pair.dead || !owner.facts || owner.intent === null) {
+      syncFilter(vp, "Wait for the remote frame."); return;
+    }
+    owner.displayFilter = code;
+    // Preserve any camera, window or mask commands already waiting.
+    if (!pair.batch && owner.queuedFrame === null) {
+      remoteQueueBatch(pair, owner, [], remoteWindowCandidate(pair, owner));
+    }
+  } else {
+    vp.displayFilter = code;
+    // The filter changes the bytes owned by the current window choice.
+    // Supersede older window trials even if Off restores an earlier key.
+    vp.windowChoice = (vp.windowChoice || 0) + 1;
+    showIndex(vp, vp.viewIndex);
+  }
+  syncFilter(vp);
+}
+
+document.getElementById("image-filter").addEventListener("change", event => {
+  const kind = Number(event.target.value);
+  chooseFilter(kind ? kind * 256 + Number(document.getElementById("filter-strength").value) : 0);
+});
+document.getElementById("filter-strength").addEventListener("change", event => {
+  const kind = Number(document.getElementById("image-filter").value);
+  if (kind) chooseFilter(kind * 256 + Number(event.target.value));
+});
+
 // A choice is a trial. The select keeps the committed mode until a
 // successful current draw commits the trial's mode and pixels together;
 // every refusal keeps the committed mode, the old pixels and a named
 // sentence. The same mode repeats still validate: the request runs, and an
 // unchanged state idles through the cache.
 function chooseInterpolation(vp, mode) {
+  const filtering = remoteOwns(vp) ? remoteOwnerAt(vp)?.displayFilter || remoteOwnerAt(vp)?.paintedFilter
+    : vp.displayFilter || vp.grey?.filterCode;
+  if (mode === 1 && filtering) {
+    refuseInterpolation(vp, "Turn off the image filter before choosing Linear."); return;
+  }
   if (remoteOwns(vp)) { remoteChooseInterpolation(vp, mode); return; }
   const image = currentImage(vp);
   if (mode === 1 && (segEditRevision(image, vp) || (acquiredSeg && acquiredSegRevision(image, vp)))) {
@@ -9779,6 +9930,7 @@ function adoptGrey(vp, grey, image, key) {
   // F-205's first-paint hold, so the two F-204 repaints that skip the hold,
   // `paintOneToOne` and the backing restore in layoutViewport, only ever
   // redraw the frame already on screen.
+  const filterChanged = Boolean(vp.grey?.filterCode) !== Boolean(grey.filterCode);
   vp.grey = grey;
   vp.shownWindow = { center: grey.center, width: grey.widthText, fn: grey.fn || "LINEAR", auto: grey.auto };
   vp.shownFacts = grey.facts;
@@ -9804,6 +9956,8 @@ function adoptGrey(vp, grey, image, key) {
     vp.interpTrial = null;
   }
   updateInterpControl(vp);
+  if (vp.displayFilter || grey.filterCode !== undefined) syncFilter(vp);
+  if (filterChanged) syncSegEditor();
   // Review pass 6, D2 and D1. The key the accepted paint showed is the key
   // the request was built under, stored with the request at the send and
   // recorded here, never one rebuilt from the viewport when the reply
@@ -9896,6 +10050,7 @@ function cacheKey(image, view, override, display) {
   return fileSerial(image.file) + "\0" + image.frame + "\0" + win + "\0" + (view.invert ? "1" : "0")
     + "\0" + (showPresentationMask ? "1" : "0")
     + "\0" + (derived ? derived[0] + "@" + derived[1] + "x" + derived[2] : "")
+    + (view.displayFilter && !image.info.colour ? "\0filter:" + view.displayFilter : "")
     + (edit ? "\0edit:" + edit : revision ? "\0seg:" + revision : "");
 }
 
@@ -10510,6 +10665,8 @@ async function requestGrey(image, options) {
   const choice = requestWindowChoice(window);
   const chosen = window === view && options && options.window ? options.window
     : choice && choice.override ? choice.override : null;
+  const filterCode = image.info.colour ? 0 : (view.displayFilter || 0);
+  const filterHeader = filterCode ? ["", "denoise", "smooth", "sharpen", "gradient"][filterCode >> 8] + ":" + filterCode % 256 : null;
   const headers = { "X-Ocelli-Frame": String(image.frame) };
   const revision = acquiredSeg && acquiredSegRevision(image, view);
   const edit = segEditRevision(image, view);
@@ -10517,6 +10674,7 @@ async function requestGrey(image, options) {
     headers["X-Ocelli-Page"] = PAGE_TOKEN;
     headers[edit ? "X-Ocelli-Seg-Edit" : "X-Ocelli-Acquired-Seg"] = edit || revision;
   }
+  if (filterHeader) headers["X-Ocelli-Filter"] = filterHeader;
   if (window.invert) headers["X-Ocelli-Invert"] = "1";
   // F-247. Absence or `1` draws the mask, `0` hides it.
   if (!showPresentationMask) headers["X-Ocelli-Overlays"] = "0";
@@ -10600,6 +10758,9 @@ async function requestGrey(image, options) {
         : await response.text();
       throw new Error(message || "the frame could not be shown");
     }
+    if ((response.headers.get("X-Ocelli-Filter") || null) !== filterHeader) {
+      throw new Error("The preview did not confirm the selected filter.");
+    }
     const width = Number(response.headers.get("X-Ocelli-Width"));
     const height = Number(response.headers.get("X-Ocelli-Height"));
     // F-246. A display reply names the drawn target in Width/Height and the
@@ -10636,6 +10797,7 @@ async function requestGrey(image, options) {
       // F-246. The requested mode and the source extent, null on a
       // source-size reply. adoptGrey commits a display reply's mode and
       // keeps the source extent in the viewport's image dimensions.
+      filterCode,
       interpMode: display ? display[0] : null,
       sourceWidth: display ? sourceWidth : null,
       sourceHeight: display ? sourceHeight : null,
@@ -11697,9 +11859,10 @@ function paintOverlays(vp) {
     // and never carries a mask byte. A remote waveform declares no image
     // frame, so its corner stays empty. The local branch below rewrites
     // this corner on the return to local.
-    if (remoteOwns(vp) && !vp.signalDisplayed) {
+    if (remoteOwns(vp) && remoteOwnerAt(vp)?.sourceKind === 0) {
       corners.br.hidden = false;
-      assignText(corners.br, remotePresentationNotice(vp));
+      const code = remoteOwnerAt(vp)?.paintedFilter;
+      assignText(corners.br, [remotePresentationNotice(vp), code ? filterLabel(code) : ""].filter(Boolean).join("\n"));
     } else {
       assignText(corners.br, "");
     }
@@ -11790,6 +11953,7 @@ function paintOverlays(vp) {
   const warning = iccWarning(info);
   if (warning) windowLine += "\n" + warning;
   if (info.colour && vp.paletteFallback) windowLine += "\nThis palette was read as 8-bit because all its entries fit in 8 bits.";
+  if (vp.grey?.filterCode) windowLine += "\n" + filterLabel(vp.grey.filterCode);
   // F-247. The drawn frame's mask notice. The shutter presentation value is
   // absent, C.7.6.11's undefined case, or the reader refused the frame's
   // overlay attributes. It never appears when nothing is wrong.
@@ -12507,6 +12671,7 @@ async function chooseWindow(vp, next, options = {}) {
     // trial view without it derives a NaN extent and a null display
     // request, and the trial would validate a source-size request while the
     // commit draws the display one.
+    displayFilter: vp.displayFilter,
     interpolation: vp.interpolation, interpTrial: null,
     rotation: vp.rotation,
     dom: vp.dom, tileMode: vp.tileMode, tileBoxW: vp.tileBoxW, tileBoxH: vp.tileBoxH,
@@ -13016,7 +13181,7 @@ async function scheduleLive(vp) {
   try {
     const grey = await requestGrey(image, { view: vp, owner: vp, purpose: "trial", signal: vp.mainAbort.signal, window: win, transport,
       current: () => !remoteOwns(vp) && token === vp.liveToken && Boolean(vp.draftWindow) && image === currentImage(vp) });
-    if (!remoteOwns(vp) && token === vp.liveToken && vp.draftWindow && image === currentImage(vp) &&
+    if (!remoteOwns(vp) && token === vp.liveToken && vp.draftWindow && image === currentImage(vp) && key === cacheKey(image, vp, win) &&
         (!videoImage(image) || filePosts.get(image.file) === transport.file)) {
       const keep = { scale: vp.scale, panX: vp.panX, panY: vp.panY, zoomMode: vp.zoomMode };
       applyGrey(vp, grey, image, key);
@@ -16658,7 +16823,7 @@ function retirePresentation(vp) {
   applied.root.remove();
   applied.canvas.width = 0;
   applied.canvas.height = 0;
-  if (vp.cell === activeCell) syncSegEditor();
+  if (vp.cell === activeCell) { syncSegEditor(); syncFilter(vp); }
   return true;
 }
 
@@ -16816,6 +16981,10 @@ async function loadSelectedDocuments(files) {
     const image = request.image;
     const file = files[0];
     if (!image.info.monochrome) { status.textContent = "Select a settled local grayscale image."; return; }
+    if (vp.displayFilter || vp.grey?.filterCode) {
+      status.textContent = "Turn off filtering before applying a presentation state.";
+      return;
+    }
     if (!file.size || file.size > GSPS_BYTES_CAP || image.file.size + file.size + 12 > 1024 * 1024 * 1024) {
       status.textContent = "The presentation state or source exceeds the viewer limit.";
       return;
@@ -16843,11 +17012,13 @@ async function loadSelectedDocuments(files) {
     const decoded = await readPresentationReply(response, image);
     if (segEditJob?.cell === vp.cell) await segEditJob.settled;
     if (!current()) return;
+    if (vp.displayFilter || vp.grey?.filterCode) return;
     const next = buildPresentation(vp, request, decoded);
     if (!current()) return;
     const previous = vp.presentationState;
     vp.dom.cell.append(next.root);
     vp.presentationState = next;
+    syncFilter(vp);
     cancelSegGesture();
     hideSegCursor(vp);
     syncSegEditor();
@@ -19526,6 +19697,7 @@ function syncActiveOutline() {
 
 function syncControls() {
   const vp = activeViewport();
+  syncFilter(vp);
   if (!vp || vp.mprMode || vp.signalDisplayed || remoteOwns(vp) || !displayedImage(vp)) syncAxisControls(null, null);
   volumeSyncRayCost();
   syncSegEditor();
@@ -22456,6 +22628,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   }
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
+  syncFilter(vp);
   if (vp.cell === activeCell) {
     syncAxisControls(null, null);
     cancelSegGesture();
@@ -22585,7 +22758,7 @@ function volumeLeaveCell(vp) {
   vp.mprStackRotation = null;
   if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
   syncStage(vp);
-  if (vp.cell === activeCell) syncSegEditor();
+  if (vp.cell === activeCell) { syncSegEditor(); syncFilter(vp); }
   if (remote && vp.cell === activeCell) {
     if (vp.remoteDisplayed) remoteSyncViewportChrome(vp);
     else syncControls();

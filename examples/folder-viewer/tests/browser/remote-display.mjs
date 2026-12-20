@@ -4,6 +4,7 @@
 // 0,64,128,255 to the same display bytes. Large quadrant interiors avoid
 // interpolation at boundaries. MONOCHROME1 reverses those bytes once.
 // This script acquires no performance, security or actual trap evidence.
+import { chooseFilterControl, observeFilter } from "./filter-case-receipts.mjs";
 import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -703,7 +704,7 @@ async function handbackWaveformPixels(page, uid, start, bands) {
   try { return await observed.jsonValue(); } finally { await observed.dispose(); }
 }
 
-async function remoteWindowFrames(multiframeContext, origin, receipt) {
+async function remoteWindowFrames(multiframeContext, origin, receipt, filterBinary) {
   await multiframeContext.addInitScript(() => {
     window.__f202DecodeFrames = [];
     const OriginalWorker = window.Worker;
@@ -724,12 +725,47 @@ async function remoteWindowFrames(multiframeContext, origin, receipt) {
   const multiErrors = []; multi.on("pageerror", error => multiErrors.push(error.message));
   await multi.goto(origin); await multi.click("#source-synthetic");
   await multi.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+  if (filterBinary) {
+    await chooseFilterControl(multi, "image-filter", 2);
+    await multi.waitForFunction(() => activeViewport().grey?.filterCode === 612);
+  }
   await multi.click("#source-dicomweb");
   await multi.locator("#remote-list button", { hasText: STUDY }).click();
   await multi.locator("#remote-list button", { hasText: SERIES }).click();
   await multi.locator("#remote-list button", { hasText: C }).click(); await state(multi, FETCHED);
   if (receipt) await receipt.reachDisplay(multi);
   await multi.click("#remote-display");
+  if (filterBinary) {
+    await multi.waitForFunction(() => remoteOwner?.publishedFrame === 0);
+    const frames = [(await pixels(multi)).values];
+    assert.equal(await multi.inputValue("#image-filter"), "0");
+    const recordFilters = await observeFilter(multi, origin, "dicomweb", filterBinary);
+    const capture = async (frame, code) => {
+      await multi.waitForFunction(([frame, code]) => remoteOwner.publishedFrame === frame &&
+        remoteOwner.paintedFilter === code, [frame, code]);
+      frames.push((await pixels(multi)).values);
+    };
+    await chooseFilterControl(multi, "image-filter", 4, true);
+    await capture(0, 1124);
+    await chooseFilterControl(multi, "filter-strength", 50);
+    await capture(0, 1074);
+    assert.deepEqual(await multi.evaluate(() => window.__f202DecodeFrames), [0]);
+    await multi.locator("#scrub").press("End");
+    await capture(1, 1074);
+    await multi.locator("#scrub").blur();
+    await multi.keyboard.press("ArrowLeft");
+    await capture(0, 1074);
+    await chooseFilterControl(multi, "image-filter", 0);
+    await capture(0, 0);
+    assert.deepEqual(await multi.evaluate(() => window.__f202DecodeFrames), [0,1]);
+    await multi.click("#remote-local");
+    await state(multi, IDLE);
+    await multi.waitForFunction(() => activeViewport().grey?.filterCode === 612 && !activeViewport().mainBusy);
+    assert.equal(await multi.inputValue("#image-filter"), "2");
+    assert.deepEqual(multiErrors, []);
+    await recordFilters(frames);
+    return;
+  }
   // C.11.2 LINEAR: ((x-(c-0.5))/399+0.5)*255.
   // Stored1000 -> -24 at c40: 86.917... ->87. Frame1 ->2000
   // at c2000:127.819... ->128. Reusing frame1's window on resident0
@@ -2137,6 +2173,9 @@ async function main() {
     const summary = JSON.stringify({ scope: "actual normal workers and WASM, CPU canvas single and multiframe controls", observations });
     if (receipt) await receipt.finish(windowGestures, upstream.requests, summary);
     await maskReceipt?.finish(upstream.requests);
+    const filterContext = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+    try { await remoteWindowFrames(filterContext, origin, null, binary); }
+    finally { await filterContext.close(); }
     console.log(summary);
   } finally {
     try { if (browser) await browser.close(); }
