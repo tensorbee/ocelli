@@ -707,11 +707,13 @@ fn level_bricks_share_one_cache() -> Result<(), PyramidError> {
     let mut cache = BrickCache::new(4_096);
     let key0 = BrickKey {
         volume: id,
+        time: 0,
         level: 0,
         brick: [0, 0, 0],
     };
     let key1 = BrickKey {
         volume: id,
+        time: 0,
         level: 1,
         brick: [0, 0, 0],
     };

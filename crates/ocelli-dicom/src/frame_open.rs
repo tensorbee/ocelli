@@ -4,6 +4,8 @@
 //! inputs that chain already accepts, plus the padding mask, the lossy and
 //! burned-in flags, the colour selection and the private creators.
 
+use std::collections::BTreeSet;
+
 use dicom_core::value::InMemFragment;
 use dicom_core::{DicomValue, Tag};
 use dicom_object::{
@@ -47,6 +49,7 @@ const FRAME_VOI_LUT: Tag = Tag(0x0028, 0x9132);
 const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0008);
 const DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag(0x7FE0, 0x0009);
+const PER_FRAME_GROUPS: Tag = Tag(0x5200, 0x9230);
 /// Encapsulated Pixel Data Value Total Length, PS3.5 A.4 note 2.
 const TOTAL_LENGTH: Tag = Tag(0x7FE0, 0x0003);
 
@@ -1960,17 +1963,34 @@ fn map_video_stream_error(error: FrameOpenError) -> PreparedVideoError {
 ///
 /// [`FrameOpenError::Metadata`] when a projected element cannot insert.
 pub fn project_metadata(parsed: &ParsedDicom) -> Result<MetadataSet, FrameOpenError> {
-    project_elements(parsed.object().iter())
+    project_elements(parsed.object().iter(), None)
+}
+
+/// Project the top-level and shared metadata plus only the addressed per-frame groups.
+///
+/// The original sequence cardinality and frame indices remain available for
+/// validation. Unselected items are empty and must never be used as evidence.
+///
+/// # Errors
+///
+/// Returns a metadata error when one of the selected elements cannot insert.
+pub fn project_selected_frame_metadata(
+    parsed: &ParsedDicom,
+    frames: impl IntoIterator<Item = u32>,
+) -> Result<MetadataSet, FrameOpenError> {
+    let selected = frames.into_iter().collect::<BTreeSet<_>>();
+    project_elements(parsed.object().iter(), Some(&selected))
 }
 
 fn project_item(
     item: &InMemDicomObject<StandardDataDictionary>,
 ) -> Result<MetadataSet, FrameOpenError> {
-    project_elements(item.iter())
+    project_elements(item.iter(), None)
 }
 
 fn project_elements<'a>(
     elements: impl Iterator<Item = &'a InMemElement<StandardDataDictionary>>,
+    selected: Option<&BTreeSet<u32>>,
 ) -> Result<MetadataSet, FrameOpenError> {
     let mut metadata = MetadataSet::new();
     for element in elements {
@@ -1981,9 +2001,17 @@ fn project_elements<'a>(
         let projected = match element.value() {
             DicomValue::Primitive(value) => MetadataElement::from_primitive(element.vr(), value),
             DicomValue::Sequence(sequence) => {
-                let mut items = Vec::new();
-                for item in sequence.items() {
-                    items.push(project_item(item)?);
+                let mut items = Vec::with_capacity(sequence.items().len());
+                let selection = selected.filter(|_| tag == PER_FRAME_GROUPS);
+                for (frame, item) in sequence.items().iter().enumerate() {
+                    let include = selection.is_none_or(|set| {
+                        u32::try_from(frame).is_ok_and(|index| set.contains(&index))
+                    });
+                    items.push(if include {
+                        project_item(item)?
+                    } else {
+                        MetadataSet::new()
+                    });
                 }
                 MetadataElement::sequence(items)
             }

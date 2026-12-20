@@ -7,7 +7,7 @@
 //! module. Phase 1 uploads every ready brick and does not evict one to a
 //! byte budget.
 
-use ocelli_cache::{AtlasFormat, Brick, BrickKey, BrickSample};
+use ocelli_cache::{AtlasFormat, Brick, BrickSample};
 
 use crate::caps::Tier;
 
@@ -301,43 +301,39 @@ pub(crate) fn create_indirection(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+    let view = indirection_view(&texture);
+    (texture, view)
+}
+
+fn indirection_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
         label: Some("ocelli ray indirection"),
         format: Some(wgpu::TextureFormat::R32Uint),
         dimension: Some(wgpu::TextureViewDimension::D3),
         ..Default::default()
-    });
-    (texture, view)
+    })
 }
 
-/// Write the indirection table: `cell index + 1` for every bound brick, and
-/// zero for every absent brick.
-pub(crate) fn write_indirection(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    extent: [u32; 3],
-    entries: &[(BrickKey, [u32; 3], u32)],
-) {
+/// Reserve the CPU upload table with the same dimensions as its row texture.
+pub(crate) fn indirection_texels(extent: [u32; 3]) -> Vec<u32> {
     let [ex, ey, ez] = extent;
     let count = usize::try_from(ex)
         .ok()
         .and_then(|x| usize::try_from(ey).ok().and_then(|y| x.checked_mul(y)))
         .and_then(|xy| usize::try_from(ez).ok().and_then(|z| xy.checked_mul(z)))
         .unwrap_or(0);
-    let mut texels = vec![0u32; count];
-    for (_, brick, index) in entries {
-        let [x, y, z] = *brick;
-        if x >= ex || y >= ey || z >= ez {
-            continue;
-        }
-        let Some(offset) = indirection_offset(extent, [x, y, z]) else {
-            continue;
-        };
-        if let Some(cell) = texels.get_mut(offset) {
-            *cell = index.saturating_add(1);
-        }
-    }
-    let bytes = bytemuck::cast_slice(&texels);
+    vec![0; count]
+}
+
+/// Write the cleared table, populated with cell index plus one for each bound brick.
+pub(crate) fn write_indirection(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    extent: [u32; 3],
+    texels: &[u32],
+) {
+    let [ex, ey, ez] = extent;
+    let bytes = bytemuck::cast_slice(texels);
     let row = ex.saturating_mul(4);
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -361,9 +357,12 @@ pub(crate) fn write_indirection(
 }
 
 /// The linear texel offset of a brick coordinate, x fastest.
-fn indirection_offset(extent: [u32; 3], brick: [u32; 3]) -> Option<usize> {
-    let [ex, ey, _] = extent;
+pub(crate) fn indirection_offset(extent: [u32; 3], brick: [u32; 3]) -> Option<usize> {
+    let [ex, ey, ez] = extent;
     let [x, y, z] = brick;
+    if x >= ex || y >= ey || z >= ez {
+        return None;
+    }
     let row = usize::try_from(ex).ok()?;
     let height = usize::try_from(ey).ok()?;
     let cell = usize::try_from(y)

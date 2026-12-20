@@ -1349,6 +1349,10 @@
         <input class="mpr-ray-depth" data-ray-depth type="range" min="0" max="1" step="0.01" value="0.5" aria-label="3D depth position">
         <span class="mpr-ray-depth-readout" role="status"></span>
       </label>
+      <label class="mpr-time-field" hidden>Time
+        <input class="mpr-time" type="range" min="0" max="0" step="1" value="0" data-volume-time aria-label="Volume timepoint">
+        <span class="mpr-time-readout" role="status"></span>
+      </label>
       <button class="mpr-ray-reset" type="button" hidden>Reset view</button>
       <span class="mpr-ray-progress" role="status" hidden></span>
       <span class="mpr-ray-lod" role="status" hidden></span>
@@ -2757,6 +2761,7 @@ function blankViewport(cell) {
     // residency this cell's hold names. The dirty flags mark the batched
     // request the next animation frame sends, one per cell per frame.
     mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
+    mprTime: 0, mprTimeCount: 1, mprTimeAttempt: null, mprTimeReady: null,
     mprRayControls: null, mprRayFacts: null, mprCapacityZoom: 0,
     mprConstructPending: null,
     mprFusion: null,
@@ -7254,6 +7259,8 @@ async function readFolder(fileList) {
   // F-215. An SR or Key Object Selection is a document, not a series.
   const documents = found.filter((row) => DOCUMENT_CLASSES.includes((row.info || {}).sopClassUid));
   groupSeries(found.filter((row) => !documents.includes(row) && (row.info || {}).sopClassUid !== GSPS_CLASS));
+  await identifyTimeAxes(seriesList, () => generation === currentGeneration && opened === openIds);
+  if (generation !== currentGeneration || opened !== openIds) return;
   refillCompare();
   const skipText = skipped ? " Skipped " + skipped + " files that are not DICOM Part 10." : "";
   const failText = failed ? " " + failed + " files could not be read." : "";
@@ -7337,6 +7344,39 @@ function groupSeries(found) {
     for (const image of series.images) image.availableIndex = videoImage(image) && !image.video.source ? null : availableIndex++;
   }
   if (masks) showAcquiredSegPicker(masks);
+}
+
+// The local Rust route validates time, geometry and the dense inverse in
+// the exact order groupSeries produced. The page passes plane tokens unread.
+async function identifyTimeAxes(series, stillOpen) {
+  for (const record of series) {
+    if (!stillOpen()) return;
+    if (!record.images.some(({ info }) => info.temporalPositions || info.temporalError)) continue;
+    const malformed = record.images.find(({ info }) => info.temporalError);
+    if (malformed || record.omitted || record.images.length > FRAME_LIST_CAP) {
+      record.timeError = malformed?.info.temporalError || "temporal-gap";
+      continue;
+    }
+    const descriptors = record.images.map(({ info, frame }) => [
+      info.temporalPositions?.[frame] ?? null,
+      info.temporalCount ?? null,
+      info.frameOfReferenceUid || null,
+      info.planes?.[frame] ?? null,
+    ]);
+    try {
+      const response = await fetch("/time-groups", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(descriptors),
+      });
+      const axis = await response.json();
+      if (!stillOpen() || seriesByKey.get(record.key) !== record) return;
+      if (!response.ok) record.timeError = axis?.reason || "invalid-time-groups";
+      else if (axis && Array.isArray(axis.timeGroups) && axis.inverse?.length === record.images.length) {
+        if (axis.timeGroups.length > 1) record.timeAxis = axis;
+      }
+    } catch {
+      if (stillOpen()) record.timeError = "time-groups-unavailable";
+    }
+  }
 }
 
 function segEditorPresentationReason(vp, historyStep = null) {
@@ -8538,6 +8578,17 @@ function commitLabels(vp) {
   // activation from the record, never from the local series.
   if (remoteOwns(vp) || vp.mprRemote?.shown || vp.signalDisplayed) return;
   if (vp.cell !== activeCell) return;
+  if (vp.mprTimeCount > 1 && mprCell(vp)) {
+    const drawn = vp.mprShownSnap;
+    const extent = drawn ? volumeAxisExtent(drawn.mode, vp.mprExtents) : 0;
+    const index = extent ? drawn.index : 0;
+    scrubber.disabled = !extent || extent <= 1 || volumeBetweenOwns(vp);
+    scrubber.max = String(extent ? extent - 1 : 0);
+    scrubber.value = String(index);
+    counter.textContent = extent ? `Slice ${index + 1} / ${extent}` : "";
+    syncCineLine();
+    return;
+  }
   const image = displayedImage(vp);
   const series = image ? seriesByKey.get(image.seriesKey) : seriesOf(vp);
   if (!series) return;
@@ -9018,7 +9069,15 @@ async function showIndex(vp, next, replaceRaySource = false) {
     const replaced = replaceRaySource || (Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey);
     if (!replaced && volumeBetweenOwns(vp)) return false;
     const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
-    if (vp.mprMode === "acquired") {
+    if (vp.mprMode === "acquired" && mprSeries.timeAxis && !replaced) {
+      const extent = mprSeries.timeAxis.timeGroups[vp.mprTime]?.length;
+      if (extent) {
+        const slice = ((next % extent) + extent) % extent;
+        vp.mprIndex = slice;
+        vp.viewIndex = slice;
+        vp.mprPendingStart = false;
+      }
+    } else if (vp.mprMode === "acquired") {
       const mprCount = mprSeries.images.length;
       const mprAt = ((next % mprCount) + mprCount) % mprCount;
       vp.viewIndex = mprAt;
@@ -17152,7 +17211,7 @@ function typingTarget(event) {
   // through the shortcut handler and Home uses the range's native key.
   return type === "text" || type === "search" || type === "number" || node.id === "fps" ||
     Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position") ||
-      node.hasAttribute?.("data-ray-depth"));
+      node.hasAttribute?.("data-ray-depth") || node.hasAttribute?.("data-volume-time"));
 }
 
 function togglePlay() {
@@ -18991,6 +19050,9 @@ function ensureViewport(cell) {
       mprRayDepthField: node.querySelector(".mpr-ray-depth-field"),
       mprRayDepth: node.querySelector("input.mpr-ray-depth"),
       mprRayDepthReadout: node.querySelector(".mpr-ray-depth-readout"),
+      mprTimeField: node.querySelector(".mpr-time-field"),
+      mprTimeInput: node.querySelector(".mpr-time"),
+      mprTimeReadout: node.querySelector(".mpr-time-readout"),
       mprSolidMode: node.querySelector('.mpr-select option[value="solid"]'),
       mprRayProgress: node.querySelector(".mpr-ray-progress"),
       mprRayLod: node.querySelector(".mpr-ray-lod"),
@@ -19042,6 +19104,9 @@ function ensureViewport(cell) {
     });
     vp.dom.mprRayDepth.addEventListener("change", () => {
       volumeSetRayControls(vp, { depth: vp.dom.mprRayDepth.valueAsNumber });
+    });
+    vp.dom.mprTimeInput.addEventListener("change", () => {
+      volumeRequestTime(vp, vp.dom.mprTimeInput.valueAsNumber);
     });
     vp.dom.fusionOverlay.addEventListener("change", () => {
       const value = vp.dom.fusionOverlay.value;
@@ -21000,6 +21065,8 @@ function volumeEntryRefusal(vp) {
   if (vp?.mprRemote?.source || vp?.remoteMprSource) return null;
   if (vp?.remoteDisplayed) return "MPR requires a single-frame DICOMweb image with a held source.";
   if (!vp || !vp.seriesKey) return "Open a series in the cell before entering an MPR mode.";
+  const reason = seriesOf(vp)?.timeError;
+  if (reason) return `The volume timepoints could not be validated (${reason}).`;
   return null;
 }
 
@@ -21254,6 +21321,7 @@ let volumeRaf = 0;
 // The page's numeric series keys, one staged set per key, per spawn.
 const volumeSeriesIds = new Map();
 let volumeNextSeriesId = 1;
+let volumeTimeTail = Promise.resolve();
 // The staged record, S1 and D1: a key is "staging" while its bytes are in
 // flight, so three preset cells over one series post the bytes once, and
 // "resident" once a construct took them. The worker drops a series' staged
@@ -21442,6 +21510,7 @@ function volumeSchedule() {
 function volumeFlush() {
   for (const vp of shownViewports()) {
     if (!mprCell(vp) || !vp.mprResidency || vp.mprSegPending) continue;
+    if (vp.mprTimeReady?.draw) continue;
     if (vp.mprFusion && vp.mprMode !== "ray" && volumeFusionFlush(vp)) continue;
     volumeFlushRayCost(vp);
     if (vp.mprResizeDirty) {
@@ -21626,6 +21695,10 @@ function volumeFusionEnter(vp, overlay, localKey, remote = null) {
   }
   const back = volumeFusionSource(vp);
   const local = localKey === undefined ? null : seriesByKey.get(localKey);
+  if (back?.localRecord?.timeAxis || local?.timeAxis || overlay?.mprTimeCount > 1) {
+    volumeRefuseSentence({ name: "temporal-fusion-unsupported" });
+    return;
+  }
   const front = local ? {
     record: local, key: localKey, identity: local.images[0]?.info, series: 0, residencyId: 0, claim: null,
   } : remote ? {
@@ -22089,6 +22162,11 @@ function volumeSetMode(vp, mode, remoteSource) {
   if (!vp || !vp.dom) return;
   if (mode === "solid") return;
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
+  if (vp.mprTimeReady?.draw) {
+    vp.mprTimeReady.modeChange = mode === vp.mprMode ? null : { mode, remoteSource };
+    syncVolumeBar(vp);
+    return;
+  }
   if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
@@ -22147,7 +22225,9 @@ function volumeSetMode(vp, mode, remoteSource) {
     // The entry still index, D8's ruling: a named plane starts at the
     // centre of its own axis, the acquired plane at the slice holding the
     // image the cell left the stack with.
-    if (mode === "acquired") {
+    if (vp.mprTimeCount > 1 && (mode === "acquired" || mode === "axial")) {
+      volumeStartIndex(vp);
+    } else if (mode === "acquired") {
       vp.viewIndex = Number.isInteger(vp.mprStackIndex) ? vp.mprStackIndex : vp.viewIndex;
       const staged = vp.mprRemote
         ? vp.mprRemote.cohort?.selectedIndex ?? null
@@ -22263,6 +22343,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  if (vp.mprTimeAttempt) volumeCancelTime(vp);
   const leavingRay = vp.mprMode === "ray";
   if (vp.pendingCapture?.volume) retireCapture(vp);
   volumeFusionSourceLeaving(vp);
@@ -22296,6 +22377,8 @@ function volumeLeaveCell(vp) {
   vp.mprBetween = null;
   vp.mprGeneration += 1;
   vp.mprResidency = 0;
+  vp.mprTime = 0;
+  vp.mprTimeCount = 1;
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   vp.mprFacts = null;
   // F-252. The plane's stamp dies with the mode, and the layer is cleared:
@@ -22330,7 +22413,7 @@ function volumeLeaveCell(vp) {
   // A named plane's still index lived in viewIndex, D8: the stack image
   // the cell left with comes back, so the stack view and the series'
   // remembered position are the reader's own.
-  if ((named || remote) && Number.isInteger(vp.mprStackIndex) && vp.mprStackIndex >= 0) {
+  if ((named || remote || seriesOf(vp)?.timeAxis) && Number.isInteger(vp.mprStackIndex) && vp.mprStackIndex >= 0) {
     vp.viewIndex = vp.mprStackIndex;
     const series = remote ? null : seriesOf(vp);
     if (series) positions.set(series.key, vp.viewIndex);
@@ -22363,6 +22446,7 @@ function volumePrepareCell(vp) {
   if (refusal) { volumeSentence(refusal); return; }
   volumeFusionSourceLeaving(vp);
   if (!volumeEnsure()) return;
+  if (vp.mprTimeAttempt) volumeCancelTime(vp);
   // D8's ruling: the trap's fault text clears once a prepare starts, so a
   // cell whose plane is drawn again never keeps the dead cell's sentence
   // over the live plane.
@@ -22607,6 +22691,11 @@ function volumeStageSeries(vp, generation) {
     volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
     return;
   }
+  if (series.timeAxis) {
+    const time = series.timeAxis.inverse[vp.mprStackIndex]?.[0] ?? 0;
+    volumeRequestTime(vp, time);
+    return;
+  }
   const state = volumeStagedKeys.get(key);
   if (state && state !== "resident") {
     volumeStageWaiters.get(key).push({ vp, generation });
@@ -22681,6 +22770,185 @@ function volumeStageSeries(vp, generation) {
   }
 }
 
+function volumeTimeFields(vp) {
+  if (vp.mprTimeReady) return { time: vp.mprTimeReady.time };
+  return vp.mprTimeCount > 1 ? { time: vp.mprTime } : {};
+}
+
+function volumeSyncTime(vp) {
+  const { mprTimeField: field, mprTimeInput: input, mprTimeReadout: readout } = vp.dom;
+  const shown = mprCell(vp) && vp.mprTimeCount > 1;
+  if (field.hidden === shown) field.hidden = !shown;
+  if (!shown) return;
+  const max = String(vp.mprTimeCount - 1);
+  if (input.max !== max) input.max = max;
+  const value = String(vp.mprTime);
+  if (input.value !== value) input.value = value;
+  const pending = Boolean(vp.mprTimeAttempt);
+  if (input.disabled !== pending) input.disabled = pending;
+  const message = `${vp.mprTime + 1} of ${vp.mprTimeCount}`;
+  if (readout.textContent !== message) readout.textContent = message;
+}
+
+function volumeCancelTime(vp) {
+  const attempt = vp.mprTimeAttempt;
+  if (!attempt) return;
+  vp.mprTimeAttempt = null;
+  vp.mprTimeReady = null;
+  volumeDiscardTime(vp, attempt);
+}
+
+function volumeDiscardTime(vp, attempt) {
+  if (attempt.worker === volumeWorker) {
+    volumeSend({ kind: "time-cancel", id: volumeNextId++, viewport: vp.cell,
+      generation: attempt.generation, series: attempt.seriesId, time: attempt.time,
+      attempt: attempt.id }, null, null);
+  }
+}
+
+function volumeRequestTime(vp, time) {
+  const series = seriesOf(vp);
+  const group = series?.timeAxis?.timeGroups?.[time];
+  if (!mprCell(vp) || !group?.length || vp.mprTimeAttempt || (vp.mprResidency && time === vp.mprTime)) return;
+  const attempt = {
+    series, group, time, times: series.timeAxis.timeGroups.length, id: volumeNextId++,
+    generation: vp.mprGeneration, worker: volumeWorker, seriesId: volumeViewportSeries(vp),
+  };
+  vp.mprTimeAttempt = attempt;
+  volumeClearRayCost(vp);
+  volumeSyncTime(vp);
+  volumeTimeTail = volumeTimeTail.then(() => volumeLoadTime(vp, attempt)).catch(() => {
+    if (vp.mprTimeAttempt !== attempt) return;
+    volumeCancelTime(vp);
+    volumeSyncTime(vp);
+    if (!vp.mprResidency) volumeLeaveCell(vp);
+    volumeSentence("The timepoint could not be loaded.");
+  });
+}
+
+async function volumeLoadTime(vp, attempt) {
+  const { generation, series, time, times, worker } = attempt;
+  const current = () => volumeWorker === worker && vp.mprGeneration === generation &&
+    vp.mprTimeAttempt === attempt && seriesOf(vp) === series && mprCell(vp);
+  const reply = await volumeAssembleTime(vp, attempt, current);
+  if (!current()) { volumeDiscardTime(vp, attempt); return; }
+  if (reply?.ok !== true || reply.time !== time || reply.times !== times ||
+      !Number.isSafeInteger(reply.residencyId) || reply.residencyId <= 0) {
+    volumeCancelTime(vp);
+    volumeSyncTime(vp);
+    if (!vp.mprResidency) volumeLeaveCell(vp);
+    volumeRefuseSentence(reply);
+    return;
+  }
+  vp.mprTimeReady = { time, times, residencyId: reply.residencyId };
+  if (!vp.mprResidency) {
+    vp.mprResidency = reply.residencyId;
+    vp.mprExtents = reply.extents;
+    vp.mprSeriesKey = vp.seriesKey;
+    vp.mprEntryWindow = null;
+    if (vp.mprPendingStart) volumeStartIndex(vp);
+  }
+  vp.mprPlaneDirty = true;
+  volumeSchedule();
+}
+
+async function volumeAssembleTime(vp, attempt, current) {
+  const { generation, series, seriesId, time, times, group, preload, id } = attempt;
+  const post = (kind, facts = {}, transfer = null) => new Promise((resolve) => {
+    if (!current() || !volumeSend({ kind, id: volumeNextId++, viewport: vp.cell, generation,
+      series: seriesId, time, times, attempt: id, ...facts }, transfer, resolve)) resolve(null);
+  });
+  // A file can contain several of the selected frames. Transfer its body
+  // once, with separate file-frame and in-time stack positions.
+  const construct = preload ? { preload: true } : {};
+  let reply = await post("time-construct", construct);
+  if (!current()) return;
+  if (reply?.name === "not-staged") {
+    const sources = new Map();
+    for (const [slice, displayIndex] of group.entries()) {
+      const image = series.images[displayIndex];
+      if (!image?.file) throw new Error("missing timepoint source");
+      if (!sources.has(image.file)) sources.set(image.file, { source: displayIndex, frames: [] });
+      sources.get(image.file).frames.push(image.frame, slice);
+    }
+    for (const [file, source] of sources) {
+      const buffer = await file.arrayBuffer();
+      if (!current()) return;
+      reply = await post("time-stage", { source: source.source, frames: Uint32Array.from(source.frames), buffer }, [buffer]);
+      if (!current() || !reply?.ok) break;
+    }
+    if (!current()) return;
+    if (reply?.ok) reply = await post("time-construct", construct);
+  }
+  return reply;
+}
+
+function volumeWarmTime(vp, time) {
+  const series = seriesOf(vp);
+  const group = series?.timeAxis?.timeGroups?.[time];
+  if (!group?.length) return;
+  const pivot = vp.mprTime;
+  const attempt = {
+    series, group, time, times: series.timeAxis.timeGroups.length, preload: true, id: volumeNextId++,
+    generation: vp.mprGeneration, worker: volumeWorker, seriesId: volumeViewportSeries(vp),
+  };
+  const sameCell = () => volumeWorker === attempt.worker && vp.mprGeneration === attempt.generation &&
+    seriesOf(vp) === series && mprCell(vp);
+  const current = () => sameCell() && vp.mprTime === pivot && !vp.mprTimeAttempt;
+  volumeTimeTail = volumeTimeTail.then(async () => {
+    if (!current()) return;
+    try {
+      await volumeAssembleTime(vp, attempt, current);
+    } finally {
+      volumeDiscardTime(vp, attempt);
+    }
+  }).catch(() => {});
+}
+
+function volumeAcceptTime(vp, time, reply, kind, retry = false) {
+  const candidate = vp.mprTimeReady;
+  if (!candidate || time !== candidate.time) return reply;
+  candidate.draw = 0;
+  if (vp.mprPlaneDirty || vp.mprWindowDirty || vp.mprResizeDirty || vp.mprMaxDirty || vp.mprProbeDirty) {
+    volumeSchedule();
+  }
+  if (retry) return reply;
+  if (candidate.modeChange) {
+    const { mode, remoteSource } = candidate.modeChange;
+    const generation = vp.mprGeneration;
+    queueMicrotask(() => {
+      if (generation === vp.mprGeneration && mprCell(vp)) volumeSetMode(vp, mode, remoteSource);
+    });
+  }
+  if (reply?.ok !== true || reply.kind !== kind || reply.time !== candidate.time || reply.times !== candidate.times ||
+      reply.residencyId !== candidate.residencyId) {
+    volumeCancelTime(vp);
+    volumeSyncTime(vp);
+    return reply?.ok ? { ok: false, name: "wrong-residency" } : reply;
+  }
+  const axis = seriesOf(vp)?.timeAxis;
+  const slice = axis?.inverse[vp.mprStackIndex]?.[1];
+  vp.mprResidency = candidate.residencyId;
+  const direction = candidate.time < vp.mprTime ? -1 : 1;
+  vp.mprTime = candidate.time;
+  vp.mprTimeCount = candidate.times;
+  volumeRememberTimeSlice(vp, slice);
+  vp.mprTimeReady = null;
+  vp.mprTimeAttempt = null;
+  vp.mprRayAppearanceFlight = null;
+  volumeSyncTime(vp);
+  volumeWarmTime(vp, candidate.time + direction);
+  return reply;
+}
+
+function volumeRememberTimeSlice(vp, slice) {
+  const series = seriesOf(vp);
+  const stackIndex = series?.timeAxis?.timeGroups[vp.mprTime]?.[slice];
+  if (!Number.isInteger(stackIndex)) return;
+  vp.mprStackIndex = stackIndex;
+  positions.set(series.key, stackIndex);
+}
+
 // The entry still index, the ruling on D8: a named plane starts at the
 // centre of its own axis, floor(extent / 2), and the acquired plane at
 // the slice holding the cell's current image, found through the staged
@@ -22689,19 +22957,21 @@ function volumeStageSeries(vp, generation) {
 function volumeStartIndex(vp) {
   vp.mprPendingStart = false;
   if (vp.mprMode === "acquired") {
+    const stackIndex = Number.isInteger(vp.mprStackIndex) ? vp.mprStackIndex : vp.viewIndex;
+    const series = vp.mprRemote ? null : seriesOf(vp);
     const staged = vp.mprRemote
       ? vp.mprRemote.cohort?.selectedIndex ?? null
-      : volumeStagedPosition(seriesOf(vp), vp.mprStackIndex);
+      : series?.timeAxis?.inverse[stackIndex]?.[1] ?? volumeStagedPosition(series, stackIndex);
     if (staged === null) return;
     vp.mprIndex = staged;
-    vp.viewIndex = vp.mprRemote ? staged : vp.mprStackIndex;
-    const series = vp.mprRemote ? null : seriesOf(vp);
-    if (series) positions.set(series.key, vp.viewIndex);
+    vp.viewIndex = vp.mprRemote || series?.timeAxis ? staged : stackIndex;
+    if (series) positions.set(series.key, stackIndex);
     return;
   }
   const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
   if (!extent) return;
-  vp.mprIndex = Math.floor(extent / 2);
+  const temporalSlice = vp.mprMode === "axial" ? seriesOf(vp)?.timeAxis?.inverse[vp.mprStackIndex]?.[1] : undefined;
+  vp.mprIndex = temporalSlice ?? Math.floor(extent / 2);
   vp.viewIndex = vp.mprIndex;
 }
 
@@ -22900,6 +23170,7 @@ function volumeRayAppearanceShown(vp) {
 
 function volumeRayCostSettled(vp) {
   return volumeRayAppearanceShown(vp) && vp.mprRaySettledSeq === vp.mprSendSeq &&
+    !vp.mprTimeAttempt &&
     vp.mprCaptureSent === vp.mprCaptureReplied &&
     !vp.mprPlaneDirty && !vp.mprResizeDirty && !vp.mprWindowDirty && !vp.mprMaxDirty &&
     !vp.mprRayAppearanceFlight &&
@@ -22911,6 +23182,7 @@ function volumeRayCostCurrent(proposal, vp) {
   return proposal.vp === vp && vp.mprMode === "ray" && proposal.worker === volumeWorker &&
     proposal.generation === vp.mprGeneration && proposal.residencyId === vp.mprResidency &&
     proposal.snapshot === vp.mprShownSnap && proposal.appearance === vp.mprRayAppearance &&
+    proposal.time === vp.mprTime &&
     proposal.width === vp.mprSentWidth && proposal.height === vp.mprSentHeight &&
     proposal.dpr === vp.mprSentDpr;
 }
@@ -22953,6 +23225,7 @@ function volumePreviewRayCost() {
     vp, worker: volumeWorker, generation: vp.mprGeneration, residencyId: vp.mprResidency,
     snapshot: vp.mprShownSnap, appearance: vp.mprRayAppearance,
     width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+    time: vp.mprTime,
     controls: { ...vp.mprShownSnap.controls, zoom: rayCostZoom.valueAsNumber },
     summary: "Estimating chunk cost…", waiting: true,
   };
@@ -22961,6 +23234,7 @@ function volumePreviewRayCost() {
   const sent = volumeSend({
     kind: "ray-cost", id, sequence: id, viewport: vp.cell, series: volumeViewportSeries(vp),
     generation: proposal.generation, residencyId: proposal.residencyId, ...proposal.controls,
+    ...(vp.mprTimeCount > 1 && { time: proposal.time }),
   }, null, (reply) => {
     if (rayCostProposal !== proposal) return;
     if (!volumeRayCostCurrent(proposal, activeViewport()) || !volumeRayCostSettled(vp)) {
@@ -22970,7 +23244,7 @@ function volumePreviewRayCost() {
     proposal.waiting = false;
     if (reply?.ok === true && reply.kind === "rayCost" && reply.id === id &&
         reply.sequence === id && reply.viewport === vp.cell && reply.generation === proposal.generation &&
-        reply.residencyId === proposal.residencyId) {
+        reply.residencyId === proposal.residencyId && (vp.mprTimeCount <= 1 || reply.time === proposal.time)) {
       proposal.facts = reply;
       proposal.summary = `Level ${reply.level}, ${reply.visible} of ${reply.total} bricks. ` +
         `Estimated footprint ${reply.estimatedBytes} bytes: ${reply.cellBytes} bytes for padded cells, ` +
@@ -23026,7 +23300,7 @@ rayCostPanel.addEventListener("keydown", (event) => {
 });
 
 function volumeSendRayAppearance(vp, change, after) {
-  if (!volumeWorker || !volumeRayAppearanceShown(vp) || vp.mprRayAppearanceFlight) return false;
+  if (!volumeWorker || !volumeRayAppearanceShown(vp) || vp.mprRayAppearanceFlight || vp.mprTimeAttempt) return false;
   const flight = {
     worker: volumeWorker, generation: vp.mprGeneration, residencyId: vp.mprResidency,
     seriesKey: vp.mprSeriesKey, viewport: vp.cell, id: volumeNextId++,
@@ -23180,15 +23454,18 @@ function volumeRayAppearanceAction(vp, target) {
 }
 
 function volumeSendRay(vp, proposal = null) {
+  if (vp.mprTimeReady?.draw) { vp.mprPlaneDirty = true; return; }
   const generation = vp.mprGeneration;
   const seq = ++vp.mprSendSeq;
+  if (vp.mprTimeReady) vp.mprTimeReady.draw = seq;
   const controls = vp.mprRayControls || volumeRayFit();
+  const time = vp.mprTimeReady || vp.mprTimeCount > 1 ? volumeTimeFields(vp) : {};
   if (proposal) proposal.seq = seq;
   else if (rayCostProposal?.vp === vp) volumeClearRayCost(vp);
   volumeSend({
     kind: "ray", id: volumeNextId++, generation, viewport: vp.cell,
-    series: volumeViewportSeries(vp), ...controls,
-  }, null, (reply) => volumeRayReply(vp, generation, seq, reply, controls));
+    series: volumeViewportSeries(vp), ...controls, ...time,
+  }, null, (reply) => volumeRayReply(vp, generation, seq, reply, controls, time.time));
 }
 
 // F-120. A first 3D entry whose view reaches more bricks of the selected
@@ -23197,8 +23474,12 @@ function volumeSendRay(vp, proposal = null) {
 // draw.
 const VOLUME_RAY_CAPACITY_ZOOM = 8;
 
-function volumeRayReply(vp, generation, seq, reply, controls) {
-  if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
+function volumeRayReply(vp, generation, seq, reply, controls, time) {
+  if (generation !== vp.mprGeneration) return;
+  const retryEntry = reply?.name === "ray-capacity" && vp.mprShownSnap?.mode !== "ray" &&
+    (vp.mprMode !== "ray" || (vp.mprRayControls?.zoom ?? 1) < VOLUME_RAY_CAPACITY_ZOOM);
+  if (vp.mprTimeReady?.draw && vp.mprTimeReady.draw === seq) reply = volumeAcceptTime(vp, time, reply, "rayFacts", retryEntry);
+  if (vp.mprMode !== "ray" || seq !== vp.mprSendSeq) return;
   vp.mprRaySettledSeq = seq;
   const proposed = rayCostProposal?.vp === vp && rayCostProposal.seq === seq ? rayCostProposal : null;
   const capacityZoom = vp.mprCapacityZoom || 0;
@@ -23244,6 +23525,7 @@ function volumeRayReply(vp, generation, seq, reply, controls) {
   const newGeneration = vp.mprRayFacts?.generation !== generation;
   vp.mprRayFacts = reply;
   vp.mprShownSnap = { mode: "ray", ray: reply, controls, rotation: 0 };
+  if (vp.mprTimeCount > 1) commitLabels(vp);
   vp.mprShownStamp = null;
   vp.mprFacts = null;
   vp.mprDrawnStamp = null;
@@ -23300,6 +23582,7 @@ function volumeSendSolid(vp, kind, fields) {
 }
 
 function volumeSendPlane(vp) {
+  if (vp.mprTimeReady?.draw) { vp.mprPlaneDirty = true; return; }
   if (vp.mprMode === "ray") { volumeSendRay(vp); return; }
   if (vp.mprMode === "solid") {
     const { azimuthDeg, elevationDeg, panXmm, panYmm, zoom } = vp.mprRayControls || volumeRayFit();
@@ -23308,7 +23591,7 @@ function volumeSendPlane(vp) {
   }
   const fields = volumePlaneFields(vp);
   if (!fields) return;
-  if (fields.mode === 5 && vp.mprShownSnap?.acquired?.spatialIndex === fields.index &&
+  if (!vp.mprTimeReady && fields.mode === 5 && vp.mprShownSnap?.acquired?.spatialIndex === fields.index &&
       vp.mprShownSnap.seq === vp.mprSendSeq) return;
   const generation = vp.mprGeneration;
   // F-253. The selection between the plane and the slab rides the same
@@ -23324,12 +23607,15 @@ function volumeSendPlane(vp) {
   // image the cell named, which an acquired snapshot restores, D1 and D2
   // of slice 5 review pass 5.
   vp.mprSendSeq += 1;
+  if (vp.mprTimeReady) vp.mprTimeReady.draw = vp.mprSendSeq;
+  const time = vp.mprTimeReady || vp.mprTimeCount > 1 ? volumeTimeFields(vp) : {};
   if (volumeSlabSelection(vp.mprThicknessMm) === "slab") {
     const drawn = {
       mode: vp.mprMode, index: fields.index,
       seq: vp.mprSendSeq, viewIndex: vp.viewIndex,
       horizontal: fields.horizontal, vertical: fields.vertical,
       thickness: vp.mprThicknessMm, blend: vp.mprBlend, slab: true,
+      ...time,
     };
     volumeSend({
       kind: "slab", id: volumeNextId++, generation,
@@ -23337,6 +23623,7 @@ function volumeSendPlane(vp) {
       mode: fields.mode, index: fields.index,
       horizontal: fields.horizontal, vertical: fields.vertical,
       thicknessMm: drawn.thickness, blend: drawn.blend,
+      ...time,
     }, null, (reply) => volumeSlabReply(vp, generation, drawn, reply));
     return;
   }
@@ -23352,12 +23639,14 @@ function volumeSendPlane(vp) {
     seq: vp.mprSendSeq, viewIndex: vp.viewIndex,
     horizontal: fields.horizontal, vertical: fields.vertical,
     thickness: 0, blend: vp.mprBlend, slab: false,
+    ...time,
   };
   volumeSend({
     kind: "plane", id: volumeNextId++, generation,
     series: volumeViewportSeries(vp), viewport: vp.cell,
     mode: fields.mode, index: fields.index,
     horizontal: fields.horizontal, vertical: fields.vertical,
+    ...time,
   }, null, (reply) => volumePlaneReply(vp, generation, drawn, reply));
 }
 
@@ -23373,6 +23662,7 @@ function volumeSendPlane(vp) {
 // record.
 function volumeSlabReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (vp.mprTimeReady?.draw && vp.mprTimeReady.draw === drawn.seq) reply = volumeAcceptTime(vp, drawn.time, reply, "slabFacts");
   if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     if (vp.mprRemote && !vp.mprRemote.shown) {
@@ -23420,6 +23710,10 @@ function volumeSlabReply(vp, generation, drawn, reply) {
   // the lead ruling after slice 5 review pass 4, and the turn the reader
   // shows the picture at, D1 of slice 5 review pass 6.
   vp.mprShownSnap = { ...drawn, facts: vp.mprFacts, rotation: vp.rotation };
+  if (vp.mprTimeCount > 1) {
+    if (drawn.mode === "acquired" || drawn.mode === "axial") volumeRememberTimeSlice(vp, drawn.index);
+    commitLabels(vp);
+  }
   vp.mprRayFacts = null;
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
@@ -23445,6 +23739,7 @@ function volumeSlabReply(vp, generation, drawn, reply) {
 // again.
 function volumePlaneReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (vp.mprTimeReady?.draw && vp.mprTimeReady.draw === drawn.seq) reply = volumeAcceptTime(vp, drawn.time, reply, "facts");
   if (vp.mprMode === "ray" || vp.mprMode === "solid") return;
   const fractional = Number.isFinite(drawn.spatialIndex);
   const acquired = fractional ? reply?.acquired : null;
@@ -23507,6 +23802,10 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   // D1 of slice 5 review pass 6.
   const betweenWasDrawn = Boolean(vp.mprShownSnap?.acquired);
   vp.mprShownSnap = { ...drawn, ...(acquired && { acquired }), facts: vp.mprFacts, rotation: vp.rotation };
+  if (vp.mprTimeCount > 1) {
+    if (drawn.mode === "acquired" || drawn.mode === "axial") volumeRememberTimeSlice(vp, drawn.index);
+    commitLabels(vp);
+  }
   vp.mprRayFacts = null;
   if (updateRemoteOverlay || (remoteStagedMeta && vp.cell === activeCell && acquired)) {
     syncRemoteSegmentationActions();
@@ -23719,6 +24018,7 @@ function syncVolumeBar(vp) {
   if (dom.mprRayDepthField) dom.mprRayDepthField.hidden = !ray;
   if (dom.mprRayDepthReadout) dom.mprRayDepthReadout.hidden = !ray;
   if (ray) volumeSyncDepthControl(vp);
+  if (dom.mprTimeField) volumeSyncTime(vp);
   if (dom.mprRayAppearance) {
     const hidden = !volumeRayAppearanceShown(vp);
     if (dom.mprRayAppearance.hidden !== hidden) dom.mprRayAppearance.hidden = hidden;
@@ -23819,6 +24119,7 @@ function volumeEnsure() {
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumePending.clear();
+  volumeTimeTail = Promise.resolve();
   let worker;
   try {
     worker = new Worker("/volume-worker.js", { type: "module" });
@@ -23856,6 +24157,7 @@ function volumeTrap() {
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   }
   volumePending.clear();
+  volumeTimeTail = Promise.resolve();
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumeSeriesIds.clear();
@@ -23884,6 +24186,8 @@ function volumeTrap() {
       }
     }
     vp.mprResidency = 0;
+    vp.mprTimeAttempt = null;
+    vp.mprTimeReady = null;
     vp.mprConstructPending = null;
     vp.mprFacts = null;
     if (vp.mprRayFacts) {
@@ -23972,6 +24276,14 @@ function volumeRayLodChip(facts) {
 
 function volumeRefuseSentence(reply, held = false) {
   const name = reply && reply.name ? reply.name : "";
+  if (name === "temporal-residency-exceeded") {
+    volumeSentence("The volume memory budget could not admit the requested timepoint.");
+    return;
+  }
+  if (name === "temporal-fusion-unsupported") {
+    volumeSentence("Fusion requires both series to have a single timepoint.");
+    return;
+  }
   if (name === "ray-capacity" && reply.lod?.state === "available") {
     const outcome = held
       ? `More level ${reply.lod.level} bricks are in view than the GPU can bind, so the previous 3D view stays.`
@@ -24008,6 +24320,7 @@ function volumeDispose() {
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   }
   volumePending.clear();
+  volumeTimeTail = Promise.resolve();
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumeSeriesIds.clear();

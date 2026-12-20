@@ -79,13 +79,15 @@ impl BrickWidth {
     }
 }
 
-/// One brick of one volume at one level of detail.
+/// One brick of one volume, timepoint and level of detail.
 ///
 /// The ordering is the `BTreeMap` ordering [`Lru`] is built on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BrickKey {
     /// The volume this brick was cut from.
     pub volume: VolumeId,
+    /// Zero-based timepoint. Ordinary volumes use zero.
+    pub time: u32,
     /// The multiscale level. Phase 1 stores level 0.
     pub level: u32,
     /// The brick coordinate, x then y then z.
@@ -106,6 +108,8 @@ pub enum BrickError {
 /// Pure arithmetic over `dims`. No allocation and no I/O.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrickGrid {
+    /// Zero-based timepoint shared by the bricks enumerated from this grid.
+    pub time: u32,
     /// Voxel dimensions, x then y then z.
     pub dims: [u32; 3],
     /// The brick edge in voxels. Set only by [`BrickGrid::new`].
@@ -126,6 +130,7 @@ impl BrickGrid {
         };
         let [dx, dy, dz] = dims;
         Self {
+            time: 0,
             dims,
             edge,
             grid: [ceil_div(dx, edge), ceil_div(dy, edge), ceil_div(dz, edge)],
@@ -467,13 +472,29 @@ impl BrickCache {
     /// Explicit release, not an eviction, over one range removal. A repeat
     /// call finds nothing held and returns zeros.
     pub fn release_volume(&mut self, volume: VolumeId) -> ReleaseSummary {
+        self.release_time_range(volume, 0, u32::MAX)
+    }
+
+    /// Release all levels of one timepoint and keep its temporal peers.
+    pub fn release_timepoint(&mut self, volume: VolumeId, time: u32) -> ReleaseSummary {
+        self.release_time_range(volume, time, time)
+    }
+
+    fn release_time_range(
+        &mut self,
+        volume: VolumeId,
+        first_time: u32,
+        last_time: u32,
+    ) -> ReleaseSummary {
         let released = self.bricks.remove_range(
             BrickKey {
                 volume,
+                time: first_time,
                 level: 0,
                 brick: [0, 0, 0],
             }..=BrickKey {
                 volume,
+                time: last_time,
                 level: u32::MAX,
                 brick: [u32::MAX; 3],
             },
@@ -503,6 +524,7 @@ impl BrickCache {
                 while x < gx {
                     let key = BrickKey {
                         volume,
+                        time: grid.time,
                         level: grid.level,
                         brick: [x, y, z],
                     };
@@ -1275,10 +1297,19 @@ impl Residency {
 
     /// Release every unpinned cell of `volume` into retirement.
     pub fn release_volume(&mut self, volume: VolumeId) -> usize {
+        self.release_volume_cells(volume, None)
+    }
+
+    /// Retire the unpinned cells for one timepoint without retiring other times.
+    pub fn release_timepoint(&mut self, volume: VolumeId, time: u32) -> usize {
+        self.release_volume_cells(volume, Some(time))
+    }
+
+    fn release_volume_cells(&mut self, volume: VolumeId, time: Option<u32>) -> usize {
         let keys: Vec<BrickKey> = self
             .cells
             .keys()
-            .filter(|key| key.volume == volume)
+            .filter(|key| key.volume == volume && time.is_none_or(|time| key.time == time))
             .copied()
             .collect();
         let mut released = 0;

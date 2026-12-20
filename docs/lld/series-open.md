@@ -1,6 +1,6 @@
 # Series open
 
-**F-IDs that contributed:** F-192, F-214, F-280, F-246, F-332
+**F-IDs that contributed:** F-192, F-214, F-280, F-246, F-332, F-124
 **Last updated:** 2026-12-20
 
 `assemble_display` orders a bag of already parsed frames into display groups. It does not build a volume and it does not scan a directory.
@@ -47,6 +47,10 @@ An absent or zero-length source is skipped. A vector whose length differs from t
 `cine_timing` reads the timing of one object alone, from its metadata projection, with the same sources, order and refusals and the object's declared frame count as the length a Frame Time Vector must have. It does not read Preferred Playback Sequencing, so a bad value there never hides a good Frame Time. PS3.3 C.7.6.5.1.1 defines Frame Time as the interval between frames of one multi-frame image, so on an object of one frame a Frame Time of zero is `Unavailable` and not an error. A malformed frame declaration or functional-group sequence is `SeriesOpenReason::Metadata`, and a present but unusable timing value is `SeriesOpenReason::Cine`. The folder viewer's inspect reply reports it as `cine` and `frameTimeMs`, and its Play waits that Frame Time only between frames of the same file. The Playback ribbon names File timing and Custom FPS. File timing applies that same-file interval and is shown disabled when the step has none. A step with no file interval, including a cross-file or cross-viewport step, uses the saved custom rate without writing the preference.
 
 Preferred Playback Sequencing `(0018,1244)` is US. Value 0 is `Loop` and value 1 is `Sweep`. An absent value is `Loop`. Any other value or value representation is an error. The example page labels `Sweep` as Bounce. The design text named the strings LOOP and SWEEP. PS3.6 gives the attribute value representation US, and that is what the reader accepts.
+
+## Temporal groups
+
+The classic Temporal Position Identifier (0020,0100) and Number of Temporal Positions (0020,0105) are positive IS values. Enhanced images use Temporal Position Index (0020,9128) from the addressed Frame Content Sequence item. The local viewer sends bounded temporal and geometry descriptors to `/time-groups` in display order. Rust validates dense times, matching geometry and unique slices. It returns the display index for every time and slice, plus the inverse. An ordinary stack returns null.
 
 ## Example viewer
 

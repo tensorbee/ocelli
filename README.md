@@ -24,7 +24,9 @@ configured DICOMweb service.
   presets, adjust shading, or clip the view with up to six patient-space planes.
   Use **Depth** to move a band through the volume along the viewing
   direction. **Reset view** restores the full depth. The viewer can load
-  nearby bricks ahead of movement within its GPU residency budget.
+  nearby bricks ahead of movement within its GPU residency budget. For a
+  supported local 4D series, **Time** changes the displayed timepoint while
+  keeping the slice, camera and window.
   If the full view is too large, the viewer tries 2×, 4× and 8× zoom
   in order. It opens the first view that fits and reports when none
   fits. The cell shows the level of detail for the current view.

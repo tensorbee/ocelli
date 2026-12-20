@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Changed
 
+- Local 4D volume and MPR views offer a **Time** control that preserves
+  the slice, camera and window. Each viewport holds its own timepoint and
+  keeps the previous image if a change is refused.
 - Preview the GPU chunk cost of a proposed 3D zoom in the View sidebar.
   The estimate shows the selected level, brick counts and byte budget.
   Apply uses the existing admission checks and keeps the current image

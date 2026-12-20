@@ -340,6 +340,7 @@ fn bind(
         row,
         VolumeRaySource {
             bricks: &bricks,
+            time: 0,
             edge: source.brick_grid().edge,
             dims: source.dims,
             flags: &flags,
@@ -392,6 +393,7 @@ fn culled_binding_draws_the_same_frame_as_the_full_binding()
         .into_iter()
         .map(|brick| BrickKey {
             volume: id,
+            time: 0,
             level: 0,
             brick,
         })

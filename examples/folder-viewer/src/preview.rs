@@ -12,6 +12,7 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
@@ -31,11 +32,12 @@ use ocelli_dicom::{
     CineTiming, DispatchPath, EncapsulatedFrameIndex, FrameGeometry, FrameMaskOutcome,
     FramePresentationError, FunctionalGroupSource, GrayscalePresentationState, MetadataElement,
     MetadataSet, MetadataValue, MultiframeMetadata, OverlayReason, ParseError, ParsedDicom,
-    PresentationArea, PresentationTarget, SeriesOpenReason, TopLevelFallback, check_conformance,
-    cine_timing, first_usable_window_index, frame_has_modality_lut_sequence,
-    frame_presentation_mask, frame_rescale, frame_voi_function, frame_window_slots, group_has,
+    PresentationArea, PresentationTarget, SeriesOpenReason, TemporalError, TopLevelFallback,
+    check_conformance, cine_timing, classic_temporal_position, enhanced_temporal_position,
+    first_usable_window_index, frame_has_modality_lut_sequence, frame_presentation_mask,
+    frame_rescale, frame_voi_function, frame_window_slots, group_has,
     metadata_rows_json_parsed_with_recorded_order, parse_decimal_string, parse_part10,
-    resolved_slots,
+    resolved_slots, temporal_count,
 };
 use ocelli_pixel::{
     AutoWindow, AutoWindowError, ByteOrder, DecodedLayout, DecodedPhotometric, ImageDimensions,
@@ -4309,6 +4311,8 @@ struct InspectParts {
     /// The projection the per-frame fields read, or `None` when the data set
     /// or its functional groups cannot be read, which empties those fields.
     metadata: Option<MetadataSet>,
+    /// The bounded temporal positions for this file, indexed by file frame.
+    temporal_positions: Vec<Option<u32>>,
 }
 
 impl InspectParts {
@@ -4345,6 +4349,10 @@ impl InspectParts {
         push_field(&mut fields, "edgeTop", &facts.edge_top, false);
         push_field(&mut fields, "edgeBottom", &facts.edge_bottom, false);
         push_field(&mut fields, "edgeSource", facts.edge_source, false);
+        if let Some(position) = self.temporal_positions.get(frame_index) {
+            let position = position.map(|value| value.to_string());
+            push_json_token(&mut fields, "temporalPosition", position.as_deref());
+        }
         let mut windows = String::new();
         let listed = multi
             .as_ref()
@@ -4553,6 +4561,33 @@ impl InspectParts {
         push_corner_fields(&mut middle, object);
         push_presets(&mut middle, object);
         push_cine(&mut middle, metadata.as_ref());
+        let temporal_positions = metadata.as_ref().map_or_else(Vec::new, |metadata| {
+            match inspect_temporal(metadata, frames) {
+                Ok(Some(InspectTemporal { count, positions })) => {
+                    let count = count.map(|value| value.to_string());
+                    push_json_token(&mut middle, "temporalCount", count.as_deref());
+                    middle.push_str(",\"temporalPositions\":");
+                    middle.push('[');
+                    for (index, position) in positions.iter().enumerate() {
+                        if index > 0 {
+                            middle.push(',');
+                        }
+                        if let Some(position) = position {
+                            let _ = write!(middle, "{position}");
+                        } else {
+                            middle.push_str("null");
+                        }
+                    }
+                    middle.push(']');
+                    positions
+                }
+                Ok(None) => Vec::new(),
+                Err(reason) => {
+                    push_field(&mut middle, "temporalError", &reason.to_string(), false);
+                    Vec::new()
+                }
+            }
+        });
         let per_frame = metadata
             .as_ref()
             .and_then(|metadata| MultiframeMetadata::new(metadata).ok())
@@ -4583,8 +4618,41 @@ impl InspectParts {
             frames,
             per_frame,
             metadata,
+            temporal_positions,
         })
     }
+}
+
+struct InspectTemporal {
+    count: Option<u32>,
+    positions: Vec<Option<u32>>,
+}
+
+/// Read only the two explicit DICOM temporal forms. The spatial evidence is
+/// the existing bounded `planes` token list, in the same file-frame order.
+fn inspect_temporal(
+    metadata: &MetadataSet,
+    frames: u32,
+) -> Result<Option<InspectTemporal>, TemporalError> {
+    let count = temporal_count(metadata)?;
+    let classic = classic_temporal_position(metadata)?;
+    let frame_count = frame_list_len(frames);
+    if classic.is_none() && count.is_none() && MultiframeMetadata::new(metadata).is_err() {
+        return Ok(None);
+    }
+    let mut positions = Vec::with_capacity(frame_count);
+    for frame in 0..frame_count {
+        let frame = u32::try_from(frame).map_err(|_| TemporalError::TemporalPositionMissing)?;
+        let enhanced = enhanced_temporal_position(metadata, frame)?;
+        if classic.is_some() && (frames != 1 || enhanced.is_some()) {
+            return Err(TemporalError::TemporalPositionMissing);
+        }
+        positions.push(enhanced.or(classic));
+    }
+    if count.is_none() && positions.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    Ok(Some(InspectTemporal { count, positions }))
 }
 
 /// The image's lateral side: Image Laterality (0020,0062) first, then

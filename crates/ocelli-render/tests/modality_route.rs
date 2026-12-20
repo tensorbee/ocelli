@@ -564,12 +564,14 @@ fn the_ray_binds_the_declared_container_and_refuses_a_disagreement() {
     };
     let key = ocelli_cache::BrickKey {
         volume: ocelli_cache::VolumeId(1),
+        time: 0,
         level: 0,
         brick: coord,
     };
     let bricks = [ocelli_render::VolumeBrick { key, coord }];
     let ray_source = || ocelli_render::VolumeRaySource {
         bricks: &bricks,
+        time: 0,
         edge: volume.brick_grid().edge,
         dims: volume.dims,
         flags: &[1, 1],

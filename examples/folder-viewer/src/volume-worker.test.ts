@@ -1722,11 +1722,11 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   });
 
   it("batches two applied ray cameras on the frame boundary", async () => {
-    // F-120 and F-122: 180-byte records. Bytes 92 to 108 are the level
+    // F-124 extends the fixed ray record to 188 bytes. Bytes 92 to 108 are the level
     // readout and bytes 108 to 180 the budget, charge and residency trace.
-    const record = new Uint8Array(360);
+    const record = new Uint8Array(376);
     const view = new DataView(record.buffer);
-    for (const [offset, azimuth] of [[0, 330], [180, 45]] as const) {
+    for (const [offset, azimuth] of [[0, 330], [188, 45]] as const) {
       view.setBigUint64(offset + 4, BigInt(RESIDENCY), true);
       [azimuth, 18, 1.5, -3, 2].forEach((value, index) => view.setFloat64(offset + 12 + index * 8, value, true));
       [600, 400, 1, 4].forEach((value, index) => view.setUint32(offset + 52 + index * 4, value, true));
@@ -1742,9 +1742,10 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       view.setBigUint64(offset + 156, 5n, true);
       view.setBigUint64(offset + 164, 6n, true);
       view.setBigUint64(offset + 172, 4n, true);
+      view.setUint32(offset + 184, 1, true);
     }
     [0, 2, 3, 4].forEach((value, index) => view.setUint32(92 + index * 4, value, true));
-    [3, 0, 0, 0].forEach((value, index) => view.setUint32(180 + 92 + index * 4, value, true));
+    [3, 0, 0, 0].forEach((value, index) => view.setUint32(188 + 92 + index * 4, value, true));
     const calls: number[][] = [];
     const views: { input: DataView; output: DataView }[] = [];
     const fixture = makeGlue({ volume_draw_rays: (input: DataView, output: DataView, count: number) => {
@@ -1757,7 +1758,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
           input.getFloat64(at + 48, true), input.getUint32(at + 56, true),
         ]);
       }
-      new Uint8Array(output.buffer).set(record.subarray(0, count * 180));
+      new Uint8Array(output.buffer).set(record.subarray(0, count * 188));
       if (views.length === 2) output.setFloat64(12, input.getFloat64(8, true), true);
       return true;
     } });

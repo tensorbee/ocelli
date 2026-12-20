@@ -283,6 +283,7 @@ fn refusals_leave_the_output_unchanged() {
     let axes = [RIGHT, DOWN, FORWARD];
     let held = BrickKey {
         volume: ID,
+        time: 0,
         level: 0,
         brick: [3, 3, 0],
     };

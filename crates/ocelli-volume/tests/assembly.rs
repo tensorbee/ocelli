@@ -506,6 +506,7 @@ fn place_errors_levels_order_and_cache_are_guarded() -> Result<(), FixtureError>
     assert!(present.test(64) && present.test(129) && !present.test(65));
     let key = VolumeKey {
         series: SeriesId(7),
+        time: 0,
     };
     let mut cache = VolumeCache::new(100);
     assert!(cache.insert(key, volume).evicted.is_empty());

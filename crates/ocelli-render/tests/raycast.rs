@@ -437,6 +437,7 @@ fn the_volume_camera_refuses_unusable_controls_and_extents() {
 fn key_at(id: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(id),
+        time: 0,
         level: 0,
         brick,
     }
@@ -644,6 +645,7 @@ fn camera_row_into(
         viewport,
         VolumeRaySource {
             bricks: &bricks,
+            time: 0,
             edge: volume.brick_grid().edge,
             dims: volume.dims,
             flags: &flags,
@@ -675,6 +677,7 @@ fn bind_test_source(
         viewport,
         VolumeRaySource {
             bricks,
+            time: 0,
             edge: 64,
             dims,
             flags: &flags,
@@ -1182,6 +1185,7 @@ fn draw_ray_table(
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &flags,
@@ -1266,6 +1270,7 @@ fn a_replaced_brick_is_sampled_without_a_rebind() {
     let bricks = [VolumeBrick { key, coord }];
     let source = VolumeRaySource {
         bricks: &bricks,
+        time: 0,
         edge: volume.brick_grid().edge,
         dims: volume.dims,
         flags: &[1, 1],
@@ -1322,6 +1327,7 @@ fn a_replaced_brick_is_sampled_without_a_rebind() {
     // A rebind is not required, but it still reads the same cell and frame.
     let source = VolumeRaySource {
         bricks: &bricks,
+        time: 0,
         edge: volume.brick_grid().edge,
         dims: volume.dims,
         flags: &[1, 1],
@@ -1463,6 +1469,7 @@ fn two_ready_bricks_both_contribute() {
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &flags,
@@ -1552,6 +1559,7 @@ fn set_opacity_does_not_upload_bricks() {
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &[0, 1],
@@ -1760,6 +1768,7 @@ fn draw_centre(samples: [u16; 3], weights: Option<&ShadeWeights>) -> Option<[f32
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &[0, 1, 0],
@@ -1883,6 +1892,7 @@ fn light_against_the_gradient_lights_two_sided() {
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &[0, 1, 0],
@@ -1963,6 +1973,7 @@ fn draw_level(
     let origin_mm = [origin.x, origin.y, origin.z];
     let key = BrickKey {
         volume: VolumeId(1),
+        time: 0,
         level,
         brick: [0, 0, 0],
     };
@@ -1988,6 +1999,7 @@ fn draw_level(
         viewport,
         VolumeRaySource {
             bricks: &bricks,
+            time: 0,
             edge: volume.brick_grid_at(level)?.edge,
             dims: geometry.dims,
             flags: &flags,
@@ -2225,6 +2237,7 @@ fn draw_clip(samples: &[u8], spacing_z: f64, planes: Option<&[ClipPlane]>) -> Op
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &flags,
@@ -2381,6 +2394,7 @@ fn a_refused_plane_list_keeps_the_clipped_colour() {
                 viewport,
                 VolumeRaySource {
                     bricks: &bricks,
+                    time: 0,
                     edge: volume.brick_grid().edge,
                     dims: volume.dims,
                     flags: &[1, 1],

@@ -1,6 +1,6 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325, F-121, F-122, F-123
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325, F-121, F-122, F-123, F-124
 **Last updated:** 2026-12-20
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
@@ -331,6 +331,9 @@ Tier C can present planar overlays and answers a named refusal for
 a solid mesh.
 
 ## Volume ray
+
+Each ray source names its timepoint. The ready set must use that timepoint on every key. A time change on the same grid and atlas format reuses the row's indirection texture and upload scratch. The prior keys stay pinned until presentation accepts the candidate or restores the held table.
+
 
 **The composite volume ray compiles beside the stack.** The key is
 `VolumeRaycast`, composite, and the tier. Tier A and tier B share the

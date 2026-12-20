@@ -13,6 +13,7 @@ const DEFAULT_BUDGET: usize = 268_435_456;
 fn key(volume: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(volume),
+        time: 0,
         level: 0,
         brick,
     }
@@ -1070,4 +1071,31 @@ fn pressure_with_pins_and_speculation_reuses_a_slot_without_colliding() {
         assert!(residency.is_resident(key));
         assert_eq!(residency.cell_index(key), Some(index));
     }
+}
+
+#[test]
+fn one_volume_pins_and_releases_each_timepoint_independently() {
+    let zero = key(7, [0, 0, 0]);
+    let one = BrickKey { time: 1, ..zero };
+    let mut residency = small(12);
+    let Some(trial) = residency
+        .begin(AtlasFormat::U16, &[zero, one], 1, false)
+        .ok()
+    else {
+        unreachable!("two timepoints fit");
+    };
+    assert_eq!(trial.upload.len(), 2);
+    residency.commit(trial);
+    residency.unpin(&zero);
+    residency.unpin(&one);
+    assert_ne!(residency.cell_index(&zero), residency.cell_index(&one));
+    assert!(residency.pin(&zero));
+    assert!(residency.pin(&one));
+    assert_eq!(residency.release_timepoint(zero.volume, zero.time), 0);
+    residency.unpin(&zero);
+    assert_eq!(residency.release_timepoint(zero.volume, zero.time), 1);
+    assert!(!residency.is_resident(&zero));
+    assert!(residency.is_resident(&one));
+    residency.unpin(&one);
+    assert_eq!(residency.release_volume(zero.volume), 1);
 }

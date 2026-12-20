@@ -227,6 +227,7 @@ fn a_grid_product_that_overflows_is_refused() {
 fn key_at(id: u64, brick: [u32; 3]) -> BrickKey {
     BrickKey {
         volume: VolumeId(id),
+        time: 0,
         level: 0,
         brick,
     }

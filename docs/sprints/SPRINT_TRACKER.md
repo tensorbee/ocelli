@@ -329,3 +329,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-331 | Organise the Ocelli folder viewer tools into a ribbon and contextual sidebar tabs | S54.2 | 1w | not measured | 2026-12-19 |
 | F-332 | Put File timing and Custom FPS in the folder viewer Playback ribbon | S55 | 1w | not measured | 2026-12-20 |
 | F-123 | Chunk-cost indicator surface | S55 | 3w | not measured | 2026-12-20 |
+| F-124 | 4D and time-series as a first-class chunked axis | S55 | 12w | not measured | 2026-12-20 |

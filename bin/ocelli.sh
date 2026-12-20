@@ -531,6 +531,12 @@ run_gate() {
       if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then equipped_host_refusal || return 1; fi
       env -u OCELLI_F262_CAPTURE_PROFILE \
         bash "$ROOT/examples/folder-viewer/tests/browser/workflow-gate.sh" || return 1
+      local temporal_tiers=C temporal_tier
+      if [ "${OCELLI_F262_EQUIPPED:-0}" = 1 ]; then temporal_tiers="A B C"; fi
+      for temporal_tier in $temporal_tiers; do
+        OCELLI_F255_TIER="$temporal_tier" node \
+          "$ROOT/examples/folder-viewer/tests/browser/volume-ray-4d.mjs" || return 1
+      done
       ;;
     viewer-browser-hosted)
       bash "$ROOT/examples/folder-viewer/tests/browser/workflow-gate.sh" --hosted-cpu || return 1

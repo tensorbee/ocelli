@@ -226,6 +226,7 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
         .into_iter()
         .map(|brick| BrickKey {
             volume: id,
+            time: 0,
             level: 0,
             brick,
         })
@@ -265,6 +266,7 @@ fn shading_is_continuous_across_brick_seams_and_clamped_at_faces()
         row,
         VolumeRaySource {
             bricks: &bricks,
+            time: 0,
             edge: volume.brick_grid().edge,
             dims: DIMS,
             flags: &flags,
@@ -447,6 +449,7 @@ fn x_seam_pixel(
         row,
         VolumeRaySource {
             bricks: &bricks,
+            time: 0,
             edge: volume.brick_grid().edge,
             dims,
             flags: &flags,
@@ -503,6 +506,7 @@ impl RampRig {
             .into_iter()
             .map(|brick| BrickKey {
                 volume: id,
+                time: 0,
                 level: 0,
                 brick,
             })
@@ -537,6 +541,7 @@ impl RampRig {
             row,
             VolumeRaySource {
                 bricks: &bricks,
+                time: 0,
                 edge: volume.brick_grid().edge,
                 dims: DIMS,
                 flags: &flags,

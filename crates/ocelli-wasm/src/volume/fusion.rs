@@ -238,6 +238,14 @@ impl VolumeWorker {
             .residencies
             .iter()
             .find(|volume| volume.series == source.series);
+        if resident.is_some_and(|volume| volume.times > 1)
+            || self
+                .staged
+                .iter()
+                .any(|set| set.series == source.series && set.times > 1)
+        {
+            return Err(VolumeRefusal::TemporalFusionUnsupported);
+        }
         if source.handle == 0
             || resident.is_some_and(|volume| volume.id == u64::from(source.handle))
         {

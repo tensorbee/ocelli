@@ -38,7 +38,7 @@ const launchChromium = async (chromium, args) => {
   }
   return browser;
 };
-const WEBGL_COUNT_WRAP = `
+export const WEBGL_COUNT_WRAP = `
 (() => {
   const get = self.OffscreenCanvas.prototype.getContext;
   self.OffscreenCanvas.prototype.getContext = function (kind, ...args) {
@@ -92,7 +92,7 @@ console.log("[gpucount] WebGPU disabled for the explicit WebGL2 observation");
 
 // The fixture chooses the recoverable notification while still destroying
 // the old physical device. The worker must open a real replacement device.
-const LIFECYCLE_WRAP = `
+export const LIFECYCLE_WRAP = `
 (() => {
   if (!self.GPUAdapter) return;
   const request = self.GPUAdapter.prototype.requestDevice;
@@ -177,7 +177,7 @@ async function rayLifecycle(page, adapter, tier, applied) {
   return recovered;
 }
 
-function lateResizeControl() {
+export function lateResizeControl() {
   let pendingRefusals = 0;
   let observeCopy = false;
   const arm = new globalThis.BroadcastChannel("ocelli-f255-resize-control");
@@ -334,7 +334,9 @@ function u16(value) {
   return bytes;
 }
 
-function signedSlice(series, index, width, height, value = null) {
+export function signedSlice(series, index, width, height, value = null, temporal = null) {
+  const enhanced = temporal?.frames;
+  const sopClass = enhanced ? "1.2.840.10008.5.1.4.1.1.4.1" : temporal ? "1.2.840.10008.5.1.4.1.1.4" : CT;
   const uid = `2.25.2550${series}.${index + 1}`;
   const ui = (group, el, value) => shortEl(group, el, "UI", padded(value, "\0"));
   const ds = (group, el, value) => shortEl(group, el, "DS", padded(value));
@@ -343,31 +345,54 @@ function signedSlice(series, index, width, height, value = null) {
   const us = (el, value) => shortEl(0x0028, el, "US", u16(value));
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
-    ui(0x0002, 0x0002, CT), ui(0x0002, 0x0003, uid),
+    ui(0x0002, 0x0002, sopClass), ui(0x0002, 0x0003, uid),
     ui(0x0002, 0x0010, "1.2.840.10008.1.2.1"), ui(0x0002, 0x0012, "2.25.255"),
   ]);
   const length = Buffer.alloc(4);
   length.writeUInt32LE(meta.length);
-  const pixels = Buffer.alloc(width * height * 2);
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const bright = index >= 2 && x > index * 2 && x < 38 && y > 5 && y + index < height - 3;
-      const medium = x > 45 && y < 17;
-      const stored = value ? value(x, y, index) : bright ? 210 : medium ? 45 : -110;
-      pixels.writeInt16LE(stored, 2 * (y * width + x));
+  const pixels = Buffer.alloc(width * height * 2 * (enhanced?.length ?? 1));
+  for (const [frame, descriptor] of (enhanced ?? [index]).entries()) {
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const bright = index >= 2 && x > index * 2 && x < 38 && y > 5 && y + index < height - 3;
+        const medium = x > 45 && y < 17;
+        const stored = value ? value(x, y, descriptor) : bright ? 210 : medium ? 45 : -110;
+        pixels.writeInt16LE(stored, 2 * ((frame * height + y) * width + x));
+      }
     }
   }
+  const item = (body) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe);
+    header.writeUInt16LE(0xe000, 2);
+    header.writeUInt32LE(body.length, 4);
+    return Buffer.concat([header, body]);
+  };
+  const temporalGroups = enhanced?.map(({ position, slice }) => {
+    const ul = Buffer.alloc(4);
+    ul.writeUInt32LE(position);
+    return item(Buffer.concat([
+      longEl(0x0020, 0x9111, "SQ", item(shortEl(0x0020, 0x9128, "UL", ul))),
+      longEl(0x0020, 0x9113, "SQ", item(ds(0x0020, 0x0032, `0\\0\\${3 * slice}`))),
+    ]));
+  });
   return Buffer.concat([
     Buffer.alloc(128), Buffer.from("DICM"), shortEl(0x0002, 0x0000, "UL", length), meta,
-    ui(0x0008, 0x0016, CT), ui(0x0008, 0x0018, uid), cs(0x0008, 0x0060, "CT"),
+    ui(0x0008, 0x0016, sopClass), ui(0x0008, 0x0018, uid), cs(0x0008, 0x0060, temporal ? "MR" : "CT"),
     ui(0x0020, 0x000d, "2.25.25500"), ui(0x0020, 0x000e, `2.25.2550${series}`),
     is(0x0020, 0x0011, series), is(0x0020, 0x0013, index + 1),
     ui(0x0020, 0x0052, "2.25.255000"),
-    ds(0x0020, 0x0032, `0\\0\\${2 * index}`), ds(0x0020, 0x0037, "1\\0\\0\\0\\1\\0"),
-    us(0x0002, 1), cs(0x0028, 0x0004, "MONOCHROME2"), us(0x0010, height), us(0x0011, width),
+    ds(0x0020, 0x0032, `0\\0\\${temporal && !enhanced ? 3 * temporal.slice : 2 * index}`),
+    ds(0x0020, 0x0037, "1\\0\\0\\0\\1\\0"),
+    ...(temporal && !enhanced ? [is(0x0020, 0x0100, temporal.position)] : []),
+    ...(temporal ? [is(0x0020, 0x0105, temporal.count)] : []),
+    us(0x0002, 1), cs(0x0028, 0x0004, "MONOCHROME2"),
+    ...(enhanced ? [is(0x0028, 0x0008, enhanced.length)] : []), us(0x0010, height), us(0x0011, width),
     ds(0x0028, 0x0030, "0.8\\1.2"), us(0x0100, 16), us(0x0101, 16), us(0x0102, 15), us(0x0103, 1),
     ds(0x0028, 0x1050, "80"), ds(0x0028, 0x1051, "320"), cs(0x0028, 0x1056, "LINEAR_EXACT"),
-    ds(0x0028, 0x1052, "0"), ds(0x0028, 0x1053, "1"), longEl(0x7fe0, 0x0010, "OW", pixels),
+    ds(0x0028, 0x1052, "0"), ds(0x0028, 0x1053, "1"),
+    ...(temporalGroups ? [longEl(0x5200, 0x9230, "SQ", Buffer.concat(temporalGroups))] : []),
+    longEl(0x7fe0, 0x0010, "OW", pixels),
   ]);
 }
 

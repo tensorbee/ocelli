@@ -10001,3 +10001,57 @@ explain the View sidebar estimate and the 3D tier limits.
 **Deviations from the design plan.** The operator approved the equipped
 Mac host for the rerun. The footprint helper returns a checked optional
 result for unrepresentable inputs, as required by the estimate policy.
+
+## F-124, chunked timepoints in the folder viewer, completed 2026-12-20
+
+**What was built.** The local DICOM route reads explicit classic and enhanced
+temporal metadata and validates a dense time and spatial slice map. The
+volume worker assembles the selected group. Each viewport keeps its own
+accepted timepoint and exposes Time in 3D and MPR. A time change retains
+the slice, window and camera. A refused change keeps the previous draw.
+Adjacent ready data uses the decoded and GPU budgets shared with the
+displayed volume. Temporal fusion has a named refusal.
+
+**HLD sections implemented.** Sections 19, 20 and 30 define spatial
+assembly, residency and time as a chunk axis. The existing ring format is
+retained under section 17.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-cache`, `ocelli-dicom`,
+`ocelli-volume`, `ocelli-render`, `ocelli-wasm` and the folder viewer.
+
+**Tests added.** Native fixtures check temporal metadata, the time and slice
+round trip, named refusals, exact-series hold release, independent cache
+keys and transient decode admission. The real browser suite checks keyboard
+navigation, a complete twelve-time sequence, both temporal forms, separate
+viewport times, atlas table reuse, ready-cell promotion, retained appearance,
+late refusal, deferred mode switches and device recovery.
+
+**Fixture provenance.** Tracked generators build classic MR slices and an
+enhanced MR instance at test time. PS3.6 supplies the temporal tag forms and
+PS3.3 C.7.6.2.1.1 supplies the patient plane. The distinct generated external
+study has 96 images. Its private evidence manifest digest is
+`fbe03327e6597a447a4a872ab846d9c8dff77131f57fe78a5e04a86c48e9bb8a`.
+
+**Verification.** Approved Chrome 159.0.8154.108 on the Mac exercised the
+external study and each rendering tier. The feature checks and external
+browser receipt identify the source tree. The standalone boundary and CPU
+canvas checks passed.
+
+**Corpus.** The feature receipt records the 145-entry corpus verification.
+
+**Tier coverage.** Physical WebGPU and WebGL2 changed the generated marker
+from level 20 to 230 and retained the previous image through a refusal.
+The CPU tier reported 3D unavailable and presented the selected timepoints
+in MPR. The single-row sequence observed at most two ready members and a
+decoded high-water sample of 132,618 bytes in the permanent classic fixture.
+
+**LLD updated.** Volumes, Series open, Cache, Render graph, Events, Public API,
+Feature availability and DICOM ingest describe temporal addressing,
+staging and publication.
+
+**User-facing documentation.** README and the folder viewer's Use and More
+pages explain Time, preserved controls and the rendering tiers.
+
+**Deviations from the design plan.** None.

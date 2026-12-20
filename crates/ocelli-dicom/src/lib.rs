@@ -40,6 +40,7 @@ mod segmentation;
 mod series_open;
 mod source_geometry;
 mod surface_segmentation;
+mod temporal;
 mod waveform;
 
 pub use conformance::{
@@ -83,7 +84,7 @@ pub use frame_open::{
     PreparedVideoError, PreparedVideoInstance, PrivateCreator, VideoInstanceDeclarations,
     VideoStreamBytes, WindowInput, fill_padding, has_icc_profile, icc_profile, icc_profile_element,
     open_frame, palette_color_lut, prepare_parsed_video_instance, prepare_video_instance,
-    project_metadata, read_padding, video_stream,
+    project_metadata, project_selected_frame_metadata, read_padding, video_stream,
 };
 pub use frame_presentation::{
     FrameLutIndex, FrameLutTables, FrameLutTablesError, FramePresentationError, decimal_slots,
@@ -154,6 +155,10 @@ pub use surface_segmentation::{
     SurfaceSegmentation, is_surface_segmentation_storage, read_surface_segmentation,
 };
 #[doc(hidden)]
+pub use temporal::{
+    TemporalError, TemporalFrame, TemporalSlot, TimeGroups, classic_temporal_position,
+    enhanced_temporal_position, group_time_frames, temporal_count,
+};
 pub use waveform::{ProjectedWaveform, project_waveform};
 pub use waveform::{
     WAVEFORM_MAX_SAMPLES, Waveform, WaveformChannel, WaveformError, WaveformHeader,

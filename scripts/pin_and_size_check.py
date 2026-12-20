@@ -1024,12 +1024,18 @@ VOLUME_EXPORTS = (
     # volume_slab, the thick-slab request's admission and linear-memory
     # grid, and volume_slab_facts, the slabFacts reply's record.
     "volume_alloc",
+    "volume_alloc_time",
     "volume_bulk_ticket",
     "volume_release_bulk",
     "volume_stage",
+    "volume_stage_time",
     "volume_stage_remote",
     "volume_discard_remote_stage",
     "volume_construct",
+    "volume_construct_time",
+    "volume_time_usage",
+    "volume_discard_time_stage",
+    "volume_cancel_time",
     # F-251 opts into held source witnesses and uses the existing
     # ticketed channel to change a plane overlay. Neither replies pixels.
     "volume_construct_seg_sources",

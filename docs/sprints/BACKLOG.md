@@ -530,7 +530,7 @@ Bounded GPU residency on unbounded data. The first of the three checkable claims
 | F-121 | E30.3 | S54 | Adaptive per-LOD sample count with opacity correction | Rust | 8w | F-120 | done |
 | F-122 | E30.4 | S54 | Residency budget, prefetch and eviction policy | Rust | 8w | F-120 | done |
 | F-123 | E30.5 | S55 | Chunk-cost indicator surface | Rust | 3w | F-122 | done |
-| F-124 | E30.6 | S55 | 4D and time-series as a first-class chunked axis | Rust | 12w | F-122 | pending |
+| F-124 | E30.6 | S55 | 4D and time-series as a first-class chunked axis | Rust | 12w | F-122 | done |
 | F-222 | E30.7 | S46 | Pyramid means skip non-finite F32 samples: a coarser level averages only the finite samples of its box by their overlap weight, a box with no finite sample stays NaN, and negative zero is written as positive zero | Rust | 1w | F-119 | done |
 | F-276 | E30.8 | S50 | Pyramid means across differing rescales and padding: a coarser ocelli-volume level either refuses a box whose slices carry different Rescale Slope or Intercept or averages each slice through its own rescale, chosen at design, and samples in the Pixel Padding Value range never enter a level mean, with hand-computed fixtures citing PS3.3 C.11.1 and C.7.5.1.1.2 | Rust | 2w | F-119, F-222 | done |
 
