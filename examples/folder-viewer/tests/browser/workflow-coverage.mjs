@@ -114,7 +114,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -155,7 +155,7 @@ export function resolveAllocationScope({ allocation, backlog, currentSprint, sco
   requireFact(Array.isArray(allocation?.stories), "scope", "allocation stories authority is missing");
   const allocated = indexBy(allocation.stories.filter((row) => scopedSprints.has(row.sprint)),
     (row) => row.fid, "scoped allocation row");
-  requireFact(allocated.size > 0, "scope", "empty S47–S50 allocation");
+  requireFact(allocated.size > 0, "scope", "empty scoped allocation");
   const decisions = indexBy(scopePolicy?.decisions, (entry) => entry.fid, "scope decision");
   const backlogById = backlogRows(backlog, allocated);
   const result = new Map();

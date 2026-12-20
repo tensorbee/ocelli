@@ -6,6 +6,7 @@ use std::sync::{
 };
 use std::time::SystemTime;
 
+use ocelli_compute::{GrowError, Region, classify, grow_cpu};
 use ocelli_core::{Canvas, Pt};
 use ocelli_dicom::{
     BinarySegExport, BinarySegExportFrame, BinarySegExportSegment, BinarySegWriteError,
@@ -70,6 +71,12 @@ pub(crate) enum EditError {
     CrossSliceGeometry,
     #[error("the fill seed is outside the selected image grid")]
     Seed,
+    #[error("Choose a seed inside the thresholds, outside padding and outside other segments.")]
+    GrowSeed,
+    #[error(
+        "Region growing requires finite modality values and a minimum no greater than the maximum."
+    )]
+    GrowRange,
     #[error("the contour provider refused the polygon ({0:?})")]
     Polygon(ocelli_seg::ContourEditError),
     #[error("the threshold provider refused the span or frame ({0:?})")]
@@ -93,6 +100,8 @@ impl EditError {
             Self::Operation => (400, "seg-operation"),
             Self::Bounds => (400, "seg-edit-bounds"),
             Self::CrossSliceGeometry => (400, "seg-edit-cross-slice-geometry"),
+            Self::GrowSeed => (400, "seg-grow-seed"),
+            Self::GrowRange => (400, "seg-grow-range"),
             Self::Seed => (400, "seg-edit-seed"),
             Self::Polygon(_) => (400, "seg-edit-polygon"),
             Self::Threshold(_) => (400, "seg-edit-threshold"),
@@ -594,7 +603,7 @@ impl EditSessions {
         viewer: &Viewer,
         page: PageToken,
         body: &[u8],
-        scalar: impl FnOnce(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
+        scalar: impl FnMut(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
     ) -> Result<Vec<u8>> {
         self.release_forgotten(viewer);
         let data: Value = serde_json::from_slice(body).map_err(|_| EditError::Request)?;
@@ -686,7 +695,7 @@ impl EditSessions {
         action: &Value,
         token: u64,
         fingerprint: [u8; 32],
-        scalar: impl FnOnce(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
+        scalar: impl FnMut(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
     ) -> Result<Vec<u8>> {
         let mut space = self.space()?;
         let next = self.revision.checked_add(1).ok_or(EditError::Budget)?;
@@ -1255,7 +1264,7 @@ fn plan_edit(
     kind: &str,
     action: &Value,
     budget: &mut Budget,
-    scalar: impl FnOnce(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
+    scalar: impl FnMut(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
 ) -> Result<Pending> {
     match kind {
         "undo" => {
@@ -1280,7 +1289,8 @@ fn plan_edit(
     let source = session.sources.get(index).ok_or(EditError::Source)?;
     let map = match kind {
         "interpolate" => None,
-        "brush" | "erase" | "flood-fill" | "paint-fill" | "threshold" | "polygon" | "select" => {
+        "brush" | "erase" | "flood-fill" | "paint-fill" | "threshold" | "region-grow"
+        | "polygon" | "select" => {
             let view = source_view(data.get("view").ok_or(EditError::Request)?, source)?;
             Some(IndexMap {
                 view,
@@ -1300,13 +1310,42 @@ fn plan_edit(
     let label = if kind == "erase" { 0 } else { segment(action)? };
     let sphere = matches!(kind, "brush" | "erase")
         && action.get("shape").and_then(Value::as_str) == Some("sphere");
-    if (sphere || kind == "interpolate") && !session.cross_slice_grid {
+    let grow_stack = if kind == "region-grow" {
+        match action.get("scope").and_then(Value::as_str) {
+            Some("stack") => true,
+            Some("slice") => false,
+            _ => return Err(EditError::Request),
+        }
+    } else {
+        false
+    };
+    if (sphere || kind == "interpolate" || grow_stack) && !session.cross_slice_grid {
         return Err(EditError::CrossSliceGeometry);
     }
     let mut candidate = alloc_candidate(&session.grids, budget)?;
     let after_candidate = budget.0;
-    budget.take(provider_scratch(kind, sphere, &candidate, index, label)?)?;
+    if kind != "region-grow" {
+        budget.take(provider_scratch(kind, sphere, &candidate, index, label)?)?;
+    }
     let covered = match kind {
+        "region-grow" => {
+            let center = action_point(action, "point", map.as_ref().ok_or(EditError::Request)?)?;
+            let planes = if grow_stack {
+                0..candidate.len()
+            } else {
+                index..index + 1
+            };
+            let z = u32::try_from(index - planes.start).map_err(|_| EditError::Source)?;
+            grow_region(
+                candidate.get_mut(planes.clone()).ok_or(EditError::Source)?,
+                session.sources.get(planes).ok_or(EditError::Source)?,
+                [coordinate(center.x), coordinate(center.y), z],
+                [finite(action, "start")?, finite(action, "end")?],
+                label,
+                budget,
+                scalar,
+            )?
+        }
         "interpolate" => {
             interpolate_labelmap(&mut candidate, label)
                 .map_err(|_| EditError::Operation)?
@@ -1346,6 +1385,63 @@ fn plan_edit(
         changed,
         selected: label,
     })
+}
+
+/// Work only on the pending grids. A later plane may refuse admission,
+/// and history is built only after the entire connected mask succeeds.
+fn grow_region(
+    grids: &mut [LabelGrid],
+    sources: &[SourceFrame],
+    seed: [u32; 3],
+    range: [f64; 2],
+    label: u16,
+    budget: &mut Budget,
+    mut scalar: impl FnMut(AcquiredSegFrame, &mut Budget) -> Result<ThresholdInput>,
+) -> Result<u32> {
+    let first = grids.first().ok_or(EditError::Source)?;
+    let depth = u32::try_from(grids.len()).map_err(|_| EditError::Budget)?;
+    let size = [first.width, first.height, depth];
+    let plane = first.indices.len();
+    let count = plane.checked_mul(grids.len()).ok_or(EditError::Budget)?;
+    let mut eligible = budget.vec(count)?;
+    eligible.resize(count, 0);
+    for ((grid, source), dst) in grids
+        .iter()
+        .zip(sources)
+        .zip(eligible.chunks_exact_mut(plane))
+    {
+        // The scalar plane is released before loading the next plane.
+        let input = scalar(source.selection, &mut Budget(budget.0))?;
+        classify(
+            &input.values,
+            &input.eligible,
+            &grid.indices,
+            label,
+            range,
+            dst,
+        )
+        .map_err(|_| EditError::GrowRange)?;
+    }
+    let mut queue = budget.vec(count)?;
+    queue.resize(count, 0);
+    let mut mask = budget.vec(count)?;
+    mask.resize(count, 0);
+    grow_cpu(Region { size, seed }, &eligible, &mut mask, &mut queue).map_err(|e| match e {
+        GrowError::Seed => EditError::GrowSeed,
+        _ => EditError::Operation,
+    })?;
+    let mut covered = 0;
+    for (pixel, bit) in grids
+        .iter_mut()
+        .flat_map(|grid| &mut grid.indices)
+        .zip(mask)
+    {
+        if bit != 0 {
+            *pixel = label;
+            covered += 1;
+        }
+    }
+    Ok(covered)
 }
 
 fn plan_label(session: &mut Session, action: &Value, budget: &mut Budget) -> Result<Pending> {

@@ -1613,6 +1613,7 @@
         <option value="flood-fill">Flood fill</option>
         <option value="paint-fill">Paint fill</option>
         <option value="threshold">Threshold</option>
+        <option value="region-grow">Grow region</option>
         <option value="polygon">Polygon contour</option>
         <option value="select">Select segment at pointer</option>
       </select></label>
@@ -1623,6 +1624,13 @@
       <label class="profile-row">Segment number <input id="seg-segment" type="number" min="1" max="65535" value="1"></label>
       <label class="profile-row">Threshold minimum <input id="seg-threshold-start" type="number" step="any" value="0"></label>
       <label class="profile-row">Threshold maximum <input id="seg-threshold-end" type="number" step="any" value="100"></label>
+      <div id="seg-grow-settings" hidden>
+        <label class="profile-row">Grow on <select id="seg-grow-scope">
+          <option value="slice">Current slice</option>
+          <option value="stack">Aligned stack</option>
+        </select></label>
+        <p class="note-text">Click a seed within the threshold range in modality units. Growth stops at padding and other segments. Aligned stack can edit every slice.</p>
+      </div>
       <label class="profile-row">Segment label <input id="seg-label" type="text" maxlength="64"></label>
       <label class="profile-row">Segment colour <select id="seg-colour">
         <option value="">Keep current</option><option value="white">White</option>
@@ -2684,6 +2692,7 @@ function blankViewport(cell) {
   return {
     cell,
     seriesKey: "",
+    segGrowScope: "slice",
     viewIndex: 0,
     zoomMode: "fit", scale: 1, panX: 0, panY: 0,
     rotation: 0, flipH: false, flipV: false,
@@ -6053,8 +6062,13 @@ segToolSelect.addEventListener("change", () => {
   if (!vp || segEditorReason(vp)) return;
   cancelDraft();
   vp.segTool = segToolSelect.value;
+  if (vp.segTool === "region-grow") vp.segGrowScope = "slice";
   hideSegCursor(vp);
   syncSegEditor();
+});
+document.getElementById("seg-grow-scope").addEventListener("change", event => {
+  const vp = activeViewport();
+  if (vp?.segTool === "region-grow") vp.segGrowScope = event.target.value;
 });
 document.getElementById("seg-label-apply").addEventListener("click", () => {
   const segment = document.getElementById("seg-segment").valueAsNumber;
@@ -7449,7 +7463,12 @@ function syncSegEditor() {
   segEditor.hidden = !vp || (!currentImage(vp) && !mprCell(vp) && !remoteOwns(vp));
   segEditor.querySelector("fieldset").disabled = Boolean(reason || segEditJob);
   segToolSelect.value = vp?.segTool || "";
+  const growing = vp?.segTool === "region-grow";
+  document.getElementById("seg-grow-scope").value = vp?.segGrowScope || "slice";
+  document.getElementById("seg-grow-settings").hidden = !growing;
   const shape = document.getElementById("seg-shape");
+  shape.disabled = growing;
+  document.getElementById("seg-radius").disabled = growing;
   for (const option of shape.options) {
     option.disabled = (vp?.segTool === "brush" && option.value === "rectangle")
       || (vp?.segTool === "threshold" && option.value === "sphere");
@@ -7745,7 +7764,7 @@ function beginSegGesture(vp, event) {
   const point = [event.clientX - rect.left, event.clientY - rect.top];
   segEditGesture = { vp, rect, point, end: point, points: [point], id: event.pointerId,
     image: currentImage(vp), load: vp.loadToken, kind: vp.segTool,
-    view: segEditView(vp, rect), parameters: segToolParameters(), tick: 0 };
+    view: segEditView(vp, rect), scope: vp.segGrowScope, parameters: segToolParameters(), tick: 0 };
   wrap.setPointerCapture(event.pointerId);
   event.preventDefault();
   return true;
@@ -7783,7 +7802,7 @@ function endSegGesture(event) {
   const gesture = segEditGesture;
   if (!gesture || gesture.id !== event.pointerId) return false;
   cancelSegGesture();
-  const { vp, kind, point, points, parameters: { segment, shape, radius, start, end } } = gesture;
+  const { vp, kind, point, points, scope, parameters: { segment, shape, radius, start, end } } = gesture;
   if (event.type === "pointercancel" || vp.loadToken !== gesture.load || currentImage(vp) !== gesture.image
       || activeCell !== vp.cell || segEditorReason(vp)) return true;
   gesture.end = [event.clientX - gesture.rect.left, event.clientY - gesture.rect.top];
@@ -7793,6 +7812,8 @@ function endSegGesture(event) {
     action = shape === "rectangle"
       ? { kind, shape, point, endPoint: gesture.end }
       : { kind, shape, point, points, radius, ...(kind === "brush" ? { segment } : {}) };
+  } else if (kind === "region-grow") {
+    action = { kind, point, start, end, segment, scope };
   } else if (kind === "threshold") {
     action = { kind, shape, point, start, end, segment,
       ...(shape === "rectangle" ? { endPoint: gesture.end } : { radius }) };
@@ -8418,6 +8439,7 @@ function loadSeries(vp, key) {
   vp.liveToken += 1;
   vp.prefetchAbort.abort();
   vp.tileAbort.abort();
+  if (vp.seriesKey !== key) vp.segGrowScope = "slice";
   vp.seriesKey = key;
   if (!vp.paintedImage) { vp.shownWindow = null; vp.paletteFallback = false; }
   vp.zoomMode = "fit";

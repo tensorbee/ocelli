@@ -20,6 +20,7 @@ const cases = new Map([
   ["segmentation/rt-acquired", [{ control, name: "acquired-rt-outline-clear", workflow: "segmentation-acquired-contour" }]],
   ["segmentation/surface-acquired", [{ control, name: "acquired-surface-outline-clear", workflow: "segmentation-acquired-surface" }]],
   ["segmentation/editing", [
+    { control: "#seg-grow-scope", name: "acquired-region-grow", workflow: "segmentation-region-grow" },
     { control: "#seg-edit-tool", name: "acquired-edit-brush-history", workflow: "segmentation-edit-acquired" },
     { control: "#seg-export", name: "native-seg-export-reimport-seeded-edit", workflow: "segmentation-export-reimport" },
   ]],
@@ -71,6 +72,19 @@ function verifyEditedCanvas(canvas, frame, mask, viewport) {
   if (viewport !== undefined) assert.equal(canvas.viewport, viewport, "edit was observed on a different viewport");
   assert.deepEqual(canvas.rgba, planarGrid(mask, opaque(148)).flat(),
     "native label pixels differ from the expected mask");
+}
+
+function verifyGrowth({ grown, untouched, distant, reverted, restored, preserved, counts }) {
+  // The two left columns are connected. Column 2 is the 60 HU barrier.
+  for (const [canvas, frame, active] of [[grown, 0, true], [untouched, 1, false],
+    [distant, 2, true], [reverted, 2, false], [restored, 2, true]]) {
+    assert.equal(canvas.route, "native-acquired-canvas-2d");
+    assert.ok(canvas.local && canvas.visible && canvas.frame === frame && canvas.viewport === grown.viewport);
+    const row = active ? [148, 148, 60, 40, 40] : [40, 40, 60, 40, 40];
+    assert.deepEqual(canvas.rgba, Array(5).fill(row).flat().flatMap(opaque), "wrong connected component");
+  }
+  verifyEditedCanvas(preserved, 0, editingCross, grown.viewport);
+  assert.deepEqual(counts, [10, 30, 20]);
 }
 
 function verifyEditHistory(witness) {
@@ -198,6 +212,7 @@ function verifyPaint(invocation, selector, witness) {
   else if (invocation === "segmentation/mpr-planar-tier-c") verifyPlanar(witness);
   else if (invocation === "segmentation/rt-acquired") verifyAcquiredContour(witness);
   else if (invocation === "segmentation/surface-acquired") verifyAcquiredSurface(witness);
+  else if (selector === "#seg-grow-scope") verifyGrowth(witness);
   else if (selector === "#seg-edit-tool") verifyEditHistory(witness);
   else verifyEditExport(witness);
 }

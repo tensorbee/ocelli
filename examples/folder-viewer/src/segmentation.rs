@@ -1914,6 +1914,16 @@ mod tests {
     const EDIT_PAGE: &str = "X-Ocelli-Page: 00000000000000000000000000000004\r\n";
 
     fn edit_image(instance: &str, position: &str, iop: &str) -> Result<Vec<u8>, String> {
+        scalar_image(instance, position, iop, "-1024", "HU")
+    }
+
+    fn scalar_image(
+        instance: &str,
+        position: &str,
+        iop: &str,
+        intercept: &str,
+        unit: &str,
+    ) -> Result<Vec<u8>, String> {
         let mut image = image(CT, instance, 16);
         for (tag, vr, raw) in [
             (Tag(0x0020, 0x000D), VR::UI, EDIT_STUDY),
@@ -1925,9 +1935,9 @@ mod tests {
             (Tag(0x0018, 0x0050), VR::DS, "2"),
             (Tag(0x0028, 0x1050), VR::DS, "128"),
             (Tag(0x0028, 0x1051), VR::DS, "1500"),
-            (Tag(0x0028, 0x1052), VR::DS, "-1024"),
+            (Tag(0x0028, 0x1052), VR::DS, intercept),
             (Tag(0x0028, 0x1053), VR::DS, "1"),
-            (Tag(0x0028, 0x1054), VR::LO, "HU"),
+            (Tag(0x0028, 0x1054), VR::LO, unit),
         ] {
             value(&mut image, tag, vr, raw);
         }
@@ -1997,6 +2007,152 @@ mod tests {
             return Err(format!("{head} {:?}", String::from_utf8_lossy(&pixels)));
         }
         Ok(pixels)
+    }
+
+    #[test]
+    fn region_grow_uses_each_planes_transform_and_refuses_mixed_units() -> Result<(), String> {
+        use serde_json::json;
+        for unit in ["HU", "OD"] {
+            let viewer = Viewer::server(ViewerConfig {
+                cache_bytes: 64 * 1024 * 1024,
+            });
+            let plane = "1\\0\\0\\0\\1\\0";
+            let a = edit_file(&viewer, &edit_image("2.25.12611", "0\\0\\0", plane)?)?;
+            let b = edit_file(
+                &viewer,
+                &scalar_image("2.25.12612", "0\\0\\1", plane, "-1000", unit)?,
+            )?;
+            let mut body = editing_request(&a, &[&b, &a]);
+            set(
+                &mut body,
+                "/action",
+                json!({"kind":"region-grow","point":[17,12.5],"scope":"stack","segment":1,"start":40,"end":41}),
+            )?;
+            // PS3.3 C.11.1. Second plane has 1064 - 1000 = 64,
+            // so it must stay clear even though stored values match.
+            if unit != "HU" {
+                let (head, _) =
+                    exchange(&viewer, "/seg-edit", EDIT_PAGE, body.to_string().as_bytes())?;
+                assert!(head.contains("X-Ocelli-Error: seg-modality"), "{head}");
+                set(&mut body, "/action/scope", json!("slice"))?;
+            }
+            let result = edit_ok(&viewer, &body)?;
+            assert_eq!(field(&result, "/changed")?, 5);
+            assert_eq!(
+                edit_rgb(
+                    &viewer,
+                    &b,
+                    field(&result, "/revision")?.as_str().ok_or("revision")?
+                )?
+                .len(),
+                25
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn region_grow_acquired_history_and_ordering() -> Result<(), String> {
+        use serde_json::json;
+        let viewer = Viewer::server(ViewerConfig {
+            cache_bytes: 64 * 1024 * 1024,
+        });
+        let plane = "1\\0\\0\\0\\1\\0";
+        let a = edit_file(&viewer, &edit_image("2.25.12601", "0\\0\\0", plane)?)?;
+        let b = edit_file(&viewer, &edit_image("2.25.12602", "0\\0\\1", plane)?)?;
+        // PS3.3 C.7.6.2.1.1, C.11.1. The view centre after pan is
+        // (27,12.5), with 10 CSS px per column. x=17 selects column 1.
+        // 1064 - 1024 = 40 HU. Column 0 (41 HU) is padding, 2 is
+        // 700 HU and separates the right island from the left.
+        let mut body = editing_request(&b, &[&b, &a]);
+        let refuse = |request: &serde_json::Value, code: &str| -> Result<(), String> {
+            let (head, _) = exchange(
+                &viewer,
+                "/seg-edit",
+                EDIT_PAGE,
+                request.to_string().as_bytes(),
+            )?;
+            assert!(head.contains(&format!("X-Ocelli-Error: {code}")), "{head}");
+            Ok(())
+        };
+        // Padding is represented by zero in the scalar plane. Even
+        // when the limits include zero it must refuse without consuming
+        // the token or adding an undo entry.
+        let padded = json!({"kind":"region-grow","point":[7,12.5],"start":0,"end":100,
+                            "segment":1,"scope":"slice"});
+        set(&mut body, "/action", padded)?;
+        refuse(&body, "seg-grow-seed")?;
+        let grow = json!({"kind":"region-grow","point":[17,12.5],"start":40,"end":41,
+                          "segment":1,"scope":"slice"});
+        set(&mut body, "/action", grow.clone())?;
+        let first = edit_ok(&viewer, &body)?;
+        assert_eq!(field(&first, "/changed")?, 5);
+        assert_eq!(field(&edit_ok(&viewer, &body)?, "/duplicate")?, true);
+        let rev = field(&first, "/revision")?.as_str().ok_or("revision")?;
+        assert_eq!(edit_rgb(&viewer, &a, rev)?.len(), 25);
+        let (_, base) = exchange(
+            &viewer,
+            "/preview",
+            &format!("{EDIT_PAGE}X-Ocelli-File: {b}\r\n"),
+            &[],
+        )?;
+        let expected: Vec<_> = base
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &v)| {
+                let byte = if i % 5 == 1 {
+                    u8::try_from((u32::from(v) * 127 + 255 * 128 + 127) / 255).unwrap_or_default()
+                } else {
+                    v
+                };
+                [byte; 3]
+            })
+            .collect();
+        assert_eq!(edit_rgb(&viewer, &b, rev)?, expected);
+        set(&mut body, "/action/scope", json!("stack"))?;
+        set(&mut body, "/token", json!("2"))?;
+        set(&mut body, "/revision", json!(rev))?;
+        let stack = edit_ok(&viewer, &body)?;
+        assert_eq!(field(&stack, "/covered")?, 10);
+        assert_eq!(field(&stack, "/changed")?, 5);
+        let both = field(&stack, "/revision")?
+            .as_str()
+            .ok_or("stack revision")?;
+        assert_eq!(edit_rgb(&viewer, &a, both)?, expected);
+        set(&mut body, "/token", json!("3"))?;
+        refuse(&body, "seg-stale")?;
+        set(&mut body, "/revision", json!(both))?;
+        let repeated = edit_ok(&viewer, &body)?;
+        assert_eq!(field(&repeated, "/history")?, false);
+        assert_eq!(field(&repeated, "/revision")?, both);
+        let old = body.clone();
+        set(&mut body, "/action", json!({"kind":"undo"}))?;
+        set(&mut body, "/token", json!("4"))?;
+        let undone = edit_ok(&viewer, &body)?;
+        let only_b = field(&undone, "/revision")?
+            .as_str()
+            .ok_or("undo revision")?;
+        assert_eq!(edit_rgb(&viewer, &a, only_b)?.len(), 25);
+        assert_eq!(edit_rgb(&viewer, &b, only_b)?, expected);
+        refuse(&old, "seg-stale")?;
+        set(&mut body, "/revision", json!(only_b))?;
+        set(&mut body, "/token", json!("5"))?;
+        set(&mut body, "/action", grow)?;
+        set(&mut body, "/action/segment", json!(2))?;
+        refuse(&body, "seg-grow-seed")?;
+        set(&mut body, "/action", json!({"kind":"redo"}))?;
+        let redone = edit_ok(&viewer, &body)?;
+        assert_eq!(
+            edit_rgb(
+                &viewer,
+                &a,
+                field(&redone, "/revision")?
+                    .as_str()
+                    .ok_or("redo revision")?
+            )?,
+            expected
+        );
+        Ok(())
     }
 
     #[test]
@@ -2556,6 +2712,7 @@ mod tests {
             set(&mut action, "/token", serde_json::json!("3"))?;
             let circle = field(&action, "/action")?.clone();
             for blocked in [
+                serde_json::json!({"kind":"region-grow","point":[17,12.5],"segment":1,"scope":"stack","start":40,"end":41}),
                 serde_json::json!({"kind":"brush","shape":"sphere","point":[27,12.5],"radius":1,"segment":1}),
                 serde_json::json!({"kind":"erase","shape":"sphere","point":[27,12.5],"radius":1}),
                 serde_json::json!({"kind":"interpolate","segment":1}),
@@ -2677,6 +2834,7 @@ mod tests {
             .to_owned();
         let baseline = edit_rgb(&small, &old, &revision)?;
         for blocked in [
+            serde_json::json!({"kind":"region-grow","point":[17,12.5],"scope":"stack","start":40,"end":41,"segment":1}),
             serde_json::json!({"kind":"brush","shape":"sphere","point":[27,12.5],"radius":1,"segment":1}),
             serde_json::json!({"kind":"flood-fill","point":[27,12.5],"segment":1}),
         ] {

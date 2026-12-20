@@ -731,10 +731,20 @@
         </ul>
       </details>
     </td><td class="delivery">S50: F-251</td></tr>
-    <tr data-features="F-264" data-workflow="segmentation-editing"><th scope="row">Segmentation editing and interchange</th><td>Tools and adapters supported</td><td>Tool and format foundations built</td><td><span class="viewer-state part">Partial</span>Edit a working BINARY segmentation on a local acquired stack, undo its edits in order with annotation changes, and download a DICOM SEG you can reopen as an overlay. Native editing and export use the same path for each graphics tier. The 1:1 display mode, DICOMweb, MPR, 3D, RT Structure Set and Surface Segmentation remain read-only.
+    <tr data-features="F-264 F-126" data-workflow="segmentation-editing"><th scope="row">Segmentation editing and interchange</th><td>Tools and adapters supported</td><td>Tool and format foundations built</td><td><span class="viewer-state part">Partial</span>Edit a working BINARY segmentation on a local acquired stack, undo its edits in order with annotation changes, and download a DICOM SEG you can reopen as an overlay. Native editing and export use the same path for each graphics tier. The 1:1 display mode, DICOMweb, MPR, 3D, RT Structure Set and Surface Segmentation remain read-only.
       <details data-workflow-details>
         <summary>Local segmentation editing routes</summary>
         <ul>
+          <li data-workflow-leaf="segmentation-region-grow" data-delivery="partial">
+            <strong data-workflow-name>Grow a region from a seed</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose Grow region in Segmentation. Click to grow within the threshold range on one slice or across an aligned stack. Other segments block growth.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>Slice and stack growth, undo and redo settled on a local CPU canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Grow a region from a seed</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
           <li data-workflow-leaf="segmentation-edit-acquired" data-delivery="partial">
             <strong data-workflow-name>Edit a local acquired segmentation</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
             <p>Source <span data-workflow-source="local">Local</span>. Brush a local acquired stack and undo edits in the same history as image marks.</p>
@@ -757,7 +767,7 @@
           </li>
         </ul>
       </details>
-    </td><td class="delivery">S50: F-264</td></tr>
+    </td><td class="delivery">S50: F-264<br>S57: F-126</td></tr>
   </tbody>
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Study workflows and interoperability</th></tr>
@@ -1182,7 +1192,7 @@
   <tbody>
     <tr class="group"><th colspan="5" scope="rowgroup">Longer roadmap, not implemented advantages</th></tr>
     <tr data-features="F-120 F-121 F-122 F-123 F-124" data-workflow="volume-streaming"><th scope="row">Out-of-core and 4D volume streaming</th><td>Volume streaming exists. Matching residency/LOD guarantees need measurement</td><td>Pyramid, view culling and level selection</td><td><span class="viewer-state part">Partial</span>The 3D view binds only the selected level's bricks in view and draws that level, correcting each sample's opacity against level 0's minimum spacing. Depth navigation prefetches along the camera axis. The GPU residency budget governs reuse and eviction. The View sidebar estimates the GPU footprint of a proposed zoom. Local classic and enhanced series with matching geometry support a Time control in 3D and MPR. Each viewport holds its displayed timepoint. When budget permits, the worker prepares one adjacent timepoint ahead</td><td class="delivery">S51: F-120<br>S54: F-121, F-122<br>S55: F-123, F-124</td></tr>
-    <tr data-features="F-125 F-126 F-127 F-128 F-129 F-130 F-131" data-workflow="gpu-image-processing"><th scope="row">GPU image-processing and segmentation kernels</th><td>Compute and algorithm coverage varies</td><td>Device-sharing groundwork</td><td><span class="viewer-state none">Planned</span>Filters, statistics and segmentation kernels with viewer controls</td><td class="delivery">S56: F-125<br>S57: F-126<br>S58: F-127<br>S59: F-128, F-131<br>S60: F-129<br>S61: F-130</td></tr>
+    <tr data-features="F-125 F-126 F-127 F-128 F-129 F-130 F-131" data-workflow="gpu-image-processing"><th scope="row">GPU image-processing and segmentation kernels</th><td>Compute and algorithm coverage varies</td><td>Shared GPU and pooled buffers</td><td><span class="viewer-state part">Partial</span>The Rust library can grow a connected mask on Tier A with WGSL. The local acquired editor uses the CPU implementation on all display tiers. Filtering and statistics kernels are planned.</td><td class="delivery">S56: F-125<br>S57: F-126<br>S58: F-127<br>S59: F-128, F-131<br>S60: F-129<br>S61: F-130</td></tr>
     <tr data-features="F-132 F-133 F-134 F-135" data-workflow="prompted-segmentation"><th scope="row">Prompted browser AI segmentation</th><td>Browser ONNX/SAM exists in @cornerstonejs/ai</td><td>Planned</td><td><span class="viewer-state none">Planned</span>GPU-resident model integration, prompts and provenance</td><td class="delivery">S62: F-132<br>S63: F-133<br>S64: F-134<br>S66: F-135</td></tr>
     <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Foundations only</td><td><span class="viewer-state none">Planned</span>Display placement, state sync and calibration reporting</td><td class="delivery">S67: F-136<br>S68: F-137, F-138</td></tr>
     <tr data-features="F-258 F-139 F-140 F-141 F-142" data-workflow="presentation-state-provenance"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read/apply</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame. GSPS writing, coded concepts and annotation provenance remain planned
@@ -1211,7 +1221,7 @@
   <p>Beyond-baseline rows identify a specific difference from the tested reference. They are not a claim that Ocelli is generally faster or more capable. The controlled comparison is still being completed. AI, multi-monitor and WSI are not advertised as exclusive Ocelli features.</p>
   <p>Reference sources: <a href="https://www.cornerstonejs.org/docs/examples/">Cornerstone examples</a>, <a href="https://www.cornerstonejs.org/docs/concepts/cornerstone-core/viewports/">viewport capabilities</a>, <a href="https://www.npmjs.com/package/@cornerstonejs/ai">the Cornerstone AI package</a> and <a href="https://docs.ohif.org/platform/extensions/modules/hpmodule/">OHIF host workflows</a>. Version-specific support was checked against the installed 5.8.2 sources. Current AI package support is an ecosystem note, not a measured 5.8.2 parity claim.</p>
   <h2 id="roadmap">Scheduled showcase delivery</h2>
-  <p>The table records the S47 through S50 viewer work. Larger streaming, compute, AI, collaboration and whole-slide workflows are on the later roadmap.</p>
+  <p>The table includes viewer workflows from S47 through S50. Prompted segmentation, collaboration and whole-slide workflows remain on the roadmap.</p>
   <!-- SHOWCASE_SCHEDULE:BEGIN -->
   <div class="comparison-wrap" role="region" aria-label="Scheduled showcase delivery" tabindex="0">
   <table class="comparison"><caption>Ordered implementation waves. Estimates express relative engineering effort and are not calendar deadlines.</caption><thead><tr><th scope="col">Sprint</th><th scope="col">Outcome</th><th scope="col">Scheduled work</th></tr></thead><tbody>

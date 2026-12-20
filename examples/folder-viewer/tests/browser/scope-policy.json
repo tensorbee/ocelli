@@ -443,6 +443,14 @@
       "reason": "synthetic process-footprint investigation and merged worktree cleanup",
       "authority": "F-262 scope review",
       "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-126",
+      "sprint": "S57",
+      "kind": "workflow",
+      "leaves": [
+        "segmentation-region-grow"
+      ]
     }
   ]
 }

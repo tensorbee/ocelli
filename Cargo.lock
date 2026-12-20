@@ -1251,6 +1251,7 @@ dependencies = [
 name = "ocelli-compute"
 version = "0.1.1"
 dependencies = [
+ "bytemuck",
  "ocelli-render",
  "pollster",
  "thiserror",
@@ -1316,6 +1317,7 @@ dependencies = [
  "mimalloc",
  "ocelli-cache",
  "ocelli-codec",
+ "ocelli-compute",
  "ocelli-core",
  "ocelli-dicom",
  "ocelli-geom",

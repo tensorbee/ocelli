@@ -15,6 +15,7 @@ dicom-core = { workspace = true }
 dicom-object = { workspace = true }
 ocelli-cache = { path = "../../crates/ocelli-cache" }
 ocelli-codec = { path = "../../crates/ocelli-codec" }
+ocelli-compute = { path = "../../crates/ocelli-compute" }
 ocelli-core = { path = "../../crates/ocelli-core" }
 ocelli-dicom = { path = "../../crates/ocelli-dicom" }
 # F-211. Lengths, angles, areas, region inclusion and statistics.

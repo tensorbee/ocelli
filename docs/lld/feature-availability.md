@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333, F-126
 **Last updated:** 2026-12-20
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -201,7 +201,14 @@ unavailable answer in the one-to-one display, DICOMweb, MPR and 3D
 views. RT Structure Set and Surface Segmentation have read-only
 display controls.
 
-The sphere brush, sphere eraser and between-slice interpolation
+Grow region uses CPU traversal in the native editor on all display
+tiers. It follows four neighbours on the current slice by default.
+Aligned stack adds the corresponding voxel on each adjacent plane
+and requires compatible modality units. All affected slices share one
+undo entry. The separate Rust compute API offers a Tier A GPU kernel
+and CPU traversal for callers without compute.
+
+The sphere brush, sphere eraser, stack growth and between-slice interpolation
 require aligned in-plane grids and uniform projected IPP steps. Two-dimensional edits use
 their acquired frame. The BINARY export uses each contributing
 frame's own IPP, source reference and Slice Thickness. It reports

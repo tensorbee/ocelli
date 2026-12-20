@@ -2,7 +2,7 @@
 // The source's pixel spacing is (row 0.8, column 1.6), origin (0,0,0).
 // The SEG's is (row 1.6, column 0.8), origin (0.8,0.4,0). Its middle
 // column covers displayed column 1 in both rows, including index -0.25.
-/* global remoteStagedMeta, mprCell, SEG_STALE_WAIT_MS */
+/* global segEditJob, segEditSessions, remoteStagedMeta, mprCell, SEG_STALE_WAIT_MS */
 import { viewerAction } from "./viewer-tool.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1669,13 +1669,15 @@ async function remoteSegmentation(url, chromium, scratch, receipts) {
   }
 }
 
-function writeEditingFixtures(folder, uid = 264) {
+function writeEditingFixtures(folder, uid = 264, islands = false) {
   // PS3.3 C.7.6.2.1.1. Five source samples each way, row 0.7 mm
   // and column 0.5 mm. Modality samples are stored 20 times slope 2.
   // Whole-volume interpolation uses consecutive one-millimetre IPPs.
   for (const [index, z] of [0, 1, 2].entries()) {
     const instance = "2.25." + uid + "10" + index;
     const pixels = Buffer.concat([Buffer.alloc(25, 20), Buffer.alloc(1)]);
+    // PS3.3 C.11.1. A 60 HU column separates two 40 HU islands.
+    if (islands) for (let i = 2; i < 25; i += 5) pixels[i] = 30;
     writeFileSync(join(folder, "ct-" + index + ".dcm"), part10(CT, instance, [
       txt(8, 0x60, "CS", "CT"), txt(8, 0x103e, "LO", "Editing series"),
       txt(0x20, 0xd, "UI", "2.25." + uid + "001"), txt(0x20, 0xe, "UI", "2.25." + uid + "002"),
@@ -1690,8 +1692,9 @@ function writeEditingFixtures(folder, uid = 264) {
   }
 }
 
-async function editingPixels(page, marked = [], readback = null) {
-  const expected = Array.from({ length: 25 }, (_, i) => marked.includes(i) ? 148 : 40);
+async function editingPixels(page, marked = [], readback = null, islands = false) {
+  const expected = Array.from({ length: 25 }, (_, i) =>
+    marked.includes(i) ? 148 : (islands && i % 5 === 2 ? 60 : 40));
   const painted = await page.waitForFunction(({ want, capture }) => {
     const canvas = document.querySelector(".cell.active canvas.view");
     if (!canvas || canvas.width !== 5 || canvas.height !== 5) return false;
@@ -2174,6 +2177,78 @@ async function editingWorkflow(url, chromium, scratch, tier = "C", mprFixture = 
       }
     } finally {
       releaseReply();
+    }
+
+    // F-126. Only the left island is connected. The middle column is
+    // outside the inclusive single-value range on every plane.
+    const islands = join(scratch, "islands");
+    mkdirSync(islands);
+    writeEditingFixtures(islands, 126, true);
+    const left = [0, 1, 5, 6, 10, 11, 15, 16, 20, 21];
+    const islandPaint = mask => editingPixels(page, mask, { series: "uid:2.25.126002" }, true);
+    await page.locator("#folder").setInputFiles(islands);
+    await islandPaint([]);
+    await viewerAction(tool, "selectOption", "region-grow");
+    const scope = page.locator("#seg-grow-scope");
+    assert.equal(await scope.inputValue(), "slice");
+    if (receipts) await receipts.reach(page, "#seg-grow-scope");
+    await viewerAction(page.locator("#seg-segment"), "fill", "1");
+    await viewerAction(page.locator("#seg-threshold-start"), "fill", "40");
+    await viewerAction(page.locator("#seg-threshold-end"), "fill", "40");
+    const grow = async x => {
+      const pending = actionReply("region-grow");
+      await mouse([[x, 2.5]]);
+      const response = await pending;
+      assert.ok(response.ok(), await response.text());
+      return response.json();
+    };
+    const slice = await grow(1.5);
+    assert.equal(slice.changed, 10);
+    const grown = await islandPaint(left);
+    await step("ArrowRight", 1);
+    const untouched = await islandPaint([]);
+    await viewerAction(scope, "selectOption", "stack");
+    const stack = await grow(1.5);
+    assert.equal(stack.covered, 30);
+    assert.equal(stack.changed, 20);
+    await step("ArrowRight", 2);
+    const distant = await islandPaint(left);
+    const islandHistory = async (kind, mask) => {
+      const pending = actionReply(kind);
+      await viewerAction(page.locator("#" + kind + "-button"), "click");
+      assert.ok((await pending).ok());
+      return islandPaint(mask);
+    };
+    const reverted = await islandHistory("undo", []);
+    const restored = await islandHistory("redo", left);
+    const delayed = await holdEditReply();
+    try {
+      await mouse([[3.5, 2.5]]);
+      assert.equal(await delayed.held, true);
+      const previous = await page.evaluateHandle(() => segEditJob);
+      assert.equal(await tool.isEnabled(), false);
+      await page.locator("#folder").setInputFiles(replacement);
+      await editingPixels(page, [], { series: "uid:2.25.265002" });
+      assert.equal(await scope.inputValue(), "slice", "replacement resets stack scope");
+      await viewerAction(tool, "selectOption", "brush");
+      await viewerAction(page.locator("#seg-radius"), "fill", "1");
+      const newer = await gesture("brush", [[2.5, 2.5]]);
+      await editingPixels(page, cross);
+      const old = actionReply("region-grow");
+      delayed.release();
+      const late = await old;
+      assert.ok(late.ok());
+      await previous.evaluate(job => job.settled);
+      await previous.dispose();
+      const preserved = await editingPixels(page, cross, { series: "uid:2.25.265002" });
+      assert.equal(await page.evaluate(() => segEditSessions.get(viewports[activeCell].seriesKey).revision),
+        newer.revision);
+      await history("undo", "undo", []);
+      assert.equal(await page.locator("#undo-button").isEnabled(), false);
+      if (receipts) receipts.settle({ grown, untouched, distant, reverted, restored, preserved,
+        counts: [slice.changed, stack.covered, stack.changed] }, "#seg-grow-scope");
+    } finally {
+      delayed.release();
     }
 
     // F-313 S1. A second cell of the same series in 1:1 display cannot edit,

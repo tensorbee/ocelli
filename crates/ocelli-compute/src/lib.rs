@@ -21,6 +21,8 @@ use ocelli_render::{Caps, DeviceState, GpuContext, Tier, compute_available};
 use wgpu::{Buffer, CommandEncoder, Limits};
 
 mod pool;
+mod region;
+pub use region::{GrowError, Region, RegionGrow, classify, grow_cpu};
 
 pub use pool::{BufferPool, ComputeFrame, SizeClass};
 
