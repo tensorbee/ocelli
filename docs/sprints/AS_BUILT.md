@@ -10106,3 +10106,45 @@ navigation, cine and refusal fallback.
 verified 4D stacks. Keep one Image scrubber for ordinary stacks. The
 equipped viewer retained the selected coordinate through axis changes
 and continued to offer the existing CT scrubber.
+
+## F-125, compute dispatch and buffer pools, completed 2026-12-20
+
+**What was built.** The Rust compute crate checks tier eligibility,
+device loss and workgroup limits before a kernel records its commands.
+Callers can select a declared fallback before requesting a GPU. A pool
+preallocates storage and copy buffers in size classes within a caller's
+byte budget. Each outstanding frame holds its bank until the caller's
+submission completes or its unsubmitted command buffer is discarded.
+The device borrow ends before recovery and a new pool uses the replacement
+device. Kernels continue to record on the renderer's device.
+
+**HLD sections implemented.** Sections 22 and 31. Section 22 supplies
+the shared queue and the device loss model. Section 31 supplies the
+kernel signature, tier fallback policy and preallocated size classes.
+
+**Deviations.** No new deviations. D-04, D-07, D-10, D-27 and D-33 apply.
+
+**Crates / packages modified.** `ocelli-compute` and the equipped GPU gate.
+
+**Tests added.** Unit tests cover tier selection, workgroup limits,
+size-class arithmetic, invalid input and budget refusal. Equipped tests
+verify two independently calculated integer sequences through one
+submission, correct admission from device limits, bank ownership before
+and after submission, cancellation, and refusal after physical device
+destruction. The same readback passes on the replacement context.
+
+**Fixture provenance.** Hand-computed synthetic integers. No DICOM input
+or pixel arithmetic.
+
+**Verification.** The Mac ran the physical Tier A tests and the wasm32
+build. The independent source review finished with no outstanding findings.
+The feature receipt records the feature floor and corpus result.
+
+**Tier coverage.** Tier A used the renderer-owned physical adapter.
+Tier B and CPU route to a caller-declared fallback or report unavailable.
+The tier decisions are tested in the native suite.
+
+**LLD updated.** GPU ownership documents dispatch, fallback and retirement.
+
+**User-facing documentation.** The viewer guides remain current. Later
+stories supply the user-facing compute features.

@@ -1252,6 +1252,7 @@ name = "ocelli-compute"
 version = "0.1.1"
 dependencies = [
  "ocelli-render",
+ "pollster",
  "thiserror",
  "trybuild",
  "wgpu",

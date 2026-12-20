@@ -93,7 +93,7 @@ GATES=(
   "quirk-mutations|no|checker-owned quirk mutations fail at their fixed boundaries"
   "corpus-tests|no|the corpus generator and coverage suites, a skip fails it"
   "corpus|no|corpus coverage over the codec registry, then presence and digests"
-  "gpu|YES|native renderer ignored tests, tier A oracle candidate proof (D-04) and the volume worker GPU rows"
+  "gpu|YES|native renderer and compute tests, tier A oracle candidate proof (D-04) and the volume worker GPU rows"
   "oracle|YES|the differential corpus against cornerstone3D (HLD 11, D7)"
 )
 
@@ -865,6 +865,7 @@ run_gate() {
     # default harness runs them on one thread per core, and the gate was
     # therefore doing inside itself what the wave plan forbids between workers.
     gpu)         cargo test -p ocelli-render -- --ignored --test-threads=1 &&
+                 cargo test -p ocelli-compute --test gpu -- --ignored --test-threads=1 &&
                  cargo test -p ocelli-oracle --lib gpu_candidate -- \
                    --ignored --test-threads=1 &&
                  # F-203, S1's ruling after slice C2b review pass 3: the

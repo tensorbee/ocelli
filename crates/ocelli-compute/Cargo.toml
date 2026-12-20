@@ -52,4 +52,5 @@ wgpu = { workspace = true, default-features = false, features = ["std", "parking
 # of the device-ownership contract: the defect stops COMPILING rather than
 # being caught in review. Needs no GPU, so it runs in the CI floor.
 [dev-dependencies]
+pollster = { workspace = true }
 trybuild = { workspace = true }

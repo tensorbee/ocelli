@@ -540,7 +540,7 @@ Kernels sharing the renderer's device, every tier-A kernel carrying a declared f
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-125 | E31.1 | S56 | ocelli-compute: dispatch, buffer pools, device sharing with the renderer | Rust | 10w | F-008 | pending |
+| F-125 | E31.1 | S56 | ocelli-compute: dispatch, buffer pools, device sharing with the renderer | Rust | 10w | F-008 | done |
 | F-126 | E31.2 | S57 | Region growing and interactive segmentation kernels | Rust | 12w | F-125 | pending |
 | F-127 | E31.3 | S58 | Filtering: denoise, smooth, sharpen, gradient | Rust | 10w | F-125 | pending |
 | F-128 | E31.4 | S59 | Per-frame histogram and ROI statistics on GPU | Rust | 8w | F-125 | pending |

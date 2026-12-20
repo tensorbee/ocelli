@@ -1,0 +1,252 @@
+//! F-125 equipped tests. A software adapter cannot qualify this path.
+
+use std::cell::Cell;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use ocelli_compute::{BufferPool, ComputeCtx, ComputeError, Kernel, SizeClass};
+use ocelli_render::{
+    Caps, DeviceState, GpuContext, ResolvedAdapter, Tier, TierRequest, resolve_adapter,
+};
+
+fn opened() -> Result<(ResolvedAdapter, GpuContext), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let mut clock = || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let adapter = pollster::block_on(resolve_adapter(TierRequest::Auto, &mut clock))
+        .ok_or("F-125 requires an equipped Tier A adapter")?;
+    let gpu = pollster::block_on(adapter.open())?;
+    assert!(gpu.supports_compute(), "F-125 requires physical Tier A");
+    Ok((adapter, gpu))
+}
+
+struct AddSequence<'a> {
+    pipeline: &'a wgpu::ComputePipeline,
+    bindings: &'a wgpu::BindGroup,
+    size: [u32; 3],
+    calls: &'a Cell<u32>,
+}
+
+impl Kernel for AddSequence<'_> {
+    fn tier(&self) -> Tier {
+        Tier::A
+    }
+
+    fn workgroup(&self, caps: &Caps) -> [u32; 3] {
+        if caps.compute { self.size } else { [0, 1, 1] }
+    }
+
+    fn dispatch(&self, ctx: &mut ComputeCtx) -> Result<(), ComputeError> {
+        self.calls.set(self.calls.get() + 1);
+        let mut pass = ctx
+            .encoder()
+            .begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(self.pipeline);
+        pass.set_bind_group(0, self.bindings, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn two_gpu_results_share_the_renderer_encoder_and_submission()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, gpu) = opened()?;
+    check_gpu_results(&gpu)
+}
+
+fn check_gpu_results(gpu: &GpuContext) -> Result<(), Box<dyn std::error::Error>> {
+    let device = gpu.device();
+    let mut pool = BufferPool::new(
+        gpu,
+        1,
+        &[SizeClass {
+            bytes: 16,
+            slots: 2,
+        }],
+        32,
+    )?;
+    let mut frame = pool.begin_frame()?;
+    let mut ctx = frame.context();
+    let lanes = ctx.workgroup_1d(4);
+    assert_eq!(lanes, 4, "this fixture requires four invocations");
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("F-125 integer vector"),
+        source: wgpu::ShaderSource::Wgsl(
+            r"
+            @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+            override lanes: u32;
+            @compute @workgroup_size(lanes)
+            fn add(@builtin(global_invocation_id) id: vec3<u32>) {
+                output[id.x] += 7u + 3u * id.x;
+            }
+        "
+            .into(),
+        ),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("F-125 integer vector"),
+        layout: None,
+        module: &shader,
+        entry_point: Some("add"),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[("lanes", f64::from(lanes))],
+            ..Default::default()
+        },
+        cache: None,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("F-125 verification readback"),
+        size: 32,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let calls = Cell::new(0);
+    let limits = device.limits();
+    let invocations = limits.max_compute_invocations_per_workgroup;
+    let x = invocations.min(limits.max_compute_workgroup_size_x);
+    let y = invocations / x + 1;
+    assert!(y <= limits.max_compute_workgroup_size_y);
+    let refused_sizes = [
+        [0, 1, 1],
+        [limits.max_compute_workgroup_size_x + 1, 1, 1],
+        [x, y, 1],
+    ];
+    assert!(matches!(
+        ctx.scratch(0),
+        Err(ComputeError::ScratchUnavailable { bytes: 0 })
+    ));
+    for (offset, repeats) in [(0, 1), (16, 2)] {
+        let buffer = ctx.scratch(16)?;
+        ctx.encoder().clear_buffer(buffer, 0, None);
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        let kernel = AddSequence {
+            pipeline: &pipeline,
+            bindings: &bindings,
+            size: [lanes, 1, 1],
+            calls: &calls,
+        };
+        let before = calls.get();
+        for size in refused_sizes {
+            let invalid = AddSequence { size, ..kernel };
+            assert!(
+                matches!(ctx.dispatch(&invalid), Err(ComputeError::Workgroup { requested }) if requested == size)
+            );
+        }
+        assert_eq!(calls.get(), before);
+        for _ in 0..repeats {
+            ctx.dispatch(&kernel)?;
+        }
+        ctx.encoder()
+            .copy_buffer_to_buffer(buffer, 0, &readback, offset, Some(16));
+    }
+    assert_eq!(calls.get(), 3);
+    assert!(matches!(
+        ctx.scratch(16),
+        Err(ComputeError::ScratchUnavailable { bytes: 16 })
+    ));
+    let commands = frame.finish()?;
+    assert!(matches!(pool.begin_frame(), Err(ComputeError::PoolBusy)));
+    let (tx, rx) = mpsc::channel();
+    commands.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    let submission = gpu.queue().submit([commands]);
+    assert!(matches!(pool.begin_frame(), Err(ComputeError::PoolBusy)));
+    device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    })?;
+    rx.recv_timeout(Duration::from_secs(5))??;
+    let contents = readback.get_mapped_range(..)?;
+    let expected = [7_u32, 10, 13, 16, 14, 20, 26, 32]
+        .map(u32::to_le_bytes)
+        .concat();
+    assert_eq!(&*contents, expected.as_slice());
+    assert!(
+        pool.begin_frame().is_ok(),
+        "GPU completion returns the bank"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn banks_reuse_after_cancellation_and_refuse_after_real_device_loss()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (adapter, gpu) = opened()?;
+    let sizes = [
+        SizeClass {
+            bytes: 63,
+            slots: 1,
+        },
+        SizeClass {
+            bytes: 13,
+            slots: 1,
+        },
+    ];
+    {
+        let mut pool = BufferPool::new(&gpu, 2, &sizes, 160)?;
+        let mut frame = pool.begin_frame()?;
+        let first_identity = frame.context().scratch(13)?.clone();
+        assert_eq!(first_identity.size(), 16);
+        assert_eq!(frame.context().scratch(13)?.size(), 64);
+        drop(frame);
+        let mut reused = pool.begin_frame()?;
+        assert_eq!(reused.context().scratch(13)?, &first_identity);
+        let pending = reused.finish()?;
+        let mut other = pool.begin_frame()?;
+        assert_ne!(other.context().scratch(13)?, &first_identity);
+        let other = other.finish()?;
+        assert!(matches!(pool.begin_frame(), Err(ComputeError::PoolBusy)));
+        drop(pending);
+        let mut recycled = pool.begin_frame()?;
+        assert_eq!(recycled.context().scratch(13)?, &first_identity);
+        gpu.device().destroy();
+        let until = Instant::now() + Duration::from_secs(5);
+        while gpu.state() == DeviceState::Live && Instant::now() < until {
+            let _ = gpu.device().poll(wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(
+            recycled.context().scratch(13),
+            Err(ComputeError::DeviceLost)
+        ));
+        let calls = Cell::new(0);
+        assert!(matches!(
+            recycled.context().dispatch(&CountDispatch(&calls)),
+            Err(ComputeError::DeviceLost)
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(matches!(recycled.finish(), Err(ComputeError::DeviceLost)));
+        drop(other);
+        assert!(matches!(pool.begin_frame(), Err(ComputeError::DeviceLost)));
+    }
+    drop(gpu);
+    let fresh = pollster::block_on(adapter.open())?;
+    check_gpu_results(&fresh)
+}
+
+struct CountDispatch<'a>(&'a Cell<u32>);
+
+impl Kernel for CountDispatch<'_> {
+    fn tier(&self) -> Tier {
+        Tier::A
+    }
+
+    fn workgroup(&self, _caps: &Caps) -> [u32; 3] {
+        [1, 1, 1]
+    }
+
+    fn dispatch(&self, _ctx: &mut ComputeCtx) -> Result<(), ComputeError> {
+        self.0.set(self.0.get() + 1);
+        Ok(())
+    }
+}
