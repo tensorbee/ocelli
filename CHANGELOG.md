@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Changed
 
+- Preview the GPU chunk cost of a proposed 3D zoom in the View sidebar.
+  The estimate shows the selected level, brick counts and byte budget.
+  Apply uses the existing admission checks and keeps the current image
+  when the device refuses the proposed view.
 - The folder viewer adjusts 3D sampling as the level of detail changes.
   Use **Depth** to move through a section of the volume and **Reset view**
   to return to the whole volume. The viewer keeps recently used bricks

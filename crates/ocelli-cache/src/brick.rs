@@ -549,6 +549,21 @@ pub enum AtlasFormat {
     F32,
 }
 
+/// Estimated atlas cells and indirection for one selected view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkFootprint {
+    /// Padded cells touched by the view.
+    pub cells: u32,
+    /// Bytes for all selected padded cells.
+    pub cell_bytes: u64,
+    /// Entries in the complete selected-level grid.
+    pub grid_bricks: u32,
+    /// Bytes for the full indirection table.
+    pub indirection_bytes: u64,
+    /// Cells and indirection together, without reserves or speculation.
+    pub estimated_bytes: u64,
+}
+
 impl AtlasFormat {
     /// Every format a bank can hold, for allocation-free iteration.
     pub const ALL: [Self; 4] = [Self::U8, Self::I16, Self::U16, Self::F32];
@@ -575,6 +590,21 @@ impl AtlasFormat {
     pub const fn cell_bytes(self) -> usize {
         let edge = self.cell_edge() as usize;
         edge * edge * edge * self.bytes_per_voxel() as usize
+    }
+
+    /// Price the selected footprint independently of GPU admission.
+    pub fn chunk_footprint(self, cells: u32, grid_bricks: u32) -> Option<ChunkFootprint> {
+        let cell_bytes = u64::try_from(self.cell_bytes())
+            .ok()?
+            .checked_mul(u64::from(cells))?;
+        let indirection_bytes = u64::from(grid_bricks).checked_mul(4)?;
+        Some(ChunkFootprint {
+            cells,
+            cell_bytes,
+            grid_bricks,
+            indirection_bytes,
+            estimated_bytes: cell_bytes.checked_add(indirection_bytes)?,
+        })
     }
 
     /// The format a brick sample stores in.

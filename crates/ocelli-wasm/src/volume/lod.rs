@@ -163,6 +163,34 @@ impl PyramidState {
             None => Self::Unavailable(LodUnavailable::Descriptors),
         }
     }
+
+    /// Check whether the existing pyramid can be priced, using the F-123
+    /// cost record's state codes. The check never generates a level.
+    pub(super) fn cost_ready(
+        &self,
+        volume: &Volume,
+        resident_bytes: u64,
+        budget: u64,
+    ) -> Result<(), u32> {
+        if !volume.is_complete() {
+            return Err(6); // incomplete-volume
+        }
+        let reason = match self {
+            Self::Generated => return Ok(()),
+            Self::Unavailable(reason) => *reason,
+            Self::Pending(_, None) => LodUnavailable::Refused,
+            Self::Pending(_, Some(bytes)) => {
+                if resident_bytes
+                    .checked_add(*bytes)
+                    .is_some_and(|total| total <= budget)
+                {
+                    return Err(5); // pyramid-pending
+                }
+                LodUnavailable::Budget
+            }
+        };
+        Err(LodReadout::Unavailable(reason).words()[0])
+    }
 }
 
 impl super::VolumeWorker {

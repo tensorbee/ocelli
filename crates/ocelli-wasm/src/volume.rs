@@ -16280,6 +16280,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cost_requires_complete_samples_and_an_already_generated_pyramid() -> Result<(), String> {
+        reset();
+        stage_pyramid_series(41, None, |_| vec![100; 260]);
+        with_worker(|worker| {
+            let staged = worker.staged.first().ok_or("test slices were not staged")?;
+            let records = staged
+                .instances
+                .iter()
+                .map(|slot| {
+                    let parsed =
+                        parse_body(&slot.body).map_err(|error| error.name().to_string())?;
+                    let metadata = project_metadata(&parsed).map_err(|error| error.to_string())?;
+                    plane_record(&metadata).map_err(|error| error.name().to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let candidate = group_planes(records, u64::MAX).map_err(|error| error.to_string())?;
+            let mut volume =
+                Volume::assemble_planes(candidate).map_err(|error| error.to_string())?;
+            let generated = lod::PyramidState::Generated;
+            for slice in 0..2 {
+                volume
+                    .place(slice, &[0; 520])
+                    .map_err(|error| error.to_string())?;
+            }
+            assert_eq!(volume.present_count(), 2);
+            assert_eq!(generated.cost_ready(&volume, 0, u64::MAX), Err(6));
+            volume
+                .place(2, &[0; 520])
+                .map_err(|error| error.to_string())?;
+            let ready_bytes = 264;
+            let pending = lod::PyramidState::Pending(Vec::new(), Some(ready_bytes));
+            assert_eq!(pending.cost_ready(&volume, 100, 100 + ready_bytes), Err(5));
+            assert_eq!(pending.cost_ready(&volume, 100, 99 + ready_bytes), Err(3));
+            assert_eq!(generated.cost_ready(&volume, 100, u64::MAX), Ok(()));
+            Ok(())
+        })
+        .ok_or_else(|| "volume worker unavailable".to_string())?
+    }
+
     fn readout(handle: u32, mmpp: f64) -> Option<(lod::LodReadout, u64)> {
         with_worker(|worker| {
             let mut keys = Vec::with_capacity(2);

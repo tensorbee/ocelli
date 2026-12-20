@@ -67,6 +67,21 @@ fn the_atlas_cell_is_the_padded_allocated_backing() {
 }
 
 #[test]
+fn the_chunk_estimate_charges_padded_cells_and_the_full_indirection_grid() {
+    // HLD 30. Three visible U16 cells occupy 3 * 64^3 * 2 bytes
+    // even at a clipped edge. Every one of the 12 grid entries costs 4 bytes.
+    let footprint = AtlasFormat::U16.chunk_footprint(3, 12);
+    assert!(footprint.is_some());
+    if let Some(footprint) = footprint {
+        assert_eq!(footprint.cells, 3);
+        assert_eq!(footprint.grid_bricks, 12);
+        assert_eq!(footprint.cell_bytes, 1_572_864);
+        assert_eq!(footprint.indirection_bytes, 48);
+        assert_eq!(footprint.estimated_bytes, 1_572_912);
+    }
+}
+
+#[test]
 fn the_bank_capacity_is_the_largest_padded_pack_inside_the_budget() {
     let mut residency = bank(512);
     assert!(residency.charge_indirection(1, 2_592).is_ok());

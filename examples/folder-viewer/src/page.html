@@ -1437,6 +1437,18 @@
   </div>
   <section id="ecg-controls" hidden aria-label="Waveform controls"></section>
   <div role="tabpanel" id="sidebar-panel-view" aria-labelledby="sidebar-tab-view" class="sidebar-panel">
+  <section id="ray-cost" role="group" aria-label="Chunk cost" hidden>
+    <h2>CHUNK COST</h2>
+    <label class="profile-row">Proposed zoom
+      <input id="ray-cost-zoom" type="number" min="0.125" step="any" value="1" required>
+    </label>
+    <div class="sidebar-actions">
+      <button id="ray-cost-preview" type="button">Preview</button>
+      <button id="ray-cost-apply" type="button" disabled>Apply</button>
+      <button id="ray-cost-cancel" type="button">Cancel</button>
+    </div>
+    <p id="ray-cost-summary" class="note-text" role="status"></p>
+  </section>
   <section>
     <h2>WINDOW</h2>
     <div id="window-list"></div>
@@ -2243,6 +2255,14 @@ let headerMatchAt = -1;
 let nextNote = 1;
 let selected = null;
 let drag = null;
+const rayCostPanel = document.getElementById("ray-cost");
+const rayCostZoom = document.getElementById("ray-cost-zoom");
+const rayCostPreview = document.getElementById("ray-cost-preview");
+const rayCostApply = document.getElementById("ray-cost-apply");
+const rayCostCancel = document.getElementById("ray-cost-cancel");
+const rayCostSummary = document.getElementById("ray-cost-summary");
+let rayCostProposal = null;
+let rayCostShownSummary = "";
 let draft = null;
 // The ring the last batched spline or livewire preview request returned,
 // drawn until the next frame's request replaces it.
@@ -12760,6 +12780,7 @@ async function scheduleLive(vp) {
   // animation frame's batched flush. No grey trial is fetched.
   if (mprCell(vp)) {
     vp.mprWindowDirty = true;
+    if (vp.mprMode === "ray") volumeClearRayCost(vp);
     volumeSchedule();
     return;
   }
@@ -19282,6 +19303,7 @@ function syncActiveOutline() {
 
 function syncControls() {
   const vp = activeViewport();
+  volumeSyncRayCost();
   syncSegEditor();
   remoteSyncPresets();
   if (remoteOwns(vp)) checksShown(checksRemoteTarget(vp));
@@ -21323,6 +21345,7 @@ function volumeReply(message, source) {
     const vp = viewports[message.viewport];
     if (vp?.mprCaptureSent === message.id && vp.mprGeneration === message.generation) {
       vp.mprCaptureReplied = message.id;
+      if (vp.cell === activeCell && vp.mprMode === "ray") volumeSyncRayCost();
     }
   }
   const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
@@ -21420,6 +21443,7 @@ function volumeFlush() {
   for (const vp of shownViewports()) {
     if (!mprCell(vp) || !vp.mprResidency || vp.mprSegPending) continue;
     if (vp.mprFusion && vp.mprMode !== "ray" && volumeFusionFlush(vp)) continue;
+    volumeFlushRayCost(vp);
     if (vp.mprResizeDirty) {
       vp.mprResizeDirty = false;
       volumeSendResize(vp);
@@ -22094,7 +22118,9 @@ function volumeSetMode(vp, mode, remoteSource) {
     // A fresh entry starts at the fit, so no earlier capacity retry is current.
     vp.mprCapacityZoom = 0;
     if (mode === "ray" || vp.mprMode === "ray" || vp.mprMode === "solid") vp.mprSendSeq += 1;
+    const leavingRay = vp.mprMode === "ray";
     vp.mprMode = mode;
+    if (leavingRay || mode === "ray") volumeClearRayCost(vp);
     if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
     // D2: the mode change marks the plane dirty and clears the previous
     // plane's facts, so the batched flush sends the new plane and no old
@@ -22237,6 +22263,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  const leavingRay = vp.mprMode === "ray";
   if (vp.pendingCapture?.volume) retireCapture(vp);
   volumeFusionSourceLeaving(vp);
   if ((vp.mprMode === "ray" || vp.mprMode === "solid") && drag?.volumeRay && drag.cell === vp.cell) drag = null;
@@ -22263,6 +22290,7 @@ function volumeLeaveCell(vp) {
     if (vp.remoteDisplayed) vp.dom.remoteWrap.hidden = false;
   }
   vp.mprMode = null;
+  if (leavingRay) volumeClearRayCost(vp);
   vp.mprSeg = null;
   vp.mprSegPending = null;
   vp.mprBetween = null;
@@ -22826,6 +22854,7 @@ function volumeLayout(vp) {
   vp.mprSentHeight = height;
   vp.mprSentDpr = dpr;
   vp.mprResizeDirty = true;
+  volumeClearRayCost(vp);
   volumeSchedule();
 }
 
@@ -22855,6 +22884,7 @@ function volumeSyncDepthControl(vp) {
 
 function volumeSetRayControls(vp, controls) {
   if (vp.mprMode !== "ray" && vp.mprMode !== "solid") return;
+  volumeClearRayCost(vp);
   vp.mprRayControls = { ...(vp.mprRayControls || volumeRayFit()), ...controls };
   volumeSyncDepthControl(vp);
   vp.mprPlaneDirty = true;
@@ -22868,6 +22898,133 @@ function volumeRayAppearanceShown(vp) {
     && vp.mprRayFacts.generation === vp.mprGeneration;
 }
 
+function volumeRayCostSettled(vp) {
+  return volumeRayAppearanceShown(vp) && vp.mprRaySettledSeq === vp.mprSendSeq &&
+    vp.mprCaptureSent === vp.mprCaptureReplied &&
+    !vp.mprPlaneDirty && !vp.mprResizeDirty && !vp.mprWindowDirty && !vp.mprMaxDirty &&
+    !vp.mprRayAppearanceFlight &&
+    vp.mprRayFacts.width === Math.round(vp.mprSentWidth * vp.mprSentDpr) &&
+    vp.mprRayFacts.height === Math.round(vp.mprSentHeight * vp.mprSentDpr);
+}
+
+function volumeRayCostCurrent(proposal, vp) {
+  return proposal.vp === vp && vp.mprMode === "ray" && proposal.worker === volumeWorker &&
+    proposal.generation === vp.mprGeneration && proposal.residencyId === vp.mprResidency &&
+    proposal.snapshot === vp.mprShownSnap && proposal.appearance === vp.mprRayAppearance &&
+    proposal.width === vp.mprSentWidth && proposal.height === vp.mprSentHeight &&
+    proposal.dpr === vp.mprSentDpr;
+}
+
+function volumeSyncRayCost() {
+  const vp = activeViewport();
+  const shown = vp?.mprMode === "ray";
+  if (rayCostProposal && !volumeRayCostCurrent(rayCostProposal, vp)) rayCostProposal = null;
+  if (rayCostPanel.hidden === shown) rayCostPanel.hidden = !shown;
+  const pending = rayCostProposal?.applying || !shown || !volumeRayCostSettled(vp);
+  const previewDisabled = pending || Boolean(rayCostProposal?.waiting) || !rayCostZoom.validity.valid;
+  const applyDisabled = pending || !rayCostProposal?.facts;
+  const cancelDisabled = !rayCostProposal || Boolean(rayCostProposal.applying);
+  const editingDisabled = Boolean(rayCostProposal?.applying);
+  if (rayCostZoom.disabled !== editingDisabled) rayCostZoom.disabled = editingDisabled;
+  if (rayCostPreview.disabled !== previewDisabled) rayCostPreview.disabled = previewDisabled;
+  if (rayCostApply.disabled !== applyDisabled) rayCostApply.disabled = applyDisabled;
+  if (rayCostCancel.disabled !== cancelDisabled) rayCostCancel.disabled = cancelDisabled;
+  const summary = rayCostProposal?.summary || "";
+  if (rayCostShownSummary !== summary) {
+    rayCostShownSummary = summary;
+    rayCostSummary.textContent = summary;
+  }
+}
+
+function volumeClearRayCost(vp) {
+  if (rayCostProposal?.vp === vp) rayCostProposal = null;
+  if (vp?.cell === activeCell) volumeSyncRayCost();
+}
+
+function volumePreviewRayCost() {
+  const vp = activeViewport();
+  if (!vp || !volumeRayCostSettled(vp) || !rayCostZoom.validity.valid ||
+      !Number.isFinite(rayCostZoom.valueAsNumber)) return;
+  if (rayCostProposal && volumeRayCostCurrent(rayCostProposal, vp) &&
+      (rayCostProposal.waiting || rayCostProposal.facts) &&
+      rayCostProposal.controls.zoom === rayCostZoom.valueAsNumber) return;
+  const id = volumeNextId++;
+  const proposal = {
+    vp, worker: volumeWorker, generation: vp.mprGeneration, residencyId: vp.mprResidency,
+    snapshot: vp.mprShownSnap, appearance: vp.mprRayAppearance,
+    width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+    controls: { ...vp.mprShownSnap.controls, zoom: rayCostZoom.valueAsNumber },
+    summary: "Estimating chunk cost…", waiting: true,
+  };
+  rayCostProposal = proposal;
+  volumeSyncRayCost();
+  const sent = volumeSend({
+    kind: "ray-cost", id, sequence: id, viewport: vp.cell, series: volumeViewportSeries(vp),
+    generation: proposal.generation, residencyId: proposal.residencyId, ...proposal.controls,
+  }, null, (reply) => {
+    if (rayCostProposal !== proposal) return;
+    if (!volumeRayCostCurrent(proposal, activeViewport()) || !volumeRayCostSettled(vp)) {
+      volumeClearRayCost(vp);
+      return;
+    }
+    proposal.waiting = false;
+    if (reply?.ok === true && reply.kind === "rayCost" && reply.id === id &&
+        reply.sequence === id && reply.viewport === vp.cell && reply.generation === proposal.generation &&
+        reply.residencyId === proposal.residencyId) {
+      proposal.facts = reply;
+      proposal.summary = `Level ${reply.level}, ${reply.visible} of ${reply.total} bricks. ` +
+        `Estimated footprint ${reply.estimatedBytes} bytes: ${reply.cellBytes} bytes for padded cells, ` +
+        `${reply.indirectionBytes} bytes for indirection. GPU budget ${reply.budgetBytes} bytes, ${reply.usedBytes} used.`;
+    } else {
+      proposal.summary = `Chunk cost unavailable (${reply?.name ?? "no-view"}).`;
+    }
+    volumeSyncRayCost();
+  });
+  if (!sent && rayCostProposal === proposal) {
+    proposal.waiting = false;
+    proposal.summary = "Chunk cost unavailable (no-view).";
+    volumeSyncRayCost();
+  }
+}
+
+function volumeApplyRayCost() {
+  const proposal = rayCostProposal;
+  const vp = activeViewport();
+  if (!proposal?.facts || proposal.applying || !volumeRayCostCurrent(proposal, vp) ||
+      !volumeRayCostSettled(vp)) return;
+  proposal.applying = true;
+  volumeSchedule();
+  volumeSyncRayCost();
+}
+
+function volumeFlushRayCost(vp) {
+  const proposal = rayCostProposal;
+  if (proposal?.vp !== vp || !proposal.applying || proposal.seq !== undefined) return;
+  if (vp.cell !== activeCell || !volumeRayCostCurrent(proposal, vp)) {
+    volumeClearRayCost(vp);
+    return;
+  }
+  // A panel can resize the live cell before its ResizeObserver runs.
+  volumeLayout(vp);
+  if (rayCostProposal !== proposal || !volumeRayCostSettled(vp)) {
+    volumeClearRayCost(vp);
+    return;
+  }
+  vp.mprRayControls = proposal.controls;
+  volumeSyncDepthControl(vp);
+  volumeSendRay(vp, proposal);
+}
+
+rayCostZoom.addEventListener("input", () => volumeClearRayCost(activeViewport()));
+rayCostPreview.addEventListener("click", volumePreviewRayCost);
+rayCostApply.addEventListener("click", volumeApplyRayCost);
+rayCostCancel.addEventListener("click", () => volumeClearRayCost(activeViewport()));
+rayCostPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || rayCostProposal?.applying) return;
+  event.stopPropagation();
+  volumeClearRayCost(activeViewport());
+});
+
 function volumeSendRayAppearance(vp, change, after) {
   if (!volumeWorker || !volumeRayAppearanceShown(vp) || vp.mprRayAppearanceFlight) return false;
   const flight = {
@@ -22875,6 +23032,7 @@ function volumeSendRayAppearance(vp, change, after) {
     seriesKey: vp.mprSeriesKey, viewport: vp.cell, id: volumeNextId++,
   };
   vp.mprRayAppearanceFlight = flight;
+  volumeClearRayCost(vp);
   volumeRenderRayAppearance(vp);
   const sent = volumeSend({ kind: "rayAppearance", id: flight.id, generation: flight.generation,
     viewport: flight.viewport, series: volumeViewportSeries(vp), residencyId: flight.residencyId, change }, null, (reply) => {
@@ -22900,6 +23058,7 @@ function volumeSendRayAppearance(vp, change, after) {
     // finishes. Only publish to the UI if that ray is still displayed.
     if (!volumeRayAppearanceShown(vp)) { volumeRayAppearanceBusy(vp); return; }
     volumeRenderRayAppearance(vp);
+    if (vp.cell === activeCell) volumeSyncRayCost();
     if (applied) after?.(reply);
     else volumeRefuseSentence(reply?.ok === false ? reply : { name: "ray-not-presented" });
   });
@@ -23020,10 +23179,12 @@ function volumeRayAppearanceAction(vp, target) {
   volumeSendRayAppearance(vp, { kind: "clip", planes });
 }
 
-function volumeSendRay(vp) {
+function volumeSendRay(vp, proposal = null) {
   const generation = vp.mprGeneration;
   const seq = ++vp.mprSendSeq;
   const controls = vp.mprRayControls || volumeRayFit();
+  if (proposal) proposal.seq = seq;
+  else if (rayCostProposal?.vp === vp) volumeClearRayCost(vp);
   volumeSend({
     kind: "ray", id: volumeNextId++, generation, viewport: vp.cell,
     series: volumeViewportSeries(vp), ...controls,
@@ -23038,6 +23199,8 @@ const VOLUME_RAY_CAPACITY_ZOOM = 8;
 
 function volumeRayReply(vp, generation, seq, reply, controls) {
   if (vp.mprMode !== "ray" || generation !== vp.mprGeneration || seq !== vp.mprSendSeq) return;
+  vp.mprRaySettledSeq = seq;
+  const proposed = rayCostProposal?.vp === vp && rayCostProposal.seq === seq ? rayCostProposal : null;
   const capacityZoom = vp.mprCapacityZoom || 0;
   vp.mprCapacityZoom = 0;
   if (reply?.ok !== true || reply.kind !== "rayFacts" || reply.residencyId !== vp.mprResidency) {
@@ -23061,6 +23224,12 @@ function volumeRayReply(vp, generation, seq, reply, controls) {
       volumeLeaveCell(vp);
     }
     volumeRefuseSentence(reply, vp.mprShownSnap?.mode === "ray");
+    if (proposed && rayCostProposal === proposed) {
+      proposed.applying = false;
+      proposed.seq = undefined;
+      if (reply?.name !== "ray-pressure" && reply?.name !== "ray-capacity") rayCostProposal = null;
+    }
+    if (vp.cell === activeCell) volumeSyncRayCost();
     return;
   }
   if (capacityZoom && reply.zoom === capacityZoom) {
@@ -23096,6 +23265,8 @@ function volumeRayReply(vp, generation, seq, reply, controls) {
     vp.mprPlaneDirty = true;
     volumeSchedule();
   }
+  if (proposed && rayCostProposal === proposed) rayCostProposal = null;
+  if (vp.cell === activeCell) volumeSyncRayCost();
 }
 
 function volumeSendSolid(vp, kind, fields) {
@@ -23384,6 +23555,7 @@ function volumeSendWindow(vp) {
       syncVolumeBar(vp);
     }
   } : null);
+  if (vp.mprMode === "ray") volumeClearRayCost(vp);
   // The commit and the drag preview repaint the corners from the state
   // the reader set, D4: the window reply carries no numbers, so the shown
   // window is the commit's own until the next facts reply confirms it.
@@ -23533,6 +23705,7 @@ function volumePoint(vp, event) {
 function syncVolumeBar(vp) {
   const dom = vp && vp.dom;
   if (!dom || !dom.mprBar) return;
+  if (vp.cell === activeCell) volumeSyncRayCost();
   const source = vp.remoteDisplayed
     ? Boolean(vp.remoteMprSource)
     : Boolean(vp.mprRemote || (vp.seriesKey && seriesByKey.has(vp.seriesKey)));

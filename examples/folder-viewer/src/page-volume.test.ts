@@ -57,7 +57,8 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     names = [...new Set([...names, "volumeFusionSourceLeaving", "volumeFusionLeave"])];
   }
   if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture"])];
-  const context = createContext({ remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, ...globals });
+  if (names.includes("volumeFlush")) names = [...new Set([...names, "volumeFlushRayCost"])];
+  const context = createContext({ remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, rayCostProposal: null, volumeClearRayCost: vi.fn(), volumeSyncRayCost: vi.fn(), ...globals });
   for (const [name, text] of constants) {
     if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }
@@ -73,6 +74,35 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     return fn(...args);
   } };
 }
+
+describe("F123 proposed chunk cost", () => {
+  it("defers the proposed camera until the addressed frame flush", () => {
+    const held = { zoom: 1 };
+    const proposed = { zoom: 2 };
+    const vp = { cell: 0, mprRayControls: held, mprResizeDirty: false };
+    const setControls = vi.fn((_vp: typeof vp, controls: typeof held) => { vp.mprRayControls = controls; });
+    const schedule = vi.fn();
+    const clear = vi.fn();
+    const send = vi.fn();
+    const p = page(["volumeApplyRayCost", "volumeFlushRayCost"], {
+      activeCell: 0,
+      activeViewport: () => vp, volumeRayCostCurrent: () => true,
+      volumeRayCostSettled: () => !vp.mprResizeDirty, volumeSyncDepthControl: vi.fn(), volumeLayout: vi.fn(),
+      volumeClearRayCost: clear, volumeSendRay: send,
+      volumeSetRayControls: setControls, volumeSchedule: schedule,
+      rayCostProposal: { vp, controls: proposed, facts: {} },
+    });
+    p.call("volumeApplyRayCost");
+    expect(vp.mprRayControls).toBe(held);
+    expect(setControls).not.toHaveBeenCalled();
+    expect(schedule).toHaveBeenCalledOnce();
+    vp.mprResizeDirty = true;
+    p.call("volumeFlushRayCost", vp);
+    expect(clear).toHaveBeenCalledWith(vp);
+    expect(vp.mprRayControls).toBe(held);
+    expect(send).not.toHaveBeenCalled();
+  });
+});
 
 describe("F251 MPR segmentation publication", () => {
   it("offers Surface Segmentation as an overlay and isolates its outline style", () => {

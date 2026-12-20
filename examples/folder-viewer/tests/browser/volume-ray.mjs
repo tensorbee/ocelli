@@ -54,6 +54,11 @@ const WEBGL_COUNT_WRAP = `
         console.log("[gpucount] brick upload");
         return upload.apply(this, uploadArgs);
       };
+      const bind = result.bindTexture;
+      result.bindTexture = function (target, texture) {
+        if (target === this.TEXTURE_3D && texture) console.log("[gpucount] ray binding");
+        return bind.call(this, target, texture);
+      };
     }
     return result;
   };
@@ -72,6 +77,11 @@ const WEBGPU_LIMIT_WRAP = `
   self.GPUQueue.prototype.writeTexture = function (destination, ...args) {
     if (destination.texture.dimension === "3d") console.log("[gpucount] brick upload");
     return upload.call(this, destination, ...args);
+  };
+  const bind = self.GPUDevice.prototype.createBindGroup;
+  self.GPUDevice.prototype.createBindGroup = function (descriptor) {
+    if (descriptor.label === "ocelli volume ray source") console.log("[gpucount] ray binding");
+    return bind.call(this, descriptor);
   };
 })();
 `;
@@ -306,7 +316,7 @@ async function postLifecycleRequest(page, fields) {
     const latest = fields.viewport === undefined ? window.lifecycleRay : window.rayInputs[fields.viewport];
     if (!latest) throw new Error("the requested viewport has no observed ray input");
     window.lifecycleWorker.postMessage({ generation: latest.generation, viewport: latest.viewport, id,
-      ...(["ray", "window", "rayAppearance"].includes(fields.kind) ? { series: latest.series } : {}), ...fields });
+      ...(["ray", "window", "rayAppearance", "ray-cost"].includes(fields.kind) ? { series: latest.series } : {}), ...fields });
     window.lifecycleWorker.postMessage({ kind: "status", id: window.lifecycleId++ });
     return id;
   }, fields);
@@ -437,6 +447,12 @@ function recordWorkerMessages() {
             event.stopImmediatePropagation();
             return;
           }
+          if (window.holdRayCostReply === true && data.kind === "rayCost") {
+            window.holdRayCostReply = false;
+            window.heldRayCostReply = { worker: this, receive: this.onmessage, data };
+            event.stopImmediatePropagation();
+            return;
+          }
           if (window.holdAppearanceReply === true && data.kind === "rayAppearanceFacts" && data.id < 100000) {
             window.holdAppearanceReply = false;
             window.heldAppearanceReply = { worker: this, receive: this.onmessage, data };
@@ -471,7 +487,7 @@ function recordWorkerMessages() {
           // F-122, AC3. The focused negative control turns the lookahead off
           // on every ray request from this page.
           if (window.__ocelliRayPrefetchOff === true) message.prefetch = false;
-          window.rayInputHistory.push({ id: message.id, depth: message.depth, prefetch: message.prefetch });
+          window.rayInputHistory.push({ id: message.id, depth: message.depth, prefetch: message.prefetch, zoom: message.zoom });
           if (message.id < 100000) {
             window.lifecycleRay = message;
             window.rayInputs[message.viewport] = message;
@@ -1254,6 +1270,7 @@ async function rayAdmission(page, folder, adapter, tier) {
     acquired.fingerprint, "the admitted ray drew a real volume, not the acquired frame");
   console.log(`The ${target}-brick visible set drew complete from the atlas, above the ${oldSlots} former direct slots on ${line}`);
   await rayCulling(page, folder, adapter, tier, target, atlasCells);
+  if (tier === "B") await chunkCostCapacity(page, folder);
   await raySeams(page, folder);
 }
 
@@ -1349,6 +1366,7 @@ async function rayPrefetch(page, gpu, url, folder, forceWebGl, tier) {
     `the prefetched cells were reused ${JSON.stringify([again.hits, next.hits])}`);
   assert.ok(next.speculativePromotions > again.speculativePromotions,
     `the accepted bind promoted the prefetched cells ${JSON.stringify([again.speculativePromotions, next.speculativePromotions])}`);
+  await priceHeldRay(page, next, "selected Depth band without speculative bricks");
   // The disabled control runs on a fresh cold page after the enabled page
   // releases its device: the same forward band pays the mandatory upload the
   // enabled run prefetched.
@@ -1651,6 +1669,195 @@ function assertBudget(reply, label) {
     `${label}: peak ${reply.peakBytes} below used ${reply.usedBytes}`);
 }
 
+async function chunkCostProposal(page, adapter) {
+  const form = page.getByRole("group", { name: "Chunk cost" });
+  assert.equal(await form.count(), 1, "the active 3D View sidebar exposes a chunk-cost proposal");
+  await form.waitFor({ state: "visible" });
+  const preview = form.getByRole("button", { name: "Preview" });
+  const apply = form.getByRole("button", { name: "Apply" });
+  const zoom = form.getByRole("spinbutton", { name: "Proposed zoom" });
+  const summary = form.getByRole("status");
+  assert.equal(await apply.isEnabled(), false);
+  await zoom.fill("");
+  assert.equal(await preview.isEnabled(), false, "an empty proposed zoom cannot be priced");
+  await page.waitForFunction(() => window.volumeRayCostSettled(viewports[0]));
+  const { residencyId, azimuthDeg, elevationDeg, panXmm, panYmm, depth } = await page.evaluate(() => ({
+    ...viewports[0].mprShownSnap.controls, residencyId: viewports[0].mprResidency,
+  }));
+  const refused = await postLifecycleRequest(page, { kind: "ray-cost", residencyId, sequence: 21,
+    azimuthDeg, elevationDeg, panXmm: panXmm + 1, panYmm, zoom: 2, depth });
+  assert.equal(refused.name, "ray-camera", "a different pan cannot be priced as a zoom proposal");
+  await zoom.fill("1.5");
+  for (const name of ["pyramid-pending", "pyramid-budget", "incomplete-volume"]) {
+    await page.evaluate(() => { window.holdRayCostReply = true; });
+    await preview.click();
+    await page.waitForFunction(() => Boolean(window.heldRayCostReply));
+    await page.evaluate((name) => {
+      const { worker, receive, data } = window.heldRayCostReply;
+      window.heldRayCostReply = null;
+      receive.call(worker, new window.MessageEvent("message", { data: {
+        id: data.id, kind: "status", ok: false, name,
+      } }));
+    }, name);
+    assert.equal(await summary.textContent(), `Chunk cost unavailable (${name}).`);
+    assert.equal(await apply.isEnabled(), false, `the View control cannot apply a ${name} estimate`);
+  }
+  const nativeActivity = () => adapter.filter((line) => /brick upload|ray binding/.test(line)).length;
+  assert.ok(nativeActivity() > 0, "the worker observer has witnessed real GPU ray activity");
+  const count = nativeActivity();
+  const requests = await page.evaluate(() => window.rayInputHistory.length);
+  const before = await lastOwnId(page);
+  const drawn = await snapshot(page);
+  const lod = page.locator(`${CELL} .mpr-ray-lod`);
+  const label = await lod.textContent();
+  await page.evaluate(() => { window.holdRayCostReply = true; });
+  await zoom.fill("1.5");
+  await preview.click();
+  await page.waitForFunction(() => Boolean(window.heldRayCostReply));
+  await zoom.fill("2");
+  await page.evaluate(() => {
+    const { worker, receive, data } = window.heldRayCostReply;
+    receive.call(worker, new window.MessageEvent("message", { data }));
+    window.heldRayCostReply = null;
+  });
+  assert.equal(await form.getByRole("status").textContent(), "");
+  assert.equal(await apply.isEnabled(), false, "a late price cannot restore a superseded proposal");
+  await preview.click();
+  await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+  const priced = (await summary.textContent()).match(
+    /Level (\d+), (\d+) of (\d+) bricks\. Estimated footprint (\d+) bytes: (\d+) bytes for padded cells, (\d+) bytes for indirection\. GPU budget (\d+) bytes, (\d+) used/,
+  );
+  assert.ok(priced, "the user can read every estimate and budget field");
+  const [level, visible, total, footprint, cells, indirection, budget, used] = priced.slice(1).map(Number);
+  assert.equal(cells, visible * 524_288, "the signed 16-bit fixture charges padded 64-cubed cells");
+  assert.equal(indirection, 4 * total, "indirection covers all bricks at the proposed level");
+  assert.equal(footprint, cells + indirection);
+  assert.ok(budget > 0 && used <= budget);
+  assert.equal(await lastOwnId(page), before, "preview did not receive a draw reply");
+  assert.equal(await page.evaluate(() => window.rayInputHistory.length), requests, "preview sent no ray");
+  assert.equal(nativeActivity(), count, "preview neither bound volume data nor uploaded any bricks");
+  assert.equal((await snapshot(page)).fingerprint, drawn.fingerprint);
+  assert.equal(await lod.textContent(), label);
+  assert.equal(await apply.isEnabled(), true);
+  await preview.focus();
+  await page.keyboard.press("Escape");
+  assert.equal(await apply.isEnabled(), false);
+  await preview.press("Enter");
+  await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+  const applyRequestIndex = await page.evaluate(() => window.rayInputHistory.length);
+  await apply.click();
+  const request = await page.waitForFunction((index) => window.rayInputHistory[index], applyRequestIndex);
+  assert.equal((await request.jsonValue()).zoom, 2, "Apply sends the priced zoom");
+  const settled = await ownRay(page, before, { zoom: 2 });
+  assert.equal(settled.lod.level, level);
+  assert.equal(settled.lod.visibleBricks, visible);
+  assert.equal(settled.lod.totalBricks, total);
+  assertBudget(settled, "applied chunk-cost proposal");
+  assert.equal(await apply.isEnabled(), false);
+  await page.locator(`${CELL} .mpr-ray-reset`).click();
+  await ownRay(page, settled.id, { zoom: 1 });
+  await preview.click();
+  await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+  const race = await page.evaluate(() => {
+    const oldWidth = viewports[0].mprSentWidth;
+    const requests = window.rayInputHistory.length;
+    document.getElementById("ray-cost-apply").click();
+    document.body.style.transition = "none";
+    document.body.style.setProperty("--left", "320px");
+    window.volumeFlush();
+    return { oldWidth, newWidth: viewports[0].mprSentWidth, sent: window.rayInputHistory.slice(requests) };
+  });
+  assert.notEqual(race.oldWidth, race.newWidth, "the Series panel changed the live extent before its observer");
+  assert.equal(race.sent.length, 0, "Apply did not send the zoom at an unpriced extent");
+  assert.equal(await apply.isEnabled(), false);
+  await page.waitForFunction(() => window.volumeRayCostSettled(viewports[0]));
+  await page.evaluate(() => {
+    document.body.style.removeProperty("--left");
+    window.relayout();
+    document.body.style.removeProperty("transition");
+  });
+  await page.waitForFunction(() => window.volumeRayCostSettled(viewports[0]));
+  console.log(`F-123: zoom 2 priced level ${level}, ${visible} of ${total} bricks, ${footprint} bytes. ` +
+    "Preview preserved the frame, and Escape and resize discarded the proposal.");
+}
+
+async function priceHeldRay(page, ray, label) {
+  const form = page.getByRole("group", { name: "Chunk cost" });
+  await form.getByRole("spinbutton", { name: "Proposed zoom" }).fill(String(ray.zoom));
+  await form.getByRole("button", { name: "Preview" }).click();
+  const summary = form.getByRole("status");
+  await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+  assert.match(await summary.textContent(), new RegExp(`^Level ${ray.lod.level}, ${ray.totalBricks} of ${ray.lod.totalBricks} bricks`), label);
+  await form.getByRole("button", { name: "Cancel" }).click();
+  console.log(`F-123 estimate matched ${label}, ${ray.totalBricks} visible bricks`);
+}
+
+async function chunkCostCapacity(page, folder) {
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 1620, height: 950 });
+  const large = mkdtempSync(join(folder, "cost-capacity-"));
+  for (let index = 0; index < 3; index += 1) {
+    writeFileSync(join(large, `6-${index}.dcm`), signedSlice(6, index, 5000, 1450,
+      (x, y) => (Math.floor(x / 16) % 2 ? 210 : -110) + (y % 64 < 32 ? 0 : 40)));
+  }
+  await page.locator("#folder").setInputFiles(large);
+  await page.locator("#series-list button", { hasText: "#6" }).first().click();
+  await page.waitForFunction(() => viewports[0]?.imageWidth === 5000);
+  await mode(page, "ray");
+  await page.waitForFunction(() => window.volumeRayCostSettled(viewports[0]));
+  const held = await snapshot(page);
+  const { zoom: heldZoom, millimetresPerPixel } = await page.evaluate(() => viewports[0].mprRayFacts);
+  const form = page.getByRole("group", { name: "Chunk cost" });
+  const field = form.getByRole("spinbutton", { name: "Proposed zoom" });
+  const preview = form.getByRole("button", { name: "Preview" });
+  const apply = form.getByRole("button", { name: "Apply" });
+  const summary = form.getByRole("status");
+  const estimates = [];
+  // The fixture's level-1 columns are approximately 2.4 mm apart. Offer
+  // a zoom just finer than that threshold, while the hull still covers
+  // many level-0 cells on the physical framebuffer.
+  const nearLevelZero = heldZoom * millimetresPerPixel / 2.4;
+  for (const scale of [1.01, 1.05, 1.1]) {
+    const zoom = nearLevelZero * scale;
+    await field.fill(String(zoom));
+    await preview.click();
+    await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+    const price = (await summary.textContent()).match(
+      /Level \d+, (\d+) of \d+ bricks\. Estimated footprint (\d+) bytes:.*GPU budget (\d+) bytes/,
+    );
+    assert.ok(price, "the user can compare the estimate and GPU budget");
+    const [visible, footprint, budget] = price.slice(1).map(Number);
+    estimates.push({ zoom, visible, footprint, budget });
+    if (footprint > budget) break;
+  }
+  const priced = estimates.at(-1);
+  assert.ok(priced.footprint > priced.budget, `fixture never reached the GPU budget: ${JSON.stringify(estimates)}`);
+  console.log(`F-123 pressure case: held zoom ${heldZoom}, ${priced.visible} bricks priced at zoom ${priced.zoom}`);
+  let before = await lastOwnId(page);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const requestIndex = await page.evaluate(() => window.rayInputHistory.length);
+    await apply.click();
+    const next = await page.waitForFunction((index) => window.rayInputHistory[index], requestIndex, { timeout: 15_000 });
+    const request = await next.jsonValue();
+    assert.equal(request.zoom, priced.zoom, "the attempted zoom matches the over-capacity estimate");
+    const receipt = await page.waitForFunction((id) => window.rayReplies.find((reply) => reply.id === id),
+      request.id, { timeout: 30_000 });
+    const refused = await receipt.jsonValue();
+    assert.ok(["ray-capacity", "ray-pressure"].includes(refused.name), JSON.stringify(refused));
+    assert.equal(await page.evaluate(() => viewports[0].mprShownSnap.controls.zoom), heldZoom);
+    assert.equal((await snapshot(page)).fingerprint, held.fingerprint);
+    assert.equal(await apply.isEnabled(), true, "the same proposal can be retried after a refusal");
+    before = refused.id;
+  }
+  await field.fill("12");
+  await preview.click();
+  await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+  await apply.click();
+  await ownRay(page, before, { zoom: 12 });
+  await page.setViewportSize(viewport);
+  console.log(`F-123: physical WebGL2 refused and retried ${priced.visible} bricks at zoom ${priced.zoom}, then accepted a smaller footprint`);
+}
+
 // F-122, AC3. Set the Depth range directly and return the id of the first
 // ray request that carries the value, so a later reply can be matched to it.
 async function setDepth(page, value) {
@@ -1743,12 +1950,26 @@ async function rayCulling(page, folder, adapter, tier, slots, capacity) {
   assert.match(await lod.getAttribute("title"),
     new RegExp(`Drawing level ${first.lod.level}, ${first.residentBricks} of ${first.totalBricks} bricks bound`));
   const coarseFrame = await snapshot(page, undefined, undefined, CANVAS, { minimumId: first.id });
-  // Zoom 2 selects level 0, the grid the sweep and the F-296 margin case
+  const cost = page.getByRole("group", { name: "Chunk cost" });
+  await cost.getByRole("spinbutton", { name: "Proposed zoom" }).fill(String(first.zoom));
+  const lastDraw = await lastOwnId(page);
+  const rayActivity = () => adapter.filter((line) => /brick upload|ray binding/.test(line)).length;
+  const beforeCost = rayActivity();
+  await cost.getByRole("button", { name: "Preview" }).click();
+  const summary = cost.getByRole("status");
+  await summary.filter({ hasText: /Estimated footprint/ }).waitFor();
+  assert.match(await summary.textContent(), new RegExp(`^Level ${first.lod.level},`),
+    "the estimate selects the same coarse level as the held ray");
+  assert.equal(rayActivity(), beforeCost, "pricing a coarse view performs no GPU binding or upload");
+  assert.equal(await lastOwnId(page), lastDraw, "pricing a coarse view leaves the committed camera alone");
+  await cost.getByRole("button", { name: "Cancel" }).click();
+  assert.equal(await cost.getByRole("button", { name: "Apply" }).isEnabled(), false);
+  // Zoom 4 selects level 0, the grid the sweep and the F-296 margin case
   // below are written for.
-  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 2 }));
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 4 }));
   let opened;
   try {
-    opened = await ownRay(page, first.id, { panXmm: 0, zoom: 2 });
+    opened = await ownRay(page, first.id, { panXmm: 0, zoom: 4 });
   } catch (error) {
     const state = await page.evaluate(() => ({
       status: document.getElementById("status")?.textContent,
@@ -1756,7 +1977,7 @@ async function rayCulling(page, folder, adapter, tier, slots, capacity) {
       facts: viewports[0]?.mprRayFacts, replies: window.rayReplies.slice(-4),
       trace: window.volumeTrace.slice(-24),
     }));
-    throw new Error(`zoom 2 did not draw level 0: ${JSON.stringify(state)}`, { cause: error });
+    throw new Error(`zoom 4 did not draw level 0: ${JSON.stringify(state)}`, { cause: error });
   }
   assert.equal(opened.lod?.state, "available", JSON.stringify(opened.lod));
   assert.equal(opened.lod.level, 0, JSON.stringify(opened.lod));
@@ -1779,11 +2000,11 @@ async function rayCulling(page, folder, adapter, tier, slots, capacity) {
     "the reset view redraws the same coarse frame");
   // Column spacing is 1.2 mm, so the source is `width * 1.2` mm wide.
   const millimetres = width * 1.2;
-  // Back to zoom 2 restores the level-0 frame before the sweep.
-  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 2 }));
-  let applied = await ownRay(page, reset.id, { panXmm: 0, zoom: 2 });
+  // Back to zoom 4 restores the level-0 frame before the sweep.
+  await page.evaluate(() => window.volumeSetRayControls(viewports[0], { panXmm: 0, zoom: 4 }));
+  let applied = await ownRay(page, reset.id, { panXmm: 0, zoom: 4 });
   assert.equal((await snapshot(page, undefined, openedFrame.fingerprint, CANVAS, { minimumId: applied.id })).fingerprint,
-    openedFrame.fingerprint, "returning to zoom 2 restores the level-0 frame");
+    openedFrame.fingerprint, "returning to zoom 4 restores the level-0 frame");
   for (const fraction of [-0.45, -0.3, -0.15, 0.15, 0.3, 0.45]) {
     await page.evaluate((pan) => window.volumeSetRayControls(viewports[0], { panXmm: pan, zoom: viewports[0].mprRayFacts.zoom }), fraction * millimetres);
     applied = await ownRay(page, Math.max(applied.id, reset.id), { panXmm: fraction * millimetres });
@@ -1862,6 +2083,7 @@ async function rayCulling(page, folder, adapter, tier, slots, capacity) {
   const lit = await ownRay(page, aside.id, { panXmm: edgePan });
   assert.equal(lit.totalBricks, unlit.totalBricks + brickRows,
     `the gradient margin binds brick column ${k} ${JSON.stringify([unlit.totalBricks, lit.totalBricks])}`);
+  await priceHeldRay(page, lit, "gradient margin");
   await shade(1, 0);
   console.log(`A ${grid}-brick level-0 grid drew level ${first.lod.level} with ${first.totalBricks} bricks at the full view, zoom ${opened.zoom} drew level 0 with ${opened.totalBricks} in view under the ${capacity}-cell atlas, the reset redrew the coarse level, a pan reused retained cells, and a refused rebind kept the frame`);
 }
@@ -2005,6 +2227,7 @@ async function main() {
       await mode(page, "ray");
       await refusal(page, "tier-c-unavailable");
       assert.equal(await page.locator(APPEARANCE).isVisible(), false);
+      assert.equal(await page.getByRole("group", { name: "Chunk cost" }).isVisible(), false);
       assert.ok(adapter.length > 0, "the worker installed the adapter observation");
       assert.equal(observedTier(adapter), "C", JSON.stringify(adapter));
       console.log("Tier C refused 3D and kept the acquired display");
@@ -2059,6 +2282,17 @@ async function main() {
         await rayPrefetch(page, gpu, server.url, folder, forceWebGl, expected ?? tier);
         return;
       }
+      if (process.argv.includes("--chunk-cost-only")) {
+        await mode(page, "ray");
+        await waitRay(page, 0);
+        await chunkCostProposal(page, adapter);
+        return;
+      }
+      if (process.argv.includes("--chunk-cost-level")) {
+        await mode(page, "stack");
+        await rayAdmission(page, folder, adapter, expected ?? tier);
+        return;
+      }
       await mode(page, "stack");
       const applied = await orbitPanZoom(page, adapter, expected ?? tier, named);
       await appearanceTransfer(page, applied, named, adapter);
@@ -2086,6 +2320,7 @@ async function main() {
         }
       }
       await rayDepth(page);
+      await chunkCostProposal(page, adapter);
       console.log(`Applied orbit, pan, zoom, Depth and reset with physical pixels (${expected ?? tier})`);
       await sourceChangeDuringDraw(page);
       await mode(page, "stack");

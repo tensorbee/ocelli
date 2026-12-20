@@ -83,7 +83,7 @@ pub struct ChunkFootprint {
     pub estimated_bytes: u64,
 }
 impl AtlasFormat {
-    pub fn chunk_footprint(self, cells: u32, grid_bricks: u32) -> ChunkFootprint;
+    pub fn chunk_footprint(self, cells: u32, grid_bricks: u32) -> Option<ChunkFootprint>;
 }
 
 // ocelli-wasm/src/volume/ray.rs
@@ -193,7 +193,7 @@ Final profile: the feature profile over the final staged tree. The sprint profil
 | Category | What it proves | Where |
 |---|---|---|
 | `unit` | Reply encoding, invalidation, no mutation on Preview, exact export signature | `crates/ocelli-wasm/src/volume.rs` tests |
-| `fixture` | Hand-computed padded cell bytes and indirection bytes. `U16` edge 64 is `64^3 * 2 = 524288`, an `8 x 64 x 64` edge is `8 * 64 * 64 * 2 = 65536`, one indirection texel is 4 bytes. Cites PS3.3 C.7.6.2.1.1 and the atlas cell rule | `crates/ocelli-cache/tests/brick.rs` |
+| `fixture` | Hand-computed padded cell bytes and indirection bytes. `U16` edge 64 is `64^3 * 2 = 524288`, an `8 x 64 x 64` edge is `8 * 64 * 64 * 2 = 65536`, one indirection texel is 4 bytes. Cites PS3.3 C.7.6.2.1.1 and the atlas cell rule | `crates/ocelli-cache/tests/residency.rs` |
 | `property` | Proposed camera to summary to Apply to `rayFacts` round-trip. Level, visible count and applied camera agree. Repeated Preview is a no-op | `crates/ocelli-wasm/src/volume.rs` tests |
 | `browser` | Real View sidebar control, Preview before Apply, Apply, Cancel and Escape, tier A and B, tier C unavailability, unchanged normal manipulation | `examples/folder-viewer/tests/browser/volume-ray.mjs` |
 

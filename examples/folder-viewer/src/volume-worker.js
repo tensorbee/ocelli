@@ -273,6 +273,10 @@ const REQUEST_KEYS = {
     "kind", "id", "generation", "series", "viewport", "azimuthDeg",
     "elevationDeg", "panXmm", "panYmm", "zoom", "depth", "prefetch",
   ],
+  "ray-cost": [
+    "kind", "id", "generation", "series", "viewport", "residencyId", "sequence",
+    "azimuthDeg", "elevationDeg", "panXmm", "panYmm", "zoom", "depth",
+  ],
   "fusion-prepare": ["kind", "id", "viewport", "generation", "back", "front", "initialFrontWindow"],
   "fusion-local-claim": ["kind", "id", "viewport", "generation", "series"],
   "fusion-local-bytes": ["kind", "id", "viewport", "generation", "series", "claim", "index", "buffer"],
@@ -341,6 +345,8 @@ const rayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
 const recoveredRayReplies = new DataView(new ArrayBuffer(CAPACITY * RAY_RECORD_BYTES));
 const rayAppearanceRequest = new DataView(new ArrayBuffer(304));
 const rayAppearanceReply = new DataView(new ArrayBuffer(360));
+const rayCostRequest = new DataView(new ArrayBuffer(64));
+const rayCostReply = new DataView(new ArrayBuffer(80));
 let queuedRayCount = 0;
 
 const U32_MAX = 0xffff_ffff;
@@ -1292,7 +1298,7 @@ function validateRequest(data) {
     }
     request.thicknessMm = data.thicknessMm;
     request.blend = u32Field(data.blend, "blend");
-  } else if (data.kind === "ray" || data.kind === "solid-camera") {
+  } else if (data.kind === "ray" || data.kind === "ray-cost" || data.kind === "solid-camera") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
@@ -1311,6 +1317,13 @@ function validateRequest(data) {
     if (data.kind === "solid-camera") {
       request.residencyId = u32Field(data.residencyId, "residencyId");
       request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+    } else if (data.kind === "ray-cost") {
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      request.sequence = u32Field(data.sequence, "sequence");
+      if (data.depth !== undefined && !Number.isNaN(data.depth) &&
+          (!Number.isFinite(data.depth) || data.depth < 0 || data.depth > 1)) {
+        throw invalid("InvalidValue", "the proposed Depth is outside the volume");
+      }
     }
   } else if (data.kind === "fusion-local-claim" || data.kind === "fusion-local-bytes" || data.kind === "fusion-local-cancel") {
     request.viewport = u32Field(data.viewport, "viewport");
@@ -1975,6 +1988,58 @@ function runRay(request) {
   }
   queuedRays[queuedRayCount] = request;
   queuedRayCount += 1;
+}
+
+function runRayCost(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residencyId = requireResidency(request.series);
+  if (request.residencyId !== residencyId) {
+    throw named("wrong-residency", "the proposal names a different residency");
+  }
+  for (let index = 0; index < queuedRayCount; index += 1) {
+    if (queuedRays[index].viewport === request.viewport) {
+      throw named("ray-not-presented", "the proposed view has a pending draw");
+    }
+  }
+  const command = rayCostRequest;
+  command.setUint32(0, request.viewport, true);
+  command.setUint32(4, residencyId, true);
+  command.setUint32(8, request.sequence, true);
+  command.setUint32(12, request.generation, true);
+  command.setFloat64(16, request.azimuthDeg, true);
+  command.setFloat64(24, request.elevationDeg, true);
+  command.setFloat64(32, request.panXmm, true);
+  command.setFloat64(40, request.panYmm, true);
+  command.setFloat64(48, request.zoom, true);
+  command.setFloat64(56, request.depth ?? Number.NaN, true);
+  const record = rayCostReply;
+  if (!requireExport("volume_ray_cost")(command, record) ||
+      record.getUint32(64, true) !== request.sequence) {
+    throw named("no-view", "the volume did not return the addressed proposal");
+  }
+  const refused = record.getUint32(0, true);
+  if (refused) {
+    throw named(REFUSAL_NAMES.get(refused) ?? "unknown-refusal", "the view could not be priced");
+  }
+  const state = record.getUint32(4, true);
+  if (state) {
+    const reason = state === 5 ? "pyramid-pending" :
+      state === 6 ? "incomplete-volume" : (RAY_LOD_STATES[state] ?? "no-view");
+    throw named(reason, "the view has no chunk estimate");
+  }
+  post({
+    kind: "rayCost", id: request.id, ok: true, viewport: request.viewport,
+    generation: request.generation, residencyId, sequence: request.sequence,
+    level: record.getUint32(8, true),
+    visible: record.getUint32(12, true),
+    total: record.getUint32(16, true),
+    cellBytes: record.getBigUint64(24, true),
+    indirectionBytes: record.getBigUint64(32, true),
+    estimatedBytes: record.getBigUint64(40, true),
+    budgetBytes: record.getBigUint64(48, true),
+    usedBytes: record.getBigUint64(56, true),
+  });
 }
 
 function flushRays() {
@@ -2708,6 +2773,8 @@ async function dispatch(data) {
       runSlab(request);
     } else if (request.kind === "ray") {
       runRay(request);
+    } else if (request.kind === "ray-cost") {
+      runRayCost(request);
     } else if (request.kind === "fusion-local-claim" || request.kind === "fusion-local-bytes" || request.kind === "fusion-local-cancel") {
       runFusionLocal(request);
     } else if (request.kind === "fusion-prepare" || request.kind === "fusion" || request.kind === "fusion-release") {
@@ -2737,13 +2804,13 @@ async function dispatch(data) {
       await runRelease(request);
     }
   } catch (error) {
-    // A solid change owns its one recovery and optional retry. Other
-    // operations keep their triggering refusal while recovery redraws
-    // held requests before the next FIFO operation.
-    const handledSolid = request?.kind === "solid-camera" || request?.kind === "solid-resize";
+    // Solid changes own their recovery. Pricing must never redraw a held
+    // frame. The other operations keep their refusal during recovery.
+    const ownRecovery = request?.kind === "solid-camera" || request?.kind === "solid-resize" ||
+      request?.kind === "ray-cost";
     let refusal = error;
     const lostFractionalResize = error?.refusalName === "fractional-resize-device-lost";
-    if (!handledSolid && (error?.refusalName === "device-lost" || lostFractionalResize)) {
+    if (!ownRecovery && (error?.refusalName === "device-lost" || lostFractionalResize)) {
       let rebuilt = false;
       try {
         // The lost operation stays refused. Recovery redraws the held

@@ -269,7 +269,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     },
     noteKey: () => "synthetic-local",
     remoteWaveformInput: () => null, placeSignalControls: vi.fn(),
-    syncControls: vi.fn(), syncSignalControls: vi.fn(), commitLabels: vi.fn(),
+    syncControls: vi.fn(), syncSignalControls: vi.fn(), commitLabels: vi.fn(), volumeSyncRayCost: vi.fn(),
     syncCineLine: vi.fn(),
     timingFileButton: fakeNode(),
     timingCustomButton: fakeNode(),

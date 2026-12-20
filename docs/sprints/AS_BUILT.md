@@ -9951,3 +9951,53 @@ pages explain File timing, Custom FPS and the scrubber.
 
 **Deviations from the design plan.** None. The operator approved the Mac
 equipment amendment before the equipped rerun.
+
+## F-123, proposed zoom cost in the folder viewer, completed 2026-12-20
+
+**What was built.** The View sidebar prices a proposed zoom for a settled
+3D volume. Preview shows the selected level, visible and total bricks,
+padded cell and indirection bytes, and the current GPU budget and usage.
+Apply sends the exact proposed zoom through normal admission. Cancel or
+Escape clears the proposal. Changes to the addressed inputs invalidate it.
+
+**HLD sections implemented.** Sections 23, 24 and 30.1 govern the ray
+rendering budget, worker boundary and chunk selection.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-cache`, `ocelli-wasm`, and the
+folder viewer.
+
+**Tests added.** A hand-computed cache fixture checks padded bytes and
+indirection. The native readiness fixture checks incomplete and complete
+volumes and pending budget thresholds. Worker tests exercise the addressed
+wire records and refusal paths. Browser cases observe the actual View
+control, before and after frames, outgoing rays, bindings, uploads,
+synchronous resize and stale replies. They test an over-budget proposal,
+its refusal and retry, and acceptance of a smaller proposal.
+
+**Fixture provenance.** The folder viewer browser case generates its
+spatial CT slices. DICOM PS3.3 C.7.6.2.1.1 supplies the oriented planes.
+HLD 30.1 and the 64-cubed integer atlas supply the hand-computed byte count.
+
+**Verification.** The equipped Mac used approved Chrome 159.0.8154.108.
+The final feature and equipped receipts identify the verified tree. Private
+negative checks exercised incorrect cell and indirection sizes, the wrong
+Apply camera, forced level zero and a Preview that binds GPU data.
+
+**Corpus.** The feature receipt records the 145-entry verification.
+
+**Tier coverage.** Tier A WebGPU and Tier B WebGL2 report the same
+estimate for the same proposal. Tier B preserved the held frame when
+admission refused the 828-brick proposal. Tier C keeps the acquired
+image and reports 3D unavailable without a price.
+
+**LLD updated.** Cache, Volumes, Render graph and Feature availability
+document the estimate, selection, invalidation and tier behavior.
+
+**User-facing documentation.** The folder viewer Use and More pages
+explain the View sidebar estimate and the 3D tier limits.
+
+**Deviations from the design plan.** The operator approved the equipped
+Mac host for the rerun. The footprint helper returns a checked optional
+result for unrepresentable inputs, as required by the estimate policy.
