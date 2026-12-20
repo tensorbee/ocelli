@@ -95,6 +95,13 @@ function observeWorker() {
     }
     set onmessage(receive) {
       super.onmessage = (event) => {
+        if (window.refusedTemporalConstruct !== undefined && event.data.id === window.refusedTemporalConstruct) {
+          delete window.refusedTemporalConstruct;
+          receive(new window.MessageEvent("message", { data: {
+            ...event.data, kind: "status", ok: false, name: "temporal-residency-exceeded",
+          } }));
+          return;
+        }
         const hold = window.temporalHold;
         if (hold && event.data.kind === hold.kind && event.data.viewport === 0 && event.data.time === hold.time &&
             (!hold.stage || event.data.id === hold.stageId)) {
@@ -106,6 +113,11 @@ function observeWorker() {
       };
     }
     postMessage(data, transfers) {
+      if (data.kind === "time-construct" && !data.preload && data.viewport === 0 &&
+          data.time === window.refuseTemporalTime) {
+        delete window.refuseTemporalTime;
+        window.refusedTemporalConstruct = data.id;
+      }
       if (data.kind === "time-stage") {
         const hold = window.temporalHold;
         if (hold?.stage && data.viewport === 0 && data.time === hold.time) hold.stageId = data.id;
@@ -121,6 +133,32 @@ function observeWorker() {
       return super.postMessage(data, transfers);
     }
   };
+}
+
+async function priceAfterTimeRefusal(page, held) {
+  const form = page.getByRole("group", { name: "Chunk cost" });
+  const zoom = form.getByRole("spinbutton", { name: "Proposed zoom" });
+  const preview = form.getByRole("button", { name: "Preview" });
+  const apply = form.getByRole("button", { name: "Apply" });
+  const estimate = form.getByRole("status");
+  await zoom.fill("1.5");
+  await preview.click();
+  await estimate.filter({ hasText: "Estimated footprint" }).waitFor();
+  await page.evaluate(() => { window.refuseTemporalTime = 5; });
+  await setTime(page, 0, 5);
+  await page.getByText("The volume memory budget could not admit the requested timepoint.").waitFor();
+  await settled(page, 0, 0);
+  assert.deepEqual(await readCanvas(page), held, "an early timepoint refusal retains the priced frame");
+  assert.equal(await estimate.textContent(), "", "the old estimate was cleared");
+  assert.equal(await apply.isEnabled(), false);
+  assert.equal(await preview.isEnabled(), true, "Preview returns for the held timepoint after construct refusal");
+  await zoom.fill("1");
+  await preview.click();
+  await estimate.filter({ hasText: "Estimated footprint" }).waitFor();
+  const before = await page.evaluate(() => viewports[0].mprRayFacts.id);
+  await apply.click();
+  await page.waitForFunction((id) => viewports[0].mprRayFacts?.id > id && viewports[0].mprRayFacts?.time === 0, before);
+  assert.deepEqual(await readCanvas(page), held, "pricing and applying the held full view keeps its pixels");
 }
 
 function observeIndirectionWrites() {
@@ -275,6 +313,7 @@ async function entry() {
       }
 
       if (tier !== "C") {
+        await priceAfterTimeRefusal(page, initial);
         const beforeRefusal = adapter.length;
         await armRefusal(page);
         await setTime(page, 0, 5);
@@ -442,6 +481,7 @@ async function entry() {
       assert.deepEqual(errors, []);
       console.log(JSON.stringify({ feature: "F-124", tier, chrome: browser.version(), markerFirst: initial.marker,
         markerLast: last.marker, decodedPeak, readyTimes: Math.max(...constructs.map(({ readyTimes }) => readyTimes)),
+        chunkCostAfterRefusal: tier !== "C",
         adapter: adapter.filter((line) => /device ok|WebGL2 |absent/u.test(line)) }));
     } catch (error) {
       const trace = await page.evaluate(() => window.temporalTrace.slice(-15));

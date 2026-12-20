@@ -22413,6 +22413,8 @@ function volumeEnterCell(vp, mode, remoteSource) {
     status.textContent = refusal;
     return;
   }
+  const series = source ? null : seriesOf(vp);
+  const stackIndex = series?.timeAxis ? displayedAxisIndex(vp, series) : -1;
   if (vp.tileMode) setTileMode(vp, false, true);
   // F-283 AC15: the two link toggles do not follow the cell into an MPR
   // mode, because the volume worker draws the cell's plane. The held
@@ -22441,7 +22443,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   if (acquiredSegControls || remoteConfig) syncAcquiredSegPicker();
   if (mode === "ray") vp.mprRayControls = volumeRayFit();
   vp.mprCapacityZoom = 0;
-  vp.mprStackIndex = vp.viewIndex;
+  vp.mprStackIndex = stackIndex >= 0 ? stackIndex : vp.viewIndex;
   // F-252. The layer is cleared when the cell enters an MPR mode.
   clearCursor(vp);
   // S1, review pass 1: the plane starts unturned, the way the flips stay
@@ -22934,6 +22936,7 @@ function volumeCancelTime(vp) {
   vp.mprTimeAttempt = null;
   vp.mprTimeReady = null;
   volumeDiscardTime(vp, attempt);
+  if (vp.cell === activeCell && vp.mprMode === "ray") volumeSyncRayCost();
 }
 
 function volumeDiscardTime(vp, attempt) {

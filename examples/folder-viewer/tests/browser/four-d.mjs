@@ -33,6 +33,7 @@ async function checkAxes(page, slice, time, external = false) {
     return shownTime === time && shownSlice === slice && vp.paintedImage === series.images[vp.viewIndex] &&
       (!name || vp.paintedImage.file.name === name);
   }, { slice, time, name });
+  await page.locator("#axis-rails").waitFor({ state: "visible" });
   assert.equal(await page.locator("#slice-counter").textContent(), `Slice ${slice + 1} / ${slices}`);
   assert.equal(await page.locator("#time-counter").textContent(), `Time ${time + 1} / ${times}`);
   assert.equal(await page.locator("#scrub").isVisible(), false);
@@ -124,8 +125,8 @@ async function latePreviewRefusal(page) {
   });
 }
 
-async function retryPreview(page) {
-  const file = await fileAt(page, 4, 7);
+async function refuseCineStep(page, slice, time) {
+  const file = await fileAt(page, slice, time + 1);
   await page.evaluate(() => dropCache());
   let refusals = 0;
   const refuse = async (route) => {
@@ -139,11 +140,18 @@ async function retryPreview(page) {
     await page.waitForFunction(() => activeViewport().previewReconstructionRetry && !activeViewport().mainBusy &&
       document.getElementById("play").getAttribute("aria-label") === "Play");
     assert.equal(refusals, 1);
-    assert.equal(await page.locator("#time-counter").textContent(), "Time 7 / 12");
+    assert.equal(await page.locator("#time-counter").textContent(), `Time ${time + 1} / ${times}`);
   } finally {
     await page.unroute("**/preview", refuse);
   }
-  await move(page, "time", 7);
+}
+
+async function enterVolumeAfterRefusal(page, plane) {
+  await refuseCineStep(page, 4, 7);
+  await choosePicker(page, plane, "axial");
+  await page.waitForFunction(() => activeViewport().mprShownSnap?.mode === "axial" && !activeViewport().mprTimeAttempt);
+  assert.equal(await page.evaluate(() => activeViewport().mprTime), 7, "MPR opens at the last painted stack time");
+  await choosePicker(page, plane, "stack");
   await checkAxes(page, 4, 7);
 }
 
@@ -247,7 +255,10 @@ async function run() {
       await loadSeriesRow(page, 1);
       await checkAxes(page, 2, 5);
       await latePreviewRefusal(page);
-      await retryPreview(page);
+      await refuseCineStep(page, 4, 6);
+      await move(page, "time", 7);
+      await checkAxes(page, 4, 7);
+      await enterVolumeAfterRefusal(page, plane);
       await pendingSeriesReturn(page);
       await loadSeriesRow(page, 3);
       assert.equal(await page.locator("#scrub").isVisible(), true);
@@ -261,7 +272,7 @@ async function run() {
       generator: external ? null : digest(readFileSync(new URL("./four-d-fixture.mjs", import.meta.url))),
       fixtureManifest: manifestDigest(folder), slices, times, storedMarkers: true,
       keyboard: true, timeWrap: true, ribbonStable: true, ordinaryScrubber: !external,
-      lateRefusal: !external, previewRetry: !external, pendingSeriesReturn: !external,
+      lateRefusal: !external, previewRetry: !external, pendingSeriesReturn: !external, volumeEntryAfterRefusal: !external,
     }));
   } finally {
     if (browser) await browser.close();
