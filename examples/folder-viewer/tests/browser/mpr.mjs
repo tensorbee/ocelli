@@ -433,8 +433,8 @@ const planePixels = (page, cell) => page.evaluate((c) => {
  * assertion, the draw tick's plane report naming the committed angle, is
  * what watches the skipped `show_ortho` or the skipped tick. The canvas
  * read is planePixels' copied draw. */
-const planeFingerprint = (page, cell) => page.evaluate((c) => {
-  const canvas = viewports[c].mprCanvas;
+function readPlaneFingerprint([cell, restored = null]) {
+  const canvas = viewports[cell].mprCanvas;
   const copy = document.createElement("canvas");
   copy.width = canvas.width;
   copy.height = canvas.height;
@@ -446,8 +446,16 @@ const planeFingerprint = (page, cell) => page.evaluate((c) => {
     hash ^= data[at];
     hash = Math.imul(hash, 16777619);
   }
-  return `${canvas.width}x${canvas.height}:${(hash >>> 0).toString(16)}`;
-}, cell);
+  const extent = `${copy.width}x${copy.height}:`;
+  const fingerprint = `${extent}${(hash >>> 0).toString(16)}`;
+  // The worker reply can precede the placeholder canvas update. Retry a
+  // cleared canvas at the expected extent and surface any other mismatch.
+  if (restored !== null && restored.startsWith(extent) && fingerprint !== restored &&
+      data.every((value) => value === 0)) return false;
+  return fingerprint;
+}
+
+const planeFingerprint = (page, cell) => page.evaluate(readPlaneFingerprint, [cell]);
 
 /** The red display byte at device coordinates of the plane canvas, the
  * tier row's hand-value read. The coordinates are computed in the test
@@ -1040,6 +1048,7 @@ async function betweenSlicesCpuResize(page, cell, toggle, position, gpu) {
   await waitVolumeStatus(page, "resize", true);
   assert.deepEqual(record(retry), [expected(target)]);
   assert.deepEqual(await extent(), target);
+  await waitBetweenSlicesByte(page, 191);
   const resized = await bitmap();
 
   const next = await change();
@@ -1048,23 +1057,33 @@ async function betweenSlicesCpuResize(page, cell, toggle, position, gpu) {
   const twice = gpu.length;
   await arm(next, 2);
   await page.evaluate(() => volumeSendResize(viewports[0]));
-  await waitVolumeStatus(page, "resize", false, "fractional-resize-unpresented");
+  const unavailable = await waitVolumeStatus(page, "resize", false, "fractional-resize-unpresented");
   assert.deepEqual(record(twice), [expected(next), expected(target)]);
   assert.deepEqual(await extent(), target);
   assert.equal(await canvas.isVisible(), false);
   assert.equal(await readout.isVisible(), false);
   assert.equal(await planeFingerprint(page, 1), peer);
 
-  await clearLog(page);
   await arm(target, 0);
   const restored = gpu.length;
   await page.evaluate(() => window.volumeSendWindow(viewports[0]));
   const window = await waitVolumeStatus(page, "window", true);
-  assert.deepEqual(record(restored), [expected(target)]);
   assert.deepEqual(window.acquired, { spatialIndex: 0.5, origin: [11, 13, 5], slicePositionMm: 5 });
   await readout.waitFor({ state: "visible" });
   assert.equal(await readout.textContent(), heldReadout);
-  assert.equal(await bitmap(), resized);
+  const drawn = await page.waitForFunction(readPlaneFingerprint, [0, resized], { timeout: 1500 });
+  try { assert.equal(await drawn.jsonValue(), resized); } finally { await drawn.dispose(); }
+  assert.deepEqual(await extent(), target);
+  assert.deepEqual(record(restored), [expected(target)]);
+  assert.equal(window.generation, fractional.generation);
+  assert.equal(window.residencyId, fractional.residencyId);
+  const commands = await log(page);
+  assert.deepEqual(commands.filter(({ dir, m }) => dir === "out" && m.viewport === 0 &&
+    m.kind !== "probe" && m.kind !== "status").map(({ m: { kind, id, generation } }) =>
+    ({ kind, id, generation })), [
+    { kind: "resize", id: unavailable.id, generation: unavailable.generation },
+    { kind: "window", id: window.id, generation: window.generation },
+  ]);
   assert.equal(await planeFingerprint(page, 1), peer);
   await viewerAction(page.locator("#layout"), "click");
   await cell.evaluate((element, width) => { element.style.width = width; }, oldWidth);

@@ -9910,3 +9910,44 @@ browser cases open and exercise controls.
 **User-facing documentation.** README and the folder viewer Use and
 More pages explain the control locations and keyboard navigation.
 **Deviations from the design plan.** None.
+
+## F-332, Playback timing controls, completed 2026-12-20
+
+**What was built.** The folder viewer offers File timing and Custom FPS
+beside FPS in Playback. File timing is preferred on reload. A step without
+usable file timing uses the saved custom rate and preserves the preference.
+The scrubber and frame counter stay below the image across ribbon tabs.
+
+**HLD sections implemented.** Sections 24 and 26 govern the viewer boundary
+and render loop. The story adds page controls without changing either.
+
+**Deviations.** None.
+
+**Crates / packages modified.** The folder viewer and its tests.
+
+**Tests added.** The unit and equipped preferences cases cover timing mode,
+same-file playback, cross-file fallback, saved rate, keyboard behavior,
+and availability on waveform and remote frames. The MPR recovery test
+waits for the same fingerprint only while the restored canvas is clear
+at the expected extent. The missing-blit negative control failed.
+
+**Fixture provenance.** Generated timing fixtures use DICOM PS3.3
+C.7.6.5.1.1 for frame time. No new pixel arithmetic.
+
+**Verification.** The equipped Mac gate used approved Chrome
+159.0.8154.108. See the feature review and final feature verification
+receipt for the recorded tree.
+
+**Corpus.** The feature receipt records the corpus result.
+
+**Tier coverage.** The page controls use the existing availability and
+timing rules on tiers A, B and C.
+
+**LLD updated.** Feature availability and Series open describe the
+Playback timing rules and preserved saved rate.
+
+**User-facing documentation.** README and the folder viewer Use and More
+pages explain File timing, Custom FPS and the scrubber.
+
+**Deviations from the design plan.** None. The operator approved the Mac
+equipment amendment before the equipped rerun.

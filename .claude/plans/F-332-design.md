@@ -66,7 +66,7 @@ Public signatures. The page keeps its current function names where possible and 
 - `let timingMode = "file"` or `"custom"`.
 - `fileInterval(from, to)` returns null when `timingMode === "custom"`. Otherwise it keeps its current same-file and video rules.
 - `stepInterval(from, to)` keeps its current order. File interval first, then `1000 / (Number(fpsInput.value) || 10)`.
-- `syncTimingControls()` replaces the control half of `syncCineLine()`. It computes whether file timing is offered, sets the two buttons, disables `#fps` when File timing is active, and writes the existing sentence.
+- `timingState(image, next)` returns `{ offered, text }`. `syncTimingControls(state)` sets the two buttons and `#fps.disabled` from that one state. `syncCineLine()` writes the sentence and keeps the `cineShown` cache. The split is a routine choice so the cache and the controls read the same object.
 
 Defaults and refusal policy:
 
@@ -130,7 +130,7 @@ No external resource is acquired. The preference write is the only side effect, 
 | AC5 | `#scrub` and `#counter` stay visible below the image in Image and Compare. Pointer input and Arrow, Home and End on `#scrub` change the image. | Browser case that switches tabs and scrubs by pointer and keyboard | Moving the scrubber into the ribbon or losing it on a tab change | Integrated, viewer owner |
 | AC6 | Space toggles cine from Image and Compare. A focused range input keeps its own keys. Text and number inputs keep the existing typing-target rule. | Browser keyboard case | A global Space handler that fires while a control is focused, or a new shortcut that steals Space | Integrated, viewer owner |
 | AC7 | Reload restores `cineFps` and the preferred mode returns to File. File timing is active again when offered. An invalid saved rate falls back to 10 with the existing sentence. | Browser reload case | Persisting a stale mode that hides valid file timing | Integrated, viewer owner |
-| AC8 | The equipped browser run uses the approved Chrome 159.0.8154.112 on the Quadro P400 Linux host and exercises the actual ribbon controls, the scrubber and the counter. | `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.112` | Unit-only proof or a run on another browser | External, equipped host owner |
+| AC8 | The equipped browser run uses the approved Chrome 159.0.8154.108 on the equipped Mac and exercises the actual ribbon controls, the scrubber and the counter. | `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.108` | Unit-only proof or a run outside the approved equipped profile | External, equipped host owner |
 | AC9 | Switch File timing to Custom FPS while cine is playing and from the Compare tab. The next step uses the new mode, the play token continues and the displayed image does not jump. | Browser case that switches mode during playback and from Compare | A stale asynchronous step that uses the old mode or restarts playback | Integrated, viewer owner |
 
 ## Approach
@@ -140,8 +140,8 @@ The smallest implementation is in `examples/folder-viewer/src/page.html`.
 1. In `#ribbon-panel-playback`, replace the bare FPS label with a `ribbon-fps` group that holds `#fps`, `#fps-value`, `#timing-file` and `#timing-custom`. Use two buttons with `aria-pressed` and visible labels. This matches the existing ribbon button pattern and avoids a new form control.
 2. Remove `#use-slider` from the `.scrubber` markup and its CSS. Keep `#cine-line`, `#scrub` and `#counter`.
 3. Replace `let useSlider = false` with `let timingMode = "file"`. Update `fileInterval` to return null when `timingMode === "custom"`. Leave `stepInterval` unchanged.
-4. Replace the control half of `syncCineLine` with `syncTimingControls`. It computes `offered` from the same rules as today, sets the two buttons, sets `#fps.disabled`, and writes the existing sentence. Keep the `cineShown` cache so the DOM is not written on every frame.
-5. Replace the `#use-slider` click handler with handlers for the two buttons. A click on File timing when it is not offered is refused and leaves the mode and sentence unchanged.
+4. Replace the control half of `syncCineLine` with `timingState(image, next)` and `syncTimingControls(state)`. The state carries `offered` and the existing sentence, so the disabled button and the reason never disagree. `syncTimingControls` sets the two buttons and `#fps.disabled`. Keep the `cineShown` cache so the DOM is not written on every frame.
+5. Replace the `#use-slider` click handler with handlers for the two buttons. A click on File timing when it is not offered is refused and leaves the mode and sentence unchanged. A click on either button on a waveform or remote frame writes the existing refusal sentence and leaves the mode unchanged.
 6. Keep the `#fps` input and change handlers. The `input` handler still updates `#fps-value`. The `change` handler still saves `cineFps`. The `sculpt` guard stays.
 7. Update the page functions and tests that read `useSlider`. `page-video.test.ts` passes `useSlider` in its harness globals. Replace it with `timingMode`. Add cases for the two modes, the cross-file fallback and the video interval.
 8. Update the browser cases that click `#play`, press Space or read `#fps`. Add a case that opens a Frame Time study, switches to Custom FPS, reloads and confirms the saved rate. Add a case that opens the synthetic CT and confirms File timing is disabled with a sentence. Add a case that switches the mode while cine is playing and from the Compare tab. The next step uses the new mode and the displayed image does not jump.
@@ -178,15 +178,15 @@ Focused checks:
 
 Feature verification:
 
-- `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.112` on the Linux host with the NVIDIA Quadro P400.
+- `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.108` on the equipped Mac.
 - `bin/ocelli.sh gate --floor`.
 - The feature profile for the story, not `gate --sprint`. The sprint profile runs once after every S55 story is complete, per `.claude/WORKFLOW.md`.
 
 Evidence identities:
 
 - The source tree hash and the viewer binary SHA-256 from the case receipt.
-- The approved Chrome version `159.0.8154.112`.
-- The host class, Linux with the Quadro P400.
+- The approved Chrome version `159.0.8154.108`.
+- The host class, macOS with the equipped Apple GPU and VideoToolbox.
 - The synthetic CT fixture and the synthetic video fixture. No corpus bytes.
 - The named browser case and its receipt.
 
@@ -244,6 +244,8 @@ None. No new deviation. D-04, D-07 and D-38 are existing context and are not cha
 5. The browser case switches the timing mode while cine is playing and from the Compare tab. The next step uses the new mode and the displayed image does not jump.
 6. Two buttons with `aria-pressed` beside `#fps`. `#cine-line` stays in the scrubber. These are routine choices.
 7. Serial order is F-332, then F-123, then F-124, then F-333. There is no automatic carry. Only the operator can explicitly park a story, with a named reason.
+
+8. The operator approved this Mac and Chrome 159.0.8154.108 for S55.
 
 ## Open questions
 

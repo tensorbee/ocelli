@@ -247,7 +247,7 @@ describe("physical painted identity", () => {
 });
 
 describe("page timing uses shared stream PTS arithmetic", () => {
-  function timing() { return page(["videoImage", "videoInterval", "sameFileNext", "fileInterval", "stepInterval", "cineText"], { folderVideoModule: { folderVideoInterval }, useSlider: false, fpsInput: { value: "10" }, playing: false, playLate: false }); }
+  function timing() { return page(["videoImage", "videoInterval", "sameFileNext", "fileInterval", "stepInterval", "cineText"], { folderVideoModule: { folderVideoInterval }, timingMode: "file", fpsInput: { value: "10" }, playing: false, playLate: false }); }
   it("uses tiny adjacent deltas near both signed-i64 endpoints", () => {
     for (const pts of [["9223372036854775000", "9223372036854775001"], ["-9223372036854775808", "-9223372036854775807"]]) {
       const f = fixture(); f.source.pts = pts; f.source.samples = 2; const a = { ...f.image, frame: 0 }, b = { ...f.image, frame: 1 };
@@ -278,7 +278,7 @@ describe("page timing uses shared stream PTS arithmetic", () => {
     const upcoming = () => images[(vp.viewIndex + 1) % images.length];
     const p = page(["startPlay", "videoImage", "videoInterval", "sameFileNext", "fileInterval", "stepInterval"], {
       activeViewport: () => vp, currentImage: current, upcomingImage: upcoming,
-      folderVideoModule: { folderVideoInterval }, useSlider: false, fpsInput: { value: "10" },
+      folderVideoModule: { folderVideoInterval }, timingMode: "file", fpsInput: { value: "10" },
       playing: false, playToken: 0, playLate: false, performance: { now: () => now },
       ICON_PAUSE: "pause", playButton: { setAttribute: vi.fn(), classList: { add: vi.fn() } },
       syncCineLine: vi.fn(), stopPlay: vi.fn(),
@@ -308,7 +308,7 @@ describe("page timing uses shared stream PTS arithmetic", () => {
     const f = fixture(); const p = timing(); const a = { ...f.image, video: null, info: { cine: "frame-time", frameTimeMs: "40" } }, b = { ...a, frame: 2 };
     expect(p.call("fileInterval", a, b)).toBe(40); expect(p.call<string>("cineText", a, b)).toContain("Frame Time 40 ms");
     for (const cine of ["vector", "rate"]) expect(p.call("fileInterval", { ...a, info: { cine, frameTimeMs: "40" } }, b)).toBeNull();
-    p.context.useSlider = true; expect(p.call("fileInterval", f.image, { ...f.image, frame: 2 })).toBeNull(); expect(p.call("stepInterval", a, b)).toBe(100);
+    p.context.timingMode = "custom"; expect(p.call("fileInterval", f.image, { ...f.image, frame: 2 })).toBeNull(); expect(p.call("stepInterval", a, b)).toBe(100);
   });
 });
 

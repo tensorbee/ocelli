@@ -1322,7 +1322,8 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
             "const next = upcomingImage(vp);",
             "const interval = stepInterval(current, next);",
             "const remain = due - completed;",
-            ">Use the slider</button>",
+            ">File timing</button>",
+            ">Custom FPS</button>",
             "This file gives a Frame Time Vector, which this page does not play. The rate is the slider.",
             "This file gives a frame rate and no Frame Time. The rate is the slider.",
             "This file gives no Frame Time. The rate is the slider.",
@@ -1333,18 +1334,28 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
             // frame before another file, have no frame of the same file
             // next, so the line and the slider follow the next step.
             "function sameFileNext(from, to) {\n  return Boolean(from && to && from !== to && from.file === to.file);\n}",
-            "const offered = videoImage(image) ? videoInterval(image, next) !== null : Boolean(sameFileNext(image, next) && image.info && image.info.cine === \"frame-time\" && Number(image.info.frameTimeMs) > 0);",
+            "if (videoImage(image)) return videoInterval(image, next) !== null;",
+            "const info = image ? image.info : null;",
+            "const ms = Number(info && info.frameTimeMs);",
+            "return Boolean(info && sameFileNext(image, next) && info.cine === \"frame-time\" && Number.isFinite(ms) && ms > 0);",
+            "function timingRefusalText(vp) {",
+            "if (vp?.signalDisplayed && !remoteOwns(vp)) return \"Not available on a waveform.\";",
+            "if (remoteOwns(vp)) return \"Cine play is not available on the remote frame.\";",
+            "if (timingRefused() || timingFileButton.disabled) return;",
+            "if (timingRefused()) return;",
             "if (!sameFileNext(image, next)) return \"Frame Time applies between frames of one file. The rate is the slider.\";",
             // Review pass 2, D2. A Cine refusal can be any timing attribute,
             // so the line names the cine timing and not Frame Time.
             "if (cine === \"unusable\") return \"The cine timing in this file is not usable. The rate is the slider.\";",
+            "if (timingButtonTarget(event)) return;",
+            "function timingButtonTarget(event) {\n  return (event.key === \" \" || event.key === \"Enter\")\n    && (event.target === timingFileButton || event.target === timingCustomButton);\n}",
         ],
         "AC10",
     )?;
     let interval = function_body(&page, "fileInterval")?;
     let mut position = 0;
     for fragment in [
-        "if (useSlider) return null;",
+        "if (timingMode === \"custom\") return null;",
         "if (videoImage(from) || videoImage(to)) return videoInterval(from, to);",
         "if (!sameFileNext(from, to)) return null;",
         "if (!info || info.cine !== \"frame-time\") return null;",
@@ -1356,8 +1367,7 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
             .ok_or_else(|| format!("Frame Time branch or priority missing: {fragment}"))?;
         position += offset + fragment.len();
     }
-    if !function_body(&page, "syncCineLine")?.contains("fpsInput.disabled = offered && !useSlider;")
-    {
+    if !function_body(&page, "syncTimingControls")?.contains("fpsInput.disabled = !custom;") {
         return Err("the file timing offer does not control the slider".to_owned());
     }
     // The per-second figure is display text, 1000 / 40 = 25.0 shown as 25.

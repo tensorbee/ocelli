@@ -64,7 +64,8 @@ controls. The **More** tab lists supported workflows and their limits.
 
 The viewer remembers your mouse profile, play rate, side panel visibility and
 default window preset at the same local address. Check the **Mouse** section
-for a profile change the browser could not save.
+for a profile change the browser could not save. The Playback ribbon's timing
+mode is not kept and returns to File timing on reload.
 
 ### Connect to DICOMweb
 

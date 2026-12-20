@@ -115,6 +115,9 @@ function signalHarness() {
     paintOverlays: vi.fn(), paintEdges: vi.fn(), renderInk: vi.fn(), clearLine: vi.fn(), leavePointerFor: vi.fn(),
     draft: null, move: null, grip: null, drag: null, sculpt: null, sculptEnd: vi.fn(), cancelDraft: vi.fn(),
     syncWindowList: vi.fn(),
+    syncCineLine: vi.fn(),
+    timingFileButton: {},
+    timingCustomButton: {},
     // F-248. The histogram panel the remote paths invalidate.
     histogram: { generation: 0, timer: 0, issued: null, committed: null, counts: null, span: null },
     histogramRefuseRemote: vi.fn(), scheduleHistogram: vi.fn(),
@@ -277,7 +280,7 @@ describe("local waveform route, draw and lifetime", () => {
 });
 
 function installActual(h: ReturnType<typeof signalHarness>, ...names: string[]) {
-  for (const name of ["viewerPickerTarget", ...names]) runInContext(functions.get(name)!, h.context);
+  for (const name of ["viewerPickerTarget", "timingButtonTarget", ...names]) runInContext(functions.get(name)!, h.context);
   // F-252. onPointerMove's cursor entry beside the readout is the page's
   // actual source, so its schedule half and state come with it, off while
   // cursorState.on stays false.

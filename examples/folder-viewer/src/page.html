@@ -688,8 +688,9 @@
   #counter, .scrubber label, #fps-value { color: var(--muted); font-variant-numeric: tabular-nums; }
   #counter { min-width: 64px; text-align: right; }
   #fps:disabled { opacity: 0.45; }
-  #use-slider { font-size: 12px; padding: 2px 8px; white-space: nowrap; }
-  #use-slider.active { background: var(--on); color: var(--on-ink); border-color: var(--on); }
+  #timing-file, #timing-custom { font-size: 12px; padding: 2px 8px; white-space: nowrap; }
+  #timing-file.active, #timing-custom.active { background: var(--on); color: var(--on-ink); border-color: var(--on); }
+  #timing-file:disabled { opacity: 0.45; }
   #cine-line { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
   /* The lead ruling after review pass 10, D2: while a sculpt is held the
      hold class on the document root takes pointer input away from the
@@ -1227,8 +1228,12 @@
   </div>
   <div role="tabpanel" id="ribbon-panel-playback" aria-labelledby="ribbon-tab-playback" class="ribbon-panel" hidden>
     <button type="button" class="icon" id="play" aria-label="Play" data-key="Space"><svg class="i"><use href="#i-play"/></svg><span class="sr">Play</span></button>
-    <label class="ribbon-fps">FPS <input id="fps" type="range" min="1" max="30" value="10"></label>
-    <span id="fps-value">10</span>
+    <div class="ribbon-fps" role="group" aria-label="Frame timing">
+      <button type="button" id="timing-file" aria-pressed="true">File timing</button>
+      <button type="button" id="timing-custom" aria-pressed="false">Custom FPS</button>
+      <label>FPS <input id="fps" type="range" min="1" max="30" value="10"></label>
+      <span id="fps-value">10</span>
+    </div>
   </div>
   <div role="tabpanel" id="ribbon-panel-image" aria-labelledby="ribbon-tab-image" class="ribbon-panel" hidden>
     <button type="button" class="icon" id="tool-wl" aria-label="Window level" data-key="W"><svg class="i"><use href="#i-wl"/></svg><span class="sr">W/L</span></button>
@@ -1418,7 +1423,6 @@
   <input id="note" hidden placeholder="Type a note, then press Enter">
 </div>
 <div class="scrubber">
-  <button type="button" id="use-slider" aria-pressed="false" hidden>Use the slider</button>
   <span id="cine-line"></span>
   <input id="scrub" type="range" min="0" max="0" value="0" disabled aria-label="Image in series">
   <span id="counter">0 / 0</span>
@@ -2023,7 +2027,8 @@ const keyButton = document.getElementById("key-image");
 const playButton = document.getElementById("play");
 const fpsInput = document.getElementById("fps");
 const fpsValue = document.getElementById("fps-value");
-const useSliderButton = document.getElementById("use-slider");
+const timingFileButton = document.getElementById("timing-file");
+const timingCustomButton = document.getElementById("timing-custom");
 const cineLine = document.getElementById("cine-line");
 const profileSelect = document.getElementById("mouse-profile");
 const mouseKeys = document.getElementById("mouse-keys");
@@ -2220,9 +2225,11 @@ let showMag = false;
 let showLetters = true;
 let playing = false;
 let playToken = 0;
-// "Use the slider" hands the rate back from the file's Frame Time. A step
-// that took longer than the file's interval marks play as late.
-let useSlider = false;
+// "File timing" hands the rate to the file's own Frame Time or video stream
+// interval. "Custom FPS" hands it to the slider. The choice is session-only
+// and returns to File timing on reload. A step that took longer than the
+// file's interval marks play as late.
+let timingMode = "file";
 let playLate = false;
 let cineShown = "";
 let headerRows = [];
@@ -5409,6 +5416,7 @@ function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
     document.getElementById("source-dicomweb").setAttribute("aria-expanded", "true");
   }
   remoteSyncViewportChrome(vp);
+  if (vp.cell === activeCell) syncCineLine();
   if (owner.sourceKind === 1) syncSignalControls();
   if (owner.sourceKind === 1) remoteLayoutWaveform(vp);
   remoteState((owner.sourceKind === 1
@@ -5709,8 +5717,14 @@ fpsInput.value = String(prefs.values.cineFps);
 fpsValue.textContent = fpsInput.value;
 setViewerSelect(defaultPresetSelect, prefs.values.defaultPreset);
 paintPrefsNote();
-useSliderButton.addEventListener("click", () => {
-  useSlider = !useSlider;
+timingFileButton.addEventListener("click", () => {
+  if (timingRefused() || timingFileButton.disabled) return;
+  timingMode = "file";
+  syncCineLine();
+});
+timingCustomButton.addEventListener("click", () => {
+  if (timingRefused()) return;
+  timingMode = "custom";
   syncCineLine();
 });
 for (const name of TOOLS) {
@@ -8931,6 +8945,7 @@ function drawSignal(vp, owner) {
     if (!owner.readyDone) retireSignalImageGestures(vp);
     if (owner.core.drawWaveform(owner.context, owner.record.samples, owner.record.header, owner.view, owner.width, owner.height) !== true) throw new Error("waveform-record");
     vp.signalDisplayed = true;
+    if (vp === activeViewport()) syncCineLine();
     hideFault(vp);
     dom.stage.hidden = false; dom.frame.hidden = false; dom.tiles.hidden = true; dom.empty.hidden = true;
     paintOverlays(vp); paintEdges(vp); renderInk(vp); clearImageLines(vp);
@@ -16924,6 +16939,7 @@ function viewerPickerTarget(event) {
 
 function onKey(event) {
   if (viewerPickerTarget(event)) return;
+  if (timingButtonTarget(event)) return;
   if (event.key === "Escape") {
     const vp = activeViewport(), waveform = remoteWaveformInput(vp);
     if (waveform && (waveform.gesture || waveform.caliperEnabled || waveform.caliperPoints)) {
@@ -17093,6 +17109,11 @@ function zoomCentre(vp, factor) {
   copyZoom(vp);
 }
 
+function timingButtonTarget(event) {
+  return (event.key === " " || event.key === "Enter")
+    && (event.target === timingFileButton || event.target === timingCustomButton);
+}
+
 function typingTarget(event) {
   const node = event.target;
   if (!node || !node.tagName) return false;
@@ -17104,9 +17125,11 @@ function typingTarget(event) {
   // one fell through to the shortcuts: the digits chose window rows, an
   // arrow stepped the still index, "-" zoomed and Backspace deleted a
   // selected mark while the reader edited the angle.
-  // The Depth slider owns its arrows, Home and End. Keep this explicit
-  // so other range inputs retain their existing shortcut behavior.
-  return type === "text" || type === "search" || type === "number" ||
+  // The Depth slider owns its arrows, Home and End. The rate slider owns
+  // them too, so its arrows change the rate and not the image. The frame
+  // scrubber stays outside this list because ArrowRight steps the image
+  // through the shortcut handler and Home uses the range's native key.
+  return type === "text" || type === "search" || type === "number" || node.id === "fps" ||
     Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position") ||
       node.hasAttribute?.("data-ray-depth"));
 }
@@ -17180,8 +17203,8 @@ function upcomingImage(vp) {
 
 // The file's interval in milliseconds from `from` to `to`, or null. PS3.3
 // C.7.6.5.1.1 gives Frame Time as the interval between frames of one
-// multi-frame object, so a step to another file, or any step while "Use the
-// slider" is on, has none.
+// multi-frame object, so a step to another file, or any step while Custom FPS
+// is on, has none.
 function videoInterval(from, to) {
   if (!videoImage(from) || !videoImage(to) || from.file !== to.file ||
       from.video !== to.video || !from.video.source || !folderVideoModule) return null;
@@ -17189,7 +17212,7 @@ function videoInterval(from, to) {
 }
 
 function fileInterval(from, to) {
-  if (useSlider) return null;
+  if (timingMode === "custom") return null;
   if (videoImage(from) || videoImage(to)) return videoInterval(from, to);
   if (!sameFileNext(from, to)) return null;
   const info = from.info;
@@ -17204,6 +17227,16 @@ function sameFileNext(from, to) {
   return Boolean(from && to && from !== to && from.file === to.file);
 }
 
+// Whether the displayed step can use the file's own timing: Frame Time
+// between frames of one multi-frame object, or one video stream's interval.
+// PS3.3 C.7.6.5.1.1.
+function fileTimingOffered(image, next) {
+  if (videoImage(image)) return videoInterval(image, next) !== null;
+  const info = image ? image.info : null;
+  const ms = Number(info && info.frameTimeMs);
+  return Boolean(info && sameFileNext(image, next) && info.cine === "frame-time" && Number.isFinite(ms) && ms > 0);
+}
+
 // The wait between two images in milliseconds. The file's Frame Time comes
 // first and the slider otherwise.
 function stepInterval(from, to) {
@@ -17213,16 +17246,18 @@ function stepInterval(from, to) {
 }
 
 // The line beside the slider names where the rate of the outlined viewport's
-// image comes from. The slider is disabled while the file's Frame Time is in
-// use, and "Use the slider" is offered only then.
+// image comes from. In File timing the slider is disabled while the file's
+// own timing is in use, and the line names the slider for a step it cannot
+// time or when Custom FPS is selected.
 function cineText(image, next) {
   const info = image ? image.info : null;
-  if (!info) return "";
+  if (!image) return "This cell shows no image. The rate is the slider.";
+  if (!info) return "This image gives no timing. The rate is the slider.";
   if (videoImage(image)) {
     const interval = videoInterval(image, next);
     if (interval === null) return "Video stream timing is unavailable for this step. The rate is the slider.";
     const head = "Video stream interval " + interval + " ms";
-    if (useSlider) return head + ". The rate is the slider.";
+    if (timingMode === "custom") return head + ". The rate is the slider.";
     return playing && playLate ? head + ". Playing slower than the stream asks." : head;
   }
   const cine = info.cine;
@@ -17230,7 +17265,7 @@ function cineText(image, next) {
   if (cine === "frame-time" && Number.isFinite(ms) && ms > 0) {
     if (!sameFileNext(image, next)) return "Frame Time applies between frames of one file. The rate is the slider.";
     const head = "Frame Time " + ms + " ms, " + (1000 / ms).toFixed(1).replace(/\.0$/, "") + " per second, from the file";
-    if (useSlider) return head + ". The rate is the slider.";
+    if (timingMode === "custom") return head + ". The rate is the slider.";
     return playing && playLate ? head + ". Playing slower than the file asks." : head;
   }
   if (cine === "vector") return "This file gives a Frame Time Vector, which this page does not play. The rate is the slider.";
@@ -17240,23 +17275,57 @@ function cineText(image, next) {
   return "This file gives no Frame Time. The rate is the slider.";
 }
 
+// The refusal a waveform or a remote frame writes for the timing controls.
+// The sentence is the same one Play uses, so the disabled File timing button
+// and the line never disagree.
+function timingRefusalText(vp) {
+  if (vp?.signalDisplayed && !remoteOwns(vp)) return "Not available on a waveform.";
+  if (remoteOwns(vp)) return "Cine play is not available on the remote frame.";
+  return "";
+}
+
+function timingRefused() {
+  const text = timingRefusalText(activeViewport());
+  if (!text) return false;
+  if (text === "Not available on a waveform.") status.textContent = text;
+  else remoteState(text);
+  return true;
+}
+
+// The sentence and whether the displayed step has file timing. The line and
+// the two buttons read this one state so the disabled button and the reason
+// never disagree.
+function timingState(image, next) {
+  return { offered: fileTimingOffered(image, next), text: cineText(image, next) };
+}
+
+// File timing is shown and disabled when the step has none. Custom FPS is
+// then the effective mode, so the slider is enabled even though the preferred
+// mode is still File.
+function syncTimingControls(state) {
+  const custom = state.offered ? timingMode === "custom" : true;
+  timingFileButton.disabled = !state.offered;
+  timingFileButton.classList.toggle("active", !custom);
+  timingFileButton.setAttribute("aria-pressed", !custom ? "true" : "false");
+  timingCustomButton.classList.toggle("active", custom);
+  timingCustomButton.setAttribute("aria-pressed", custom ? "true" : "false");
+  fpsInput.disabled = !custom;
+}
+
 function syncCineLine() {
   const vp = activeViewport();
   const image = displayedImage(vp);
   const series = image ? seriesByKey.get(image.seriesKey) : null;
   const at = series ? series.images.indexOf(image) : -1;
   const next = at >= 0 ? series.images[(at + 1) % series.images.length] : upcomingImage(vp);
-  const offered = videoImage(image) ? videoInterval(image, next) !== null : Boolean(sameFileNext(image, next) && image.info && image.info.cine === "frame-time" && Number(image.info.frameTimeMs) > 0);
-  const text = cineText(image, next);
-  const shown = text + "\0" + offered + "\0" + useSlider;
+  const refused = timingRefusalText(vp);
+  const state = refused ? { offered: false, text: refused } : timingState(image, next);
+  const shown = state.text + "\0" + state.offered + "\0" + timingMode;
   if (shown === cineShown) return;
   cineShown = shown;
-  cineLine.textContent = text;
-  cineLine.title = text;
-  useSliderButton.hidden = !offered;
-  useSliderButton.classList.toggle("active", useSlider);
-  useSliderButton.setAttribute("aria-pressed", useSlider ? "true" : "false");
-  fpsInput.disabled = offered && !useSlider;
+  cineLine.textContent = state.text;
+  cineLine.title = state.text;
+  syncTimingControls(state);
 }
 
 function delay(ms) {

@@ -270,6 +270,9 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     noteKey: () => "synthetic-local",
     remoteWaveformInput: () => null, placeSignalControls: vi.fn(),
     syncControls: vi.fn(), syncSignalControls: vi.fn(), commitLabels: vi.fn(),
+    syncCineLine: vi.fn(),
+    timingFileButton: fakeNode(),
+    timingCustomButton: fakeNode(),
     activeCell: 0,
     notes: new Map(),
     seriesByKey: new Map(),
@@ -369,7 +372,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "remoteOwns", "remoteOwnerAt", "remoteReadingActive", "remoteReadingPeer", "remoteReadingConflict", "remotePendingAt", "remoteState", "remoteError", "remoteClearBrowse",
     "remoteCancelDisplay", "remoteRestoreCell", "remoteReleaseCell", "volumeLeaveRemotePeers", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.
-    "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", ...names])) {
+    "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", "timingButtonTarget", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);

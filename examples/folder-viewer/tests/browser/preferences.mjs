@@ -32,7 +32,7 @@
 // patient attributes, and are removed afterwards. `bin/ocelli.sh gate
 // viewer-browser` runs it.
 
-/* global getComputedStyle, mprCell, File */
+/* global getComputedStyle, mprCell, File, playing, playToken, timingMode, remoteOwnerAt, remoteStagedMeta, remoteStagedReading, remoteDisplayBusy */
 
 import { viewerAction } from "./viewer-tool.mjs";
 import { createPreferencesRun } from "./preferences-case-receipts.mjs";
@@ -47,6 +47,8 @@ import { fileURLToPath } from "node:url";
 
 import { colourFile } from "./colour.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { writeTimingFolder } from "./timing-fixture.mjs";
+import { traceWaveform } from "./waveform-records.mjs";
 import { enhanced } from "./window.mjs";
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
@@ -57,6 +59,10 @@ const NOT_OFFERED = "The saved default preset is not offered on this image, so i
 const KEPT_BUT_NOT_COPIED = "The choice was kept in this browser, but the copy that older versions of this viewer read was not updated.";
 const LOST_RATE = "This browser did not keep the play rate. It applies until you reload.";
 const MOUSE_UNSAVED = "This browser did not keep the choice. It applies until you reload.";
+const WAVEFORM_REFUSAL = "Not available on a waveform.";
+const REMOTE_REFUSAL = "Cine play is not available on the remote frame.";
+const REMOTE_FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
+const REMOTE_SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 // The five fields in stored order, so an exact-document assertion reads the
 // same string the page writes.
 function documentJSON(values) {
@@ -96,9 +102,10 @@ function u32(value) {
 /**
  * One 32 by 32 mono16 slice, explicit VR little endian, no patient
  * attributes. `luts` adds a top-level VOI LUT Sequence with one explained
- * item, which disables every window row of the file.
+ * item, which disables every window row of the file. `study` adds a Study
+ * Instance UID, which the DICOMweb remote fetch matches against its list.
  */
-function slice({ sop, series, number, seriesNumber = "1", modality = "CT", centers = "40", widths = "400", luts = 0 }) {
+function slice({ sop, series, number, seriesNumber = "1", modality = "CT", centers = "40", widths = "400", luts = 0, study = null }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
@@ -126,6 +133,7 @@ function slice({ sop, series, number, seriesNumber = "1", modality = "CT", cente
     shortEl(0x0008, 0x0016, "UI", uid(sopClass)),
     shortEl(0x0008, 0x0018, "UI", uid(sop)),
     shortEl(0x0008, 0x0060, "CS", text(modality)),
+    ...(study ? [shortEl(0x0020, 0x000d, "UI", uid(study))] : []),
     shortEl(0x0020, 0x000e, "UI", uid(series)),
     shortEl(0x0020, 0x0011, "IS", text(seriesNumber)),
     shortEl(0x0020, 0x0013, "IS", text(String(number))),
@@ -162,6 +170,10 @@ function makeFolders(root) {
     two: writeFolder(root, "two", { "ct-1.dcm": ctSlice("2.25.21701", 1), "ct-2.dcm": ctSlice("2.25.21701", 2) }),
     // Four CT slices, for the tile-mode hold case.
     four: writeFolder(root, "four", Object.fromEntries(ct("2.25.21801", 4).map((bytes, at) => [`ct-${at + 1}.dcm`, bytes]))),
+    // Two multi-frame MR files in one series, for the F-332 timing controls.
+    timing: writeTimingFolder(root, "timing"),
+    // One synthetic ECG record, for the F-332 waveform refusal.
+    waveform: writeFolder(root, "waveform", { "synthetic-ecg.dcm": traceWaveform() }),
     // Three CT series of three, two and two slices, for the pre-move case
     // and for the not-offered and no-propagation cases.
     trio: writeFolder(root, "trio", {
@@ -2184,6 +2196,336 @@ async function observePersistence(chromium, binary, folders, upstream, receipts)
   }
 }
 
+async function timingControls(page) {
+  return page.evaluate(() => ({
+    mode: timingMode,
+    fileVisible: Boolean(document.getElementById("timing-file").offsetParent),
+    fileDisabled: document.getElementById("timing-file").disabled,
+    filePressed: document.getElementById("timing-file").getAttribute("aria-pressed"),
+    customPressed: document.getElementById("timing-custom").getAttribute("aria-pressed"),
+    fpsDisabled: document.getElementById("fps").disabled,
+    fpsValue: document.getElementById("fps").value,
+    line: document.getElementById("cine-line").textContent,
+    index: activeViewport().viewIndex,
+  }));
+}
+
+async function paintedState(page) {
+  return page.evaluate(() => {
+    const vp = activeViewport();
+    const painted = vp.paintedImage;
+    return {
+      index: vp.viewIndex,
+      painted: Boolean(painted),
+      file: painted?.file?.name ?? "",
+      sop: painted?.info?.sopInstanceUid ?? "",
+      frame: painted?.frame ?? -1,
+      counter: document.getElementById("counter").textContent,
+      value: Number(document.getElementById("scrub").value),
+      scrubVisible: Boolean(document.getElementById("scrub").offsetParent),
+    };
+  });
+}
+
+async function waitPainted(page, index, sop, frame) {
+  await page.waitForFunction(([expectedIndex, expectedSop, expectedFrame]) => {
+    const vp = activeViewport();
+    const painted = vp.paintedImage;
+    return Boolean(painted) && vp.viewIndex === expectedIndex
+      && Number(document.getElementById("scrub").value) === expectedIndex
+      && painted.info?.sopInstanceUid === expectedSop && painted.frame === expectedFrame;
+  }, [index, sop, frame], { timeout: 5000 });
+}
+
+async function pointerScrub(page, fraction) {
+  const box = await page.locator("#scrub").boundingBox();
+  assert.ok(box && box.width > 0, "the scrubber is not visible");
+  await page.mouse.click(box.x + box.width * fraction, box.y + box.height / 2);
+  await page.waitForFunction(() => {
+    const vp = activeViewport();
+    const value = Number(document.getElementById("scrub").value);
+    const painted = vp.paintedImage;
+    return Boolean(painted) && vp.viewIndex === value && painted.frame === value % 4;
+  }, null, { timeout: 5000 });
+}
+
+// F-332. The Playback ribbon's File timing and Custom FPS controls on a
+// Frame Time stack, a cross-file fallback, reload, a stack with no Frame
+// Time, the rate slider's own arrow keys, and the waveform and remote-frame
+// refusals. The local assertions mirror `playback-timing.mjs`, inside the
+// gated preferences entry so `gate viewer-browser` exercises them.
+async function observeTiming(url, browser, folders, study) {
+  return withPage(browser, async (page) => {
+    await page.goto(url);
+    await openFolder(page, folders.timing, null);
+    await page.waitForFunction(() => activeViewport()?.paintedImage, null, { timeout: 15000 });
+    await page.locator("#ribbon-tab-playback").click();
+    const offered = await timingControls(page);
+    await page.locator("#timing-custom").click();
+    await page.waitForFunction(() => document.getElementById("timing-custom").getAttribute("aria-pressed") === "true");
+    const custom = await timingControls(page);
+    await setRate(page, 20);
+    const savedTiming = await stored(page);
+    // A cross-file step in File timing uses the saved rate and leaves the
+    // preferred mode File. The second file's own Frame Time is offered again.
+    await page.locator("#timing-file").click();
+    await page.waitForFunction(() => document.getElementById("timing-file").getAttribute("aria-pressed") === "true");
+    await page.locator("#scrub").evaluate((el) => {
+      el.value = "3";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await page.waitForFunction(() => activeViewport().viewIndex === 3);
+    await viewerAction(page.locator("#play"), "click");
+    await page.waitForFunction(() => activeViewport().viewIndex === 4, null, { timeout: 8000 });
+    await viewerAction(page.locator("#play"), "click");
+    await page.waitForFunction(() => !playing);
+    const crossed = await timingControls(page);
+    // Reload returns File timing and the saved rate.
+    await page.reload();
+    await openFolder(page, folders.timing, null);
+    await page.waitForFunction(() => activeViewport()?.paintedImage, null, { timeout: 15000 });
+    await page.locator("#ribbon-tab-playback").click();
+    const reloaded = await timingControls(page);
+    // F-332 review pass 5. The timing buttons keep native Space and Enter,
+    // Space elsewhere still toggles cine, and the pointer and keyboard checks
+    // run under both Image and Compare on the timing stack.
+    const paused = await page.evaluate(() => ({ index: activeViewport().viewIndex, token: playToken }));
+    await page.locator("#timing-custom").focus();
+    await page.keyboard.press("Space");
+    await page.waitForFunction(() => timingMode === "custom");
+    const timingSpace = await page.evaluate(() => ({ mode: timingMode, playing, token: playToken, index: activeViewport().viewIndex }));
+    await page.locator("#timing-file").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => timingMode === "file");
+    const timingEnter = await page.evaluate(() => ({ mode: timingMode, playing, token: playToken, index: activeViewport().viewIndex }));
+    const focusedBefore = await page.evaluate(() => ({ index: activeViewport().viewIndex }));
+    await page.locator("#timing-custom").focus();
+    await page.keyboard.press("Space");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction((index) => activeViewport().viewIndex === index + 1, focusedBefore.index, { timeout: 5000 });
+    const focusedStep = await page.evaluate(() => ({ index: activeViewport().viewIndex, mode: timingMode, playing }));
+    await viewerAction(page.locator("#play"), "click");
+    await page.waitForFunction((index) => playing && activeViewport().viewIndex !== index, paused.index, { timeout: 8000 });
+    const playingBefore = await page.evaluate(() => ({ token: playToken }));
+    await page.locator("#timing-custom").focus();
+    await page.keyboard.press("Space");
+    await page.waitForFunction(() => timingMode === "custom");
+    const playingCustom = await page.evaluate(() => ({ mode: timingMode, playing, token: playToken }));
+    await page.locator("#timing-file").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => timingMode === "file");
+    const playingFile = await page.evaluate(() => ({ mode: timingMode, playing, token: playToken }));
+    await viewerAction(page.locator("#play"), "click");
+    await page.waitForFunction(() => !playing);
+    await page.locator("#ribbon-tab-image").click();
+    await pointerScrub(page, 0.75);
+    const imagePointer = await paintedState(page);
+    await page.locator("#scrub").focus();
+    await page.keyboard.press("ArrowLeft");
+    await waitPainted(page, 4, "2.25.33212", 0);
+    const imageArrow = await paintedState(page);
+    await page.keyboard.press("Home");
+    await waitPainted(page, 0, "2.25.33211", 0);
+    const imageHome = await paintedState(page);
+    await page.keyboard.press("End");
+    await waitPainted(page, 7, "2.25.33212", 3);
+    const imageEnd = await paintedState(page);
+    await page.locator("#ribbon-tab-compare").click();
+    await pointerScrub(page, 0.25);
+    const comparePointer = await paintedState(page);
+    await page.locator("#scrub").focus();
+    await page.keyboard.press("ArrowRight");
+    await waitPainted(page, 3, "2.25.33211", 3);
+    const compareArrow = await paintedState(page);
+    await page.keyboard.press("End");
+    await waitPainted(page, 7, "2.25.33212", 3);
+    const compareEnd = await paintedState(page);
+    await page.keyboard.press("Home");
+    await waitPainted(page, 0, "2.25.33211", 0);
+    const compareHome = await paintedState(page);
+    await page.locator("#ribbon-tab-playback").click();
+    await page.locator("#timing-custom").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => timingMode === "custom");
+    const fpsBefore = await page.evaluate(() => ({ index: activeViewport().viewIndex, rate: document.getElementById("fps").value }));
+    await page.locator("#fps").focus();
+    await page.keyboard.press("Space");
+    const fpsSpace = await page.evaluate(() => ({ index: activeViewport().viewIndex, rate: document.getElementById("fps").value, playing, focused: document.activeElement?.id }));
+    await page.keyboard.press("ArrowLeft");
+    await page.waitForFunction((rate) => document.getElementById("fps").value !== rate, fpsBefore.rate, { timeout: 5000 });
+    const fpsKey = await page.evaluate(() => ({ index: activeViewport().viewIndex, rate: document.getElementById("fps").value }));
+    await page.locator("#timing-file").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => timingMode === "file");
+    // A stack with no Frame Time keeps File timing disabled and Custom FPS
+    // effective. The rate slider owns ArrowLeft and does not move the image.
+    await openFolder(page, folders.two, "Window 1");
+    await page.locator("#ribbon-tab-playback").click();
+    const fallback = await timingControls(page);
+    const beforeKey = await page.evaluate(() => ({ index: activeViewport().viewIndex, rate: document.getElementById("fps").value }));
+    await page.locator("#fps").focus();
+    await page.keyboard.press("ArrowLeft");
+    await page.waitForFunction((rate) => document.getElementById("fps").value !== rate, beforeKey.rate, { timeout: 5000 });
+    const afterKey = await page.evaluate(() => ({ index: activeViewport().viewIndex, rate: document.getElementById("fps").value }));
+    // A waveform names the existing refusal and leaves the mode File.
+    await page.locator("#folder").setInputFiles(folders.waveform);
+    await page.waitForFunction(() => (document.getElementById("status").textContent || "").includes("series."), null, { timeout: 15000 });
+    await page.locator("#series-list button", { hasText: "Trace synthetic" }).click();
+    await page.waitForFunction(() => activeViewport()?.signalDisplayed === true, null, { timeout: 15000 });
+    await page.locator("#ribbon-tab-playback").click();
+    const waveformBefore = await timingControls(page);
+    await page.locator("#timing-custom").click();
+    const waveform = await page.evaluate(() => ({
+      mode: timingMode,
+      status: document.getElementById("status").textContent,
+      line: document.getElementById("cine-line").textContent,
+      signal: activeViewport()?.signalDisplayed === true,
+    }));
+    // A remote frame names its own refusal and leaves the mode File. The
+    // remote fetch needs a local image cell, so the waveform is replaced by
+    // the two-slice CT before the DICOMweb selection.
+    await openFolder(page, folders.two, "Window 1");
+    await page.locator("#source-dicomweb").click();
+    await page.locator("#remote-list button", { hasText: study }).first().click();
+    await page.waitForFunction(() => Boolean(document.querySelector("#remote-list button")), null, { timeout: 20000 });
+    await page.locator("#remote-list button", { hasText: "2.25.245002" }).click();
+    await page.locator("#remote-list button", { hasText: "2.25.245003" }).click();
+    await page.waitForFunction((expected) => document.querySelector("#remote-state")?.textContent === expected, REMOTE_FETCHED, { timeout: 30000 });
+    await page.click("#remote-display");
+    await page.waitForFunction((expected) => document.querySelector("#remote-state")?.textContent === expected, REMOTE_SHOWN, { timeout: 30000 })
+      .catch(async (error) => {
+        console.error("remote display state", await page.evaluate(() => ({
+          state: document.querySelector("#remote-state")?.textContent,
+          displayDisabled: document.getElementById("remote-display")?.disabled,
+          owner: Boolean(remoteOwnerAt(activeViewport())),
+          staged: Boolean(remoteStagedMeta),
+          reading: Boolean(remoteStagedReading),
+          busy: remoteDisplayBusy,
+        })));
+        throw error;
+      });
+    await page.locator("#ribbon-tab-playback").click();
+    const remoteBefore = await timingControls(page);
+    await page.locator("#timing-custom").click();
+    const remote = await page.evaluate(() => ({
+      mode: timingMode,
+      state: document.querySelector("#remote-state").textContent,
+      line: document.getElementById("cine-line").textContent,
+      owner: Boolean(remoteOwnerAt(activeViewport())),
+    }));
+    // A later local Frame Time stack is still File by default.
+    await openFolder(page, folders.timing, null);
+    await page.waitForFunction(() => activeViewport()?.paintedImage, null, { timeout: 15000 });
+    await page.locator("#ribbon-tab-playback").click();
+    const afterForeign = await timingControls(page);
+    return { offered, custom, stored: savedTiming, crossed, reloaded, paused, timingSpace, timingEnter, playingBefore,
+      playingCustom, playingFile, imagePointer, imageArrow, imageHome, imageEnd, comparePointer, compareArrow,
+      compareEnd, compareHome, focusedBefore, focusedStep, fpsBefore, fpsSpace, fpsKey, fallback, beforeKey, afterKey, waveformBefore,
+      waveform, remoteBefore, remote, afterForeign };
+  });
+}
+
+function paintedProblem(label, seen, expected) {
+  if (!(seen.painted && seen.scrubVisible && seen.index === expected.index && seen.value === expected.index &&
+    seen.file.endsWith(expected.file) && seen.sop === expected.sop && seen.frame === expected.frame &&
+    new RegExp(`^${expected.index + 1} / `).test(seen.counter))) {
+    return label + " pointer or keyboard state is wrong";
+  }
+  return "";
+}
+
+function timingProblems(seen) {
+  const problems = [];
+  if (!(seen.offered.fileVisible && !seen.offered.fileDisabled && seen.offered.filePressed === "true" &&
+    seen.offered.customPressed === "false" && seen.offered.fpsDisabled && seen.offered.mode === "file" &&
+    /Frame Time 40 ms/.test(seen.offered.line))) {
+    problems.push("File timing is not the default on the Frame Time stack");
+  }
+  if (!(seen.custom.filePressed === "false" && seen.custom.customPressed === "true" && !seen.custom.fpsDisabled &&
+    /slider/.test(seen.custom.line) && seen.custom.mode === "custom")) {
+    problems.push("Custom FPS did not become the active mode");
+  }
+  if (!/"cineFps":20/.test(seen.stored.document ?? "") || seen.stored.legacy.fps !== "20") {
+    problems.push("the custom rate was not stored under both keys");
+  }
+  if (!(seen.crossed.mode === "file" && seen.crossed.filePressed === "true" &&
+    seen.crossed.customPressed === "false" && seen.crossed.fpsDisabled)) {
+    problems.push("the cross-file fallback changed the preferred mode");
+  }
+  if (!(seen.reloaded.mode === "file" && seen.reloaded.filePressed === "true" && seen.reloaded.fpsDisabled &&
+    seen.reloaded.fpsValue === "20" && /Frame Time 40 ms/.test(seen.reloaded.line))) {
+    problems.push("reload did not return File timing and the saved rate");
+  }
+  if (!(seen.fallback.mode === "file" && seen.fallback.fileVisible && seen.fallback.fileDisabled &&
+    seen.fallback.filePressed === "false" && seen.fallback.customPressed === "true" &&
+    !seen.fallback.fpsDisabled && /slider/.test(seen.fallback.line))) {
+    problems.push("the stack with no Frame Time did not show disabled File timing and effective Custom FPS");
+  }
+  if (!(seen.timingSpace.mode === "custom" && !seen.timingSpace.playing &&
+    seen.timingSpace.token === seen.paused.token && seen.timingSpace.index === seen.paused.index)) {
+    problems.push("Space on Custom FPS did not choose it without starting cine");
+  }
+  if (!(seen.timingEnter.mode === "file" && !seen.timingEnter.playing &&
+    seen.timingEnter.token === seen.paused.token && seen.timingEnter.index === seen.paused.index)) {
+    problems.push("Enter on File timing did not choose it without starting cine");
+  }
+  if (!(seen.playingCustom.mode === "custom" && seen.playingCustom.playing &&
+    seen.playingCustom.token === seen.playingBefore.token)) {
+    problems.push("Space on Custom FPS stopped or restarted cine");
+  }
+  if (!(seen.playingFile.mode === "file" && seen.playingFile.playing &&
+    seen.playingFile.token === seen.playingBefore.token)) {
+    problems.push("Enter on File timing stopped or restarted cine");
+  }
+  for (const [label, state, expected] of [
+    ["Image pointer", seen.imagePointer, { index: 5, file: "b.dcm", sop: "2.25.33212", frame: 1 }],
+    ["Image ArrowLeft", seen.imageArrow, { index: 4, file: "b.dcm", sop: "2.25.33212", frame: 0 }],
+    ["Image Home", seen.imageHome, { index: 0, file: "a.dcm", sop: "2.25.33211", frame: 0 }],
+    ["Image End", seen.imageEnd, { index: 7, file: "b.dcm", sop: "2.25.33212", frame: 3 }],
+    ["Compare pointer", seen.comparePointer, { index: 2, file: "a.dcm", sop: "2.25.33211", frame: 2 }],
+    ["Compare ArrowRight", seen.compareArrow, { index: 3, file: "a.dcm", sop: "2.25.33211", frame: 3 }],
+    ["Compare End", seen.compareEnd, { index: 7, file: "b.dcm", sop: "2.25.33212", frame: 3 }],
+    ["Compare Home", seen.compareHome, { index: 0, file: "a.dcm", sop: "2.25.33211", frame: 0 }],
+  ]) {
+    const problem = paintedProblem(label, state, expected);
+    if (problem) problems.push(problem);
+  }
+  if (!(seen.focusedStep.index === seen.focusedBefore.index + 1 && seen.focusedStep.mode === "custom" && !seen.focusedStep.playing)) {
+    problems.push("focused ArrowRight did not step the image or changed the timing mode");
+  }
+  if (!(seen.fpsSpace.focused === "fps" && !seen.fpsSpace.playing &&
+    seen.fpsSpace.index === seen.fpsBefore.index && seen.fpsSpace.rate === seen.fpsBefore.rate)) {
+    problems.push("Space on the focused rate slider started cine, moved the image or changed the rate");
+  }
+  if (!(seen.fpsKey.index === seen.fpsBefore.index && seen.fpsKey.rate !== seen.fpsBefore.rate)) {
+    problems.push("ArrowLeft on the rate slider moved the image or left the rate");
+  }
+  if (seen.beforeKey.index !== seen.afterKey.index || seen.beforeKey.rate === seen.afterKey.rate) {
+    problems.push("the rate slider's ArrowLeft moved the image or left the rate");
+  }
+  if (!(seen.waveformBefore.line === WAVEFORM_REFUSAL && seen.waveformBefore.fileDisabled &&
+    seen.waveformBefore.mode === "file")) {
+    problems.push("the waveform line or disabled File timing is wrong");
+  }
+  if (!(seen.waveform.mode === "file" && seen.waveform.status === WAVEFORM_REFUSAL &&
+    seen.waveform.line === WAVEFORM_REFUSAL && seen.waveform.signal)) {
+    problems.push("the waveform refusal changed the mode or left the waveform");
+  }
+  if (!(seen.remoteBefore.line === REMOTE_REFUSAL && seen.remoteBefore.fileDisabled &&
+    seen.remoteBefore.mode === "file")) {
+    problems.push("the remote line or disabled File timing is wrong");
+  }
+  if (!(seen.remote.mode === "file" && seen.remote.state === REMOTE_REFUSAL &&
+    seen.remote.line === REMOTE_REFUSAL && seen.remote.owner)) {
+    problems.push("the remote refusal changed the mode or left the remote frame");
+  }
+  if (!(seen.afterForeign.mode === "file" && seen.afterForeign.filePressed === "true" &&
+    seen.afterForeign.fpsDisabled && /Frame Time 40 ms/.test(seen.afterForeign.line))) {
+    problems.push("a foreign-frame refusal changed the mode for a later local stack");
+  }
+  return problems;
+}
+
 async function main() {
   const receipts = await createPreferencesRun();
   const { chromium } = await loadPlaywright();
@@ -2198,7 +2540,7 @@ async function main() {
     origin,
     study,
     series: "2.25.245002",
-    instances: [{ uid: "2.25.245003", part10: slice({ sop: "2.25.245003", series: "2.25.245002", number: 1 }) }],
+    instances: [{ uid: "2.25.245003", part10: slice({ sop: "2.25.245003", series: "2.25.245002", number: 1, study: "2.25.245001" }) }],
   });
   const folders = makeFolders(root);
   const server = await startViewer(binary, {
@@ -2279,6 +2621,10 @@ async function main() {
 
     await verifyTheme(origin, browser, folders);
     console.log("The Light/Dark switch preserves the image, persists per origin and refreshes other tabs");
+
+    const timingSeen = await observeTiming(origin, browser, folders, study);
+    problems.push(...timingProblems(timingSeen));
+    console.log("F-332: File timing, Custom FPS, the cross-file fallback, reload, the rate keys and the waveform and remote refusals");
 
     problems.push(...(await observePersistence(chromium, binary, folders, upstream, receipts)));
     console.log("AC7 and AC8: the choices survive a restart and a relaunch, the second origin does not");

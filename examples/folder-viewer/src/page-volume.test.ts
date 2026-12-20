@@ -841,6 +841,7 @@ describe("F203 remote MPR admission", () => {
       volumeLeaveCell: (cell: typeof vp) => { released += 1; cell.mprMode = null; },
       syncVolumeBar: () => undefined, scheduleLink: () => undefined,
       syncChecksBadge: () => undefined, remotePrepareActivation: () => undefined,
+      syncCineLine: () => undefined,
       document: { getElementById: () => ({ hidden: false }) },
       positionRemotePanel: () => undefined, remoteSyncViewportChrome: () => undefined,
       remoteState: () => undefined, remoteIccNotice: () => "",

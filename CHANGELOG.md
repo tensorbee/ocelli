@@ -26,6 +26,9 @@ against a fresh render. See `docs/RELEASE.md`.
 - The folder viewer groups tools into ribbon tabs and adds View,
   Annotations and Segmentation tabs at the side. The frame scrubber
   stays below the image during playback and tool changes.
+- Choose **File timing** or **Custom FPS** beside FPS in the Playback
+  ribbon. The viewer uses the saved custom rate for steps without usable
+  file timing.
 
 - Updated compatible locked dependencies for build and test tools. The
   packaged document reader and writer remain independent of `dcmjs`
