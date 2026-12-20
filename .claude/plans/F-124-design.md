@@ -198,9 +198,9 @@ F-123 must not edit these while F-124 does. Its cost surface consumes `TemporalV
 Focused checks: `bin/ocelli.sh test ocelli-dicom`, `ocelli-volume`, `ocelli-cache`, `ocelli-render`, `ocelli-wasm`, and `bin/ocelli.sh check ocelli-wasm`.
 
 ```bash
-OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=159.0.8154.112 \
+OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=159.0.8154.108 \
   node examples/folder-viewer/tests/browser/volume-ray-4d.mjs
-OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=159.0.8154.112 \
+OCELLI_F262_EQUIPPED=1 OCELLI_F262_CHROME_VERSION=159.0.8154.108 \
   OCELLI_F255_TIER=B node examples/folder-viewer/tests/browser/volume-ray-4d.mjs
 ```
 

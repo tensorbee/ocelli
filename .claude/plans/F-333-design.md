@@ -149,7 +149,7 @@ No external resource is acquired. The rail is DOM. The only commit point is the 
 | AC4 | With focus on `#slice-scrub` or `#time-scrub`, Arrow, Home and End change that axis only. Global ArrowUp and ArrowDown and Space keep their existing behavior outside the controls. | Browser keyboard case | A global key handler that also fires while an axis control is focused, or a new shortcut that steals ArrowUp or Space | Integrated, viewer owner |
 | AC5 | A series that declares temporal positions but has no verified mapping falls back to one scrubber and names the refusal. A tab or source change must be observed to preserve the current image. | Unit refusal case and browser tab and source case | A guessed mapping, a silent one-scrubber fallback, or a position reset on a tab change | Implementation and integrated, page owner |
 | AC6 | The independent marker at the expected `(slice, time)` cell is shown, and the marker from the previous timepoint is not, for one slice change and one time change. | Browser probe readout or canvas check at the expected marker pixel | A page that updates counters without changing the image, or an off-by-one timepoint | Integrated, viewer owner |
-| AC7 | The equipped browser run uses the approved Chrome 159.0.8154.112 on the Quadro P400 Linux host and exercises the generated 4D study, an ordinary stack and the existing scrubber. | `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.112` | Native-only proof, a portable-only run, or a mock 4D series | External, equipped host owner |
+| AC7 | The equipped browser run uses the approved Chrome 159.0.8154.108 on the equipped Mac and exercises the generated 4D study, an ordinary stack and the existing scrubber. | `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.108` | Native-only proof, a portable-only run, or a mock 4D series | External, equipped host owner |
 | AC8 | The story evidence records the recommendation and the observed behavior, including the ordinary-stack single scrubber result. | F-333 progress note and the AS_BUILT entry | An implementation with no recorded recommendation, or a recommendation that ignores the ordinary-stack result | Completion, story owner |
 | AC9 | A shuffled nonadjacent mapping wraps Time correctly. Consecutive times are not adjacent image indices. A late refusal after a user jump leaves the newer position and counters intact. | Unit case on a shuffled mapping plus browser late-refusal case | A `+1` flat next, an off-by-one wrap, or a late refusal that overwrites the newer position | Implementation and integrated, page owner |
 | AC10 | The permanent generated test fixture is the committed generator run at test time. The external preflight fixture is the already-generated study outside git. Each observation names which fixture it used. | Browser case and equipped preflight receipt | Treating the external fixture as the permanent test, or recording no fixture identity | Integrated and external, viewer owner |
@@ -234,15 +234,15 @@ Focused checks:
 
 Feature verification:
 
-- `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.112` on the Linux host with the NVIDIA Quadro P400.
+- `bin/ocelli.sh gate viewer-browser` with `OCELLI_F262_EQUIPPED=1` and `OCELLI_F262_CHROME_VERSION=159.0.8154.108` on the equipped Mac.
 - `bin/ocelli.sh gate --floor`.
 - The feature profile for the story, not `gate --sprint`. The sprint profile runs once after every S55 story is complete, per `.claude/WORKFLOW.md`.
 
 Evidence identities:
 
 - The source tree hash and the viewer binary SHA-256 from the case receipt.
-- The approved Chrome version `159.0.8154.112`.
-- The host class, Linux with the Quadro P400.
+- The approved Chrome version `159.0.8154.108`.
+- The host class, macOS with the equipped Apple GPU and VideoToolbox.
 - The permanent generated test fixture's generator source hash and run-time output hash.
 - The external preflight fixture's SHA-256 manifest.
 - The named browser case and its receipt.
