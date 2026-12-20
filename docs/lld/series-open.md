@@ -1,6 +1,6 @@
 # Series open
 
-**F-IDs that contributed:** F-192, F-214, F-280, F-246, F-332, F-124
+**F-IDs that contributed:** F-192, F-214, F-280, F-246, F-332, F-124, F-333
 **Last updated:** 2026-12-20
 
 `assemble_display` orders a bag of already parsed frames into display groups. It does not build a volume and it does not scan a directory.
@@ -51,6 +51,8 @@ Preferred Playback Sequencing `(0018,1244)` is US. Value 0 is `Loop` and value 1
 ## Temporal groups
 
 The classic Temporal Position Identifier (0020,0100) and Number of Temporal Positions (0020,0105) are positive IS values. Enhanced images use Temporal Position Index (0020,9128) from the addressed Frame Content Sequence item. The local viewer sends bounded temporal and geometry descriptors to `/time-groups` in display order. Rust validates dense times, matching geometry and unique slices. It returns the display index for every time and slice, plus the inverse. An ordinary stack returns null.
+
+The local 4D stack rail reads this verified mapping for Slice and Time. The underlying display order stays the same. Playing advances time, wrapping through the points at the displayed slice. An incomplete mapping leaves the ordinary scrubber and shows its refusal.
 
 ## Example viewer
 

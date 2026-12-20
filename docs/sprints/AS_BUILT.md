@@ -10055,3 +10055,54 @@ staging and publication.
 pages explain Time, preserved controls and the rendering tiers.
 
 **Deviations from the design plan.** None.
+
+## F-333, separate Slice and Time controls, completed 2026-12-20
+
+**What was built.** The folder viewer frame rail presents one-based Slice
+and Time controls for local stacks with a verified temporal mapping. Each
+input preserves the other coordinate of the last painted frame. Cine
+advances Time on the selected Slice and wraps to the first timepoint.
+When a temporal mapping is refused, the one-image scrubber stays available
+and the refusal is named. Ordinary stacks retain their single scrubber.
+
+**HLD sections implemented.** Section 30 supplies the time axis. The
+existing Playback ribbon and persistent frame rail own the controls.
+
+**Deviations.** None.
+
+**Crates / packages modified.** Folder viewer and its browser gate.
+
+**Tests added.** Unit cases round-trip all 96 cells of a shuffled mapping.
+The release viewer browser cases check the actual stored pixel markers,
+independent axis changes, keyboard access, cine wrap, Image and Compare
+tab changes, MPR return, the ordinary CT rail and the temporal fallback.
+A held cine request loses to a Slice change and playback resumes from the
+new slice. A still-current refusal stops cine and the same frame can be
+retried. A pending Time request does not change the remembered position
+when leaving and reopening a series.
+
+**Fixture provenance.** The permanent generator writes classic 4D MR,
+ordinary CT and an incomplete temporal MR series at test time. DICOM
+PS3.3 C.7.6.2.1.1 supplies the spatial planes and the MR Image Module
+supplies the classic temporal fields. A separate generated 96-image MR
+study used manifest digest
+`fbe03327e6597a447a4a872ab846d9c8dff77131f57fe78a5e04a86c48e9bb8a`.
+
+**Verification.** The equipped Mac used approved Chrome 159.0.8154.108
+for the permanent and separate generated studies. The browser case reports
+the fixture, release binary and source tree identities.
+
+**Corpus.** The feature receipt records the 145-entry corpus verification.
+
+**Tier coverage.** The local stack rail uses the existing renderer. This
+story changes no pixel arithmetic and adds no GPU-specific rendering path.
+
+**LLD updated.** Series open and Feature availability cover verified axis
+navigation, cine and refusal fallback.
+
+**User-facing documentation.** README, Use and More cover both rail layouts.
+
+**Recommendation.** Keep Slice and Time together below the image for
+verified 4D stacks. Keep one Image scrubber for ordinary stacks. The
+equipped viewer retained the selected coordinate through axis changes
+and continued to offer the existing CT scrubber.

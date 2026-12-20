@@ -307,6 +307,13 @@ async function rayResizeRollback(page, adapter, tier, repeat = "single") {
   assert.equal(latest.residencyId, applied.residencyId);
   assert.equal(latest.brickUploads, applied.brickUploads);
   await snapshot(page);
+  // Direct lifecycle requests resize the worker without updating the page's
+  // layout. Restore that extent before later controls use the same page.
+  const restored = await postLifecycleRequest(page,
+    { kind: "resize", width: originalExtent[0], height: originalExtent[1], dpr: 1 });
+  assert.equal(restored.ok, true, "the original page extent can be restored after the resize probe");
+  await page.evaluate(() => new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+  assert.deepEqual(await bitmapExtent(), originalExtent);
   console.log(JSON.stringify({ lateResize: "restored bitmap and admitted retry", failures, repeat, originalExtent, target: [latest.width, latest.height] }));
 }
 

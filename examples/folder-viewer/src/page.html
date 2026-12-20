@@ -684,6 +684,11 @@
     min-width: 0;
   }
   #scrub { flex: 1; min-width: 40px; accent-color: var(--ui-focus, #d0d0d0); }
+  #axis-rails:not([hidden]) { display: flex; flex: 1; min-width: 0; gap: 12px; }
+  #axis-rails .axis-rail { display: flex; flex: 1; min-width: 0; align-items: center; gap: 6px; }
+  #axis-rails input { flex: 1; min-width: 28px; accent-color: var(--ui-focus, #d0d0d0); }
+  #axis-rails output { white-space: nowrap; }
+  #axis-note { color: var(--muted); font-size: 12px; }
   #fps { width: 72px; accent-color: var(--ui-focus, #d0d0d0); }
   #counter, .scrubber label, #fps-value { color: var(--muted); font-variant-numeric: tabular-nums; }
   #counter { min-width: 64px; text-align: right; }
@@ -1430,6 +1435,19 @@
   <span id="cine-line"></span>
   <input id="scrub" type="range" min="0" max="0" value="0" disabled aria-label="Image in series">
   <span id="counter">0 / 0</span>
+  <div id="axis-rails" hidden>
+    <div class="axis-rail">
+      <label for="slice-scrub" class="sr">Slice</label>
+      <input id="slice-scrub" type="range" min="0" max="0" value="0" disabled>
+      <output id="slice-counter" for="slice-scrub"></output>
+    </div>
+    <div class="axis-rail">
+      <label for="time-scrub" class="sr">Time</label>
+      <input id="time-scrub" type="range" min="0" max="0" value="0" disabled>
+      <output id="time-counter" for="time-scrub"></output>
+    </div>
+  </div>
+  <span id="axis-note" role="status" hidden></span>
 </div>
 <p id="sentence"></p>
 <p id="prefs-note" class="note-text" hidden></p>
@@ -2038,6 +2056,12 @@ const cursorButton = document.getElementById("toggle-cursor");
 const lensButton = document.getElementById("toggle-lens");
 const scrubber = document.getElementById("scrub");
 const counter = document.getElementById("counter");
+const axisRails = document.getElementById("axis-rails");
+const sliceScrub = document.getElementById("slice-scrub");
+const timeScrub = document.getElementById("time-scrub");
+const sliceCounter = document.getElementById("slice-counter");
+const timeCounter = document.getElementById("time-counter");
+const axisNote = document.getElementById("axis-note");
 const tileButton = document.getElementById("tile-mode");
 const keyButton = document.getElementById("key-image");
 const playButton = document.getElementById("play");
@@ -3510,6 +3534,7 @@ function remotePrepareActivation(vp) {
 function remoteSyncViewportChrome(vp) {
   const owner = remoteOwnerAt(vp);
   if (!vp || vp.cell !== activeCell || !remoteOwns(vp) || owner?.vp !== vp) return false;
+  syncAxisControls(null, null);
   const plane = vp.mprRemote?.shown;
   if (plane) syncRemoteMprScrubber(vp);
   else {
@@ -6217,6 +6242,8 @@ scrubber.addEventListener("input", () => {
   if (!remoteLocalAction(vp)) return;
   showIndex(vp, Number(scrubber.value));
 });
+sliceScrub.addEventListener("input", () => setAxisSlice(activeViewport(), sliceScrub.valueAsNumber));
+timeScrub.addEventListener("input", () => setAxisTime(activeViewport(), timeScrub.valueAsNumber));
 wrap.addEventListener("contextmenu", (event) => event.preventDefault());
 // A double click finishes a spline or livewire draft,
 // LivewireContourTool.js 162 to 188.
@@ -7372,6 +7399,8 @@ async function identifyTimeAxes(series, stillOpen) {
       if (!response.ok) record.timeError = axis?.reason || "invalid-time-groups";
       else if (axis && Array.isArray(axis.timeGroups) && axis.inverse?.length === record.images.length) {
         if (axis.timeGroups.length > 1) record.timeAxis = axis;
+      } else if (axis !== null || descriptors.some((descriptor) => descriptor[1] > 1)) {
+        record.timeError = "invalid-time-groups";
       }
     } catch {
       if (stillOpen()) record.timeError = "time-groups-unavailable";
@@ -8573,12 +8602,89 @@ function directionOf(vp, previous, next, count) {
   return forward <= backward ? 1 : -1;
 }
 
+// The local route has already verified the time groups against this display order.
+function axisLayout(series) {
+  const groups = series?.timeAxis?.timeGroups;
+  const slices = groups?.[0]?.length ?? 0;
+  return groups?.length > 1 && slices > 1
+    ? { fourD: true, times: groups.length, slices }
+    : { fourD: false };
+}
+
+function axisForward(series, index) {
+  const pair = series?.timeAxis?.inverse[index];
+  return pair ? { time: pair[0], slice: pair[1] } : null;
+}
+
+function axisInverse(series, slice, time) {
+  return series?.timeAxis?.timeGroups[time]?.[slice] ?? null;
+}
+
+function localFrameAxis(vp, series) {
+  return axisLayout(series).fourD && vp && !vp.mprMode && !vp.signalDisplayed &&
+    !vp.signalRequest && !remoteOwns(vp);
+}
+
+function displayedAxisIndex(vp, series) {
+  // showIndex names its request before it paints. Preserve the coordinate
+  // the reader sees while that request is still in flight.
+  return series.images.indexOf(displayedImage(vp));
+}
+
+async function showAxisIndex(vp, series, index) {
+  if (!Number.isInteger(index)) return false;
+  if (index === vp.viewIndex && (vp.mainBusy || vp.paintedImage === series.images[index])) return false;
+  const accepted = await showIndex(vp, index);
+  if (seriesOf(vp) === series && localFrameAxis(vp, series)) commitLabels(vp);
+  return accepted;
+}
+
+function setAxisSlice(vp, slice) {
+  const series = seriesOf(vp);
+  if (!localFrameAxis(vp, series)) return;
+  if (sculpt) { commitLabels(vp); return; }
+  const current = axisForward(series, displayedAxisIndex(vp, series));
+  if (current) return showAxisIndex(vp, series, axisInverse(series, slice, current.time));
+}
+
+function setAxisTime(vp, time) {
+  const series = seriesOf(vp);
+  if (!localFrameAxis(vp, series)) return;
+  if (sculpt) { commitLabels(vp); return; }
+  const current = axisForward(series, displayedAxisIndex(vp, series));
+  if (current) return showAxisIndex(vp, series, axisInverse(series, current.slice, time));
+}
+
+function syncAxisControls(vp, series, index = vp?.viewIndex) {
+  const local = vp && !vp.mprMode && !vp.signalDisplayed && !vp.signalRequest && !remoteOwns(vp);
+  const layout = axisLayout(series);
+  const pair = local && layout.fourD ? axisForward(series, index) : null;
+  const shown = Boolean(pair);
+  axisRails.hidden = !shown;
+  scrubber.hidden = shown;
+  counter.hidden = shown;
+  axisNote.hidden = !local || shown || !series?.timeError;
+  const note = axisNote.hidden ? "" : `Separate Time is unavailable (${series.timeError}).`;
+  if (axisNote.textContent !== note) axisNote.textContent = note;
+  if (!pair) return false;
+  sliceScrub.max = String(layout.slices - 1);
+  sliceScrub.value = String(pair.slice);
+  sliceScrub.disabled = false;
+  timeScrub.max = String(layout.times - 1);
+  timeScrub.value = String(pair.time);
+  timeScrub.disabled = false;
+  sliceCounter.textContent = `Slice ${pair.slice + 1} / ${layout.slices}`;
+  timeCounter.textContent = `Time ${pair.time + 1} / ${layout.times}`;
+  return true;
+}
+
 function commitLabels(vp) {
   // A remote frame owns the cell: its status and scrub extent are set at
   // activation from the record, never from the local series.
   if (remoteOwns(vp) || vp.mprRemote?.shown || vp.signalDisplayed) return;
   if (vp.cell !== activeCell) return;
   if (vp.mprTimeCount > 1 && mprCell(vp)) {
+    syncAxisControls(null, null);
     const drawn = vp.mprShownSnap;
     const extent = drawn ? volumeAxisExtent(drawn.mode, vp.mprExtents) : 0;
     const index = extent ? drawn.index : 0;
@@ -8593,6 +8699,11 @@ function commitLabels(vp) {
   const series = image ? seriesByKey.get(image.seriesKey) : seriesOf(vp);
   if (!series) return;
   const index = image ? Math.max(0, series.images.indexOf(image)) : vp.viewIndex;
+  if (syncAxisControls(vp, series, index)) {
+    paintMarks();
+    syncCineLine();
+    return;
+  }
   const count = series.images.length;
   scrubber.disabled = count <= 1 || volumeBetweenOwns(vp);
   scrubber.max = String(Math.max(0, count - 1));
@@ -8667,6 +8778,7 @@ function placeSignalControls(controls, remote) {
 }
 
 function syncSignalControls() {
+  syncAxisControls(null, null);
   const controls = document.getElementById("ecg-controls");
   if (!controls) return;
   const vp = activeViewport();
@@ -9141,7 +9253,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
   const wrapped = ((next % count) + count) % count;
   vp.scrollDir = directionOf(vp, vp.viewIndex, wrapped, count);
   vp.viewIndex = wrapped;
-  positions.set(series.key, vp.viewIndex);
+  if (!localFrameAxis(vp, series)) positions.set(series.key, vp.viewIndex);
   const image = series.images[vp.viewIndex];
   // F-280, round 3. The retained kind is the last drawable destination's,
   // so an unreadable slice preserves the window and the invert, and a
@@ -9652,6 +9764,8 @@ function adoptGrey(vp, grey, image, key) {
   vp.overlayBits = grey.overlayBits;
   vp.shutterState = grey.shutter;
   vp.paintedImage = image;
+  // Reopening a temporal stack restores the last accepted Slice and Time.
+  if (localFrameAxis(vp, seriesOf(vp))) positions.set(image.seriesKey, vp.viewIndex);
   // F-246. A display reply's draw commits its mode and pixels together, and
   // the visible selector follows the committed state. A source-size reply
   // changes no mode, except that it is itself the Nearest trial's draw: the
@@ -17209,7 +17323,8 @@ function typingTarget(event) {
   // them too, so its arrows change the rate and not the image. The frame
   // scrubber stays outside this list because ArrowRight steps the image
   // through the shortcut handler and Home uses the range's native key.
-  return type === "text" || type === "search" || type === "number" || node.id === "fps" ||
+  return type === "text" || type === "search" || type === "number" ||
+    node.id === "fps" || node.id === "slice-scrub" || node.id === "time-scrub" ||
     Boolean(node.hasAttribute?.("data-fusion-field") || node.hasAttribute?.("data-between-slices-position") ||
       node.hasAttribute?.("data-ray-depth") || node.hasAttribute?.("data-volume-time"));
 }
@@ -17237,9 +17352,20 @@ function startPlay() {
     let deadline = 0;
     while (playing && token === playToken) {
       const started = performance.now();
-      const wanted = upcomingImage(vp);
-      const accepted = await showIndex(vp, vp.viewIndex + 1);
+      const series = seriesOf(vp);
+      const expected = nextIndex(vp, undefined, series);
+      if (expected === null) { stopPlay(); break; }
+      const temporal = localFrameAxis(vp, series);
+      const wanted = series.images[expected % series.images.length];
+      const accepted = await showIndex(vp, expected);
       if (!playing || token !== playToken) break;
+      if (temporal && (seriesOf(vp) !== series || vp.viewIndex !== expected)) {
+        timingVideo = null;
+        deadline = 0;
+        await delay(stepInterval(currentImage(vp), upcomingImage(vp)));
+        continue;
+      }
+      if (temporal && accepted !== true) { stopPlay(); break; }
       if (videoImage(wanted) && (accepted !== true || vp.paintedImage !== wanted)) { stopPlay(); break; }
       const current = currentImage(vp);
       const next = upcomingImage(vp);
@@ -17275,10 +17401,20 @@ function stopPlay() {
   syncCineLine();
 }
 
+function nextIndex(vp, index, series = seriesOf(vp)) {
+  if (!series?.images.length) return null;
+  if (localFrameAxis(vp, series)) {
+    const pair = axisForward(series, index ?? displayedAxisIndex(vp, series));
+    if (pair) return axisInverse(series, pair.slice, (pair.time + 1) % series.timeAxis.timeGroups.length);
+  }
+  const next = (index ?? vp.viewIndex) + 1;
+  return vp.mprMode ? next : next % series.images.length;
+}
+
 function upcomingImage(vp) {
   const series = seriesOf(vp);
-  if (!series || !series.images.length) return null;
-  return series.images[(vp.viewIndex + 1) % series.images.length];
+  const next = nextIndex(vp, undefined, series);
+  return next === null ? null : series.images[next % series.images.length];
 }
 
 // The file's interval in milliseconds from `from` to `to`, or null. PS3.3
@@ -17397,7 +17533,7 @@ function syncCineLine() {
   const image = displayedImage(vp);
   const series = image ? seriesByKey.get(image.seriesKey) : null;
   const at = series ? series.images.indexOf(image) : -1;
-  const next = at >= 0 ? series.images[(at + 1) % series.images.length] : upcomingImage(vp);
+  const next = at >= 0 ? series.images[nextIndex(vp, at, series) % series.images.length] : upcomingImage(vp);
   const refused = timingRefusalText(vp);
   const state = refused ? { offered: false, text: refused } : timingState(image, next);
   const shown = state.text + "\0" + state.offered + "\0" + timingMode;
@@ -19368,6 +19504,7 @@ function syncActiveOutline() {
 
 function syncControls() {
   const vp = activeViewport();
+  if (!vp || vp.mprMode || vp.signalDisplayed || remoteOwns(vp) || !displayedImage(vp)) syncAxisControls(null, null);
   volumeSyncRayCost();
   syncSegEditor();
   remoteSyncPresets();
@@ -22296,6 +22433,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
   if (vp.cell === activeCell) {
+    syncAxisControls(null, null);
     cancelSegGesture();
     hideSegCursor(vp);
     syncSegEditor();

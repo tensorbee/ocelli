@@ -16,6 +16,8 @@ configured DICOMweb service.
 - Browse series and arrange images side by side. Adjust window and level,
   zoom, pan, rotate and flip. Link compatible local viewports by position,
   window or zoom.
+  In a supported local 4D stack, **Slice** and **Time** stay below the image.
+  Playback cycles through Time while keeping the selected Slice.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. Choose **Between slices** in Acquired MPR to inspect
   positions halfway between source slices. Use slab projections where your

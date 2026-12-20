@@ -537,6 +537,10 @@ run_gate() {
         OCELLI_F255_TIER="$temporal_tier" node \
           "$ROOT/examples/folder-viewer/tests/browser/volume-ray-4d.mjs" || return 1
       done
+      local frame_rail_tree
+      frame_rail_tree="$(git write-tree)" || return 1
+      env -u OCELLI_F333_EXTERNAL_FIXTURE OCELLI_F333_TREE="$frame_rail_tree" \
+        node "$ROOT/examples/folder-viewer/tests/browser/four-d.mjs" || return 1
       ;;
     viewer-browser-hosted)
       bash "$ROOT/examples/folder-viewer/tests/browser/workflow-gate.sh" --hosted-cpu || return 1

@@ -11,7 +11,7 @@ const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const parsed = ts.createSourceFile("page.js", script, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(names: string[], globals: Record<string, unknown> = {}) {
-  const context = createContext({ Error, Number, Map, Set, Uint8Array, AbortController, AbortSignal, TextDecoder,
+  const context = createContext({ syncAxisControls: () => false, seriesOf: () => null, Error, Number, Map, Set, Uint8Array, AbortController, AbortSignal, TextDecoder,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     segEditSessions: new Map(), segEditJob: null, retireSegFile: vi.fn(),
     // F-313's page default, the seg-stale refusal the pump last wrote, none.
@@ -30,7 +30,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     updateInterpControl: vi.fn(), displayRequestFor: vi.fn(() => null),
     displayTargetRefusal: vi.fn(() => ""),
     ...globals });
-  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", "segEditRevision", "segEditKeyed", "volumeBetweenOwns", ...names])) {
+  for (const name of new Set(["axisLayout", "localFrameAxis", "axisForward", "axisInverse", "nextIndex", "remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", "segEditRevision", "segEditKeyed", "volumeBetweenOwns", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
@@ -277,7 +277,7 @@ describe("page timing uses shared stream PTS arithmetic", () => {
     const current = () => images[vp.viewIndex];
     const upcoming = () => images[(vp.viewIndex + 1) % images.length];
     const p = page(["startPlay", "videoImage", "videoInterval", "sameFileNext", "fileInterval", "stepInterval"], {
-      activeViewport: () => vp, currentImage: current, upcomingImage: upcoming,
+      activeViewport: () => vp, currentImage: current, upcomingImage: upcoming, seriesOf: () => ({ images }),
       folderVideoModule: { folderVideoInterval }, timingMode: "file", fpsInput: { value: "10" },
       playing: false, playToken: 0, playLate: false, performance: { now: () => now },
       ICON_PAUSE: "pause", playButton: { setAttribute: vi.fn(), classList: { add: vi.fn() } },
@@ -444,7 +444,7 @@ describe("mixed tiles, painted labels and failed cine", () => {
   it("stops at the first failed video cine step", async () => {
     const f = fixture(), vp = { ...f.owner, paintedImage: f.image };
     const show = vi.fn(async () => false), stop = vi.fn();
-    const p = page(["videoImage", "startPlay"], { activeViewport: () => vp, currentImage: () => f.image, upcomingImage: () => ({ ...f.image, frame: 2 }), showIndex: show,
+    const p = page(["videoImage", "startPlay"], { activeViewport: () => vp, currentImage: () => f.image, upcomingImage: () => ({ ...f.image, frame: 2 }), seriesOf: () => ({ images: [f.image] }), showIndex: show,
       playing: false, playToken: 0, playLate: false, performance: { now: () => 0 }, ICON_PAUSE: "pause", syncCineLine: vi.fn(), stopPlay: () => { p.context.playing = false; stop(); },
       playButton: { setAttribute: vi.fn(), classList: { add: vi.fn() } } });
     p.call("startPlay");

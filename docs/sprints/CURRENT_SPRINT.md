@@ -10,7 +10,7 @@
 | F-123 | E30.5 | Chunk-cost indicator surface | Rust | 3w | done |
 | F-124 | E30.6 | 4D and time-series as a first-class chunked axis | Rust | 12w | done |
 | F-332 | E38.91 | Put File timing and Custom FPS in the folder viewer Playback ribbon | TS | 1w | done |
-| F-333 | E38.92 | Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies | TS | 1w | pending |
+| F-333 | E38.92 | Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies | TS | 1w | done |
 
 ## What this sprint is
 

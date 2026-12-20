@@ -231,7 +231,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     createTextNode: (text:string) => text,
     visibilityState: "visible"
   };
-  const context = createContext({
+  const context = createContext({ syncAxisControls: () => false,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), retireSegFile: vi.fn(),
     Error, Number, Map, Set, Promise, Object, Array, String, Boolean, Math, JSON, BigInt, TextEncoder, performance: {now:()=>1000},

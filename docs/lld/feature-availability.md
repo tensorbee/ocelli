@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333
 **Last updated:** 2026-12-20
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -248,6 +248,8 @@ its canvas is removed, `drawing` reads `"unavailable"` and every later
 ## Local temporal viewing
 
 On an admitted local 4D series the Time control is available in 3D and MPR. Supported WebGPU and WebGL2 devices render each timepoint in 3D. The CPU tier keeps the same time axis in MPR and reports 3D unavailable. Temporal fusion reports `temporal-fusion-unsupported`.
+
+A verified local stack with multiple times and multiple slices shows both frame-rail controls. Each control preserves the other coordinate. Remote frames, waveform and MPR use their existing controls. A local series with a refused time mapping shows the ordinary scrubber and names the refusal.
 
 ## Ownership of the remaining work
 

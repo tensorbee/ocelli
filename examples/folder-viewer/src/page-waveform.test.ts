@@ -9,7 +9,7 @@ const source = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(name: string, globals: Record<string, unknown>) {
-  const context = createContext({ acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, ...globals });
+  const context = createContext({ syncAxisControls: () => false, acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, ...globals });
   // mprCell is the page-wide MPR predicate, injected beside the function
   // under test the way remoteOwns is, so a fixture that reads it reads the
   // actual page function and reads false for a stack cell.
@@ -93,7 +93,7 @@ function signalHarness() {
   let nextRaf = 0;
   const core = { parseWaveformRecord: vi.fn(parseWaveformRecord), prepareWaveform: vi.fn(prepareWaveform),
     defaultWaveformView: vi.fn(defaultWaveformView), drawWaveform: vi.fn(drawWaveform), readWaveformPoint: vi.fn(readWaveformPoint), caliperReadout: vi.fn(caliperReadout) };
-  const context = createContext({ Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
+  const context = createContext({ syncAxisControls: () => false, Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, remotePairs: new Map(), remoteStillOwner: () => false,
     remoteDisplayTarget: null, remoteRelease: vi.fn(), remoteState: vi.fn(), remoteSyncViewportChrome: vi.fn(),
@@ -341,7 +341,7 @@ describe("actual page source transitions for a local waveform", () => {
     const h = await committedSignal();
     const ordinary = { file: {}, info: { monochrome: true, colour: false } };
     const series = { key: "mixed", images: [h.a, ordinary] };
-    Object.assign(h.context, { seriesOf: () => series, currentImage: () => series.images[Number(h.vp.viewIndex)],
+    Object.assign(h.context, { localFrameAxis: () => false, seriesOf: () => series, currentImage: () => series.images[Number(h.vp.viewIndex)],
       positions: new Map(), activeCell: 1, noteKey: () => "synthetic", directionOf: () => 1,
       videoImage: () => false, refreshFrameWindows: vi.fn(), syncWindowList: vi.fn(),
       drawable: () => true, schedulePrefetch: vi.fn(), seriesWindowWanted: () => false,

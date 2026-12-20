@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Changed
 
+- Verified local 4D stacks show independent **Slice** and **Time** controls
+  below the image. Cine advances Time on the selected Slice. Ordinary
+  stacks keep the single image scrubber.
 - Local 4D volume and MPR views offer a **Time** control that preserves
   the slice, camera and window. Each viewport holds its own timepoint and
   keeps the previous image if a change is refused.
