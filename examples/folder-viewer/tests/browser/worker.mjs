@@ -61,7 +61,6 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 
@@ -459,21 +458,15 @@ async function assertWorkerSourceAllowlists() {
   }
 }
 
-async function freePort() {
-  const server = createServer();
-  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 // A test-only relay passes every byte through unchanged. It exists so the
 // page and the upstream share one origin shape with the other remote
 // suites, and so the control owns no upstream bytes of its own. Its close
 // destroys the live sockets first: node's global fetch holds keep-alive
 // connections that would otherwise make Server.close wait forever.
-function relay(port, nativePort) {
+function relay() {
+  let nativePort;
   const server = http.createServer((req, res) => {
+    if (!nativePort) { res.writeHead(503); res.end(); return; }
     const request = http.request({ hostname: "127.0.0.1", port: nativePort,
       path: req.url, method: req.method, headers: req.headers }, (response) => {
       res.writeHead(response.statusCode, response.headers); response.pipe(res);
@@ -488,7 +481,9 @@ function relay(port, nativePort) {
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => resolve({
+    server.listen(0, "127.0.0.1", () => resolve({
+      origin: `http://127.0.0.1:${server.address().port}`,
+      forwardTo(viewer) { nativePort = viewer.port; },
       close: () => new Promise((done) => {
         for (const socket of sockets) socket.destroy();
         server.close(() => done());
@@ -681,26 +676,26 @@ async function main() {
   const masks = maskRun && await import("./remote-mask-case-receipts.mjs");
   const releaseRun = process.env.OCELLI_WORKFLOW_REMOTE_RELEASE_RUN;
   const releaseAdapter = releaseRun && await import("./remote-worker-release-case-receipts.mjs");
-  const port = await freePort(), origin = `http://127.0.0.1:${port}`;
-  // The armed server's page origin is allocated before the upstream, whose
-  // CORS answers both relay origins.
-  const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
-  const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
-    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: ENCAPSULATED_UNCOMPRESSED, part10: unavailableEncapsulatedUncompressedImage(ENCAPSULATED_UNCOMPRESSED) },
-      { uid: MASKED, part10: maskedMultiFrameImage(MASKED) },
-      { uid: ICC_PLAIN, part10: colourBandImage(ICC_PLAIN) },
-      { uid: ICC_GAMMA, part10: colourBandImage(ICC_GAMMA, iccFixture("gamma1")) },
-      { uid: ICC_LUT, part10: colourBandImage(ICC_LUT, iccFixture("lut")) },
-      { uid: ICC_SPACE, part10: colourBandImage(ICC_SPACE, minimalIccProfile("CMYK", "XYZ ")) },
-      { uid: ICC_LAB, part10: colourBandImage(ICC_LAB, minimalIccProfile("RGB ", "Lab ")) },
-      { uid: PAD_LIMIT, part10: paddingLimitImage(PAD_LIMIT) },
-      { uid: PAD_CONSTANT, part10: paddingLimitImage(PAD_CONSTANT, 64) }] });
-  const nativePort = await freePort();
-  const proxy = await relay(port, nativePort);
-  let viewer, browser;
+  // Keep both page origins bound while the upstream and viewers start.
+  // A released port can be reassigned to another server in this same test.
+  const proxy = await relay();
+  let armedProxy, upstream, viewer, browser;
   try {
-    viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
+    armedProxy = await relay();
+    const origin = proxy.origin, armedOrigin = armedProxy.origin;
+    upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
+      instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: ENCAPSULATED_UNCOMPRESSED, part10: unavailableEncapsulatedUncompressedImage(ENCAPSULATED_UNCOMPRESSED) },
+        { uid: MASKED, part10: maskedMultiFrameImage(MASKED) },
+        { uid: ICC_PLAIN, part10: colourBandImage(ICC_PLAIN) },
+        { uid: ICC_GAMMA, part10: colourBandImage(ICC_GAMMA, iccFixture("gamma1")) },
+        { uid: ICC_LUT, part10: colourBandImage(ICC_LUT, iccFixture("lut")) },
+        { uid: ICC_SPACE, part10: colourBandImage(ICC_SPACE, minimalIccProfile("CMYK", "XYZ ")) },
+        { uid: ICC_LAB, part10: colourBandImage(ICC_LAB, minimalIccProfile("RGB ", "Lab ")) },
+        { uid: PAD_LIMIT, part10: paddingLimitImage(PAD_LIMIT) },
+        { uid: PAD_CONSTANT, part10: paddingLimitImage(PAD_CONSTANT, 64) }] });
+    viewer = await startViewer(binary, {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    proxy.forwardTo(viewer);
     const releaseReceipt = releaseAdapter && await releaseAdapter.createRemoteWorkerReleaseReceipt({ runId: releaseRun,
       viewerUrl: origin, binary, assets: JSON.parse(await readFile(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) });
     const maskReceipt = masks && await masks.createRemoteMaskObserver({ runId: maskRun, invocation: "worker/default",
@@ -1023,11 +1018,10 @@ async function main() {
     // OCELLI_TEST_ARMING serves the trap routes 404 with the test-arming
     // error, its page carries no bootstrap, and its decode glue exports no
     // probe, so nothing arms.
-    const unarmedNativePort = await freePort();
-    const unarmed = await startViewer(binary, { OCELLI_PORT: String(unarmedNativePort),
+    const unarmed = await startViewer(binary, {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
     try {
-      const unarmedOrigin = `http://127.0.0.1:${unarmedNativePort}`;
+      const unarmedOrigin = new URL(unarmed.url).origin;
       for (const path of ["/lib/decode-trap-probe/ocelli_wasm.js", "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
         "/lib/render-trap-probe/ocelli_wasm.js", "/lib/render-trap-probe/ocelli_wasm_bg.wasm"]) {
         const reply = await fetch(unarmedOrigin + path);
@@ -1055,11 +1049,10 @@ async function main() {
 
     // The armed server: the same release binary with the arming setting, on
     // its own relay so its page origin has one shape.
-    const armedNativePort = await freePort();
-    const armedViewer = await startViewer(binary, { OCELLI_PORT: String(armedNativePort),
+    const armedViewer = await startViewer(binary, {
       OCELLI_TEST_ARMING: "1",
       OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
-    const armedProxy = await relay(armedRelayPort, armedNativePort);
+    armedProxy.forwardTo(armedViewer);
     let armedBrowser;
     try {
       // The armed serving, read straight over HTTP before any browser runs.
@@ -1230,8 +1223,11 @@ async function main() {
     } finally {
       try { if (armedBrowser) await armedBrowser.close(); }
       finally {
-        try { await stopViewer(armedViewer.child); }
-        finally { await armedProxy.close(); }
+        try { await armedProxy.close(); }
+        finally {
+          armedProxy = undefined;
+          await stopViewer(armedViewer.child);
+        }
       }
     }
 
@@ -1983,8 +1979,7 @@ async function main() {
     finally {
       try { if (viewer) await stopViewer(viewer.child); }
       finally {
-        try { await proxy.close(); }
-        finally { await upstream.close(); }
+        await Promise.all([proxy.close(), armedProxy?.close(), upstream?.close()]);
       }
     }
   }

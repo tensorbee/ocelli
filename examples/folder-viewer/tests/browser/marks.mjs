@@ -410,8 +410,7 @@ export async function observeDeleteAll(url, chromium, scratch) {
     const partialStatus = await statusStarting(second, "Read 1 document");
     await second.locator("#folder").setInputFiles(whole);
     const wholeStatus = await statusStarting(second, "Read 1 document: 1 mark");
-    await second.waitForFunction(() => document.querySelectorAll("#marks .mark .drop").length > 0);
-    while (await second.locator("#marks .mark .drop").count()) await viewerAction(second.locator("#marks .mark .drop").first(), "click");
+    await removeShown(second);
     await viewerAction(second.locator("#save-marks"), "click");
     await second.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
     const save = await second.evaluate(() => document.getElementById("status").textContent);
@@ -453,8 +452,12 @@ async function savedReport(browser, url, folder, draw) {
 
 /** Remove every mark the current image shows. */
 async function removeShown(page) {
-  await page.waitForFunction(() => document.querySelectorAll("#marks .mark .drop").length > 0);
-  while (await page.locator("#marks .mark .drop").count()) await viewerAction(page.locator("#marks .mark .drop").first(), "click");
+  // paintMarks replaces the rows as statistics arrive. Open the stable tab
+  // before resolving a button whose original row may already be detached.
+  await page.locator("#sidebar-tab-annotations").click();
+  const buttons = page.locator("#marks .mark .drop");
+  await buttons.first().waitFor({ state: "visible" });
+  while (await buttons.count()) await buttons.first().click();
 }
 
 /** Save marks, then wait for the status line and every download it offers. */
@@ -828,8 +831,7 @@ export async function observeKept(url, chromium, scratch) {
     await page.locator("#folder").setInputFiles(partial);
     const opened = await statusStarting(page, "Read ");
     await toSlice(page, 5, count - 1);
-    await page.waitForFunction(() => document.querySelectorAll("#marks .mark .drop").length > 0);
-    while (await page.locator("#marks .mark .drop").count()) await viewerAction(page.locator("#marks .mark .drop").first(), "click");
+    await removeShown(page);
     await viewerAction(page.locator("#save-marks"), "click");
     await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
     const save = await page.evaluate(() => document.getElementById("status").textContent);
