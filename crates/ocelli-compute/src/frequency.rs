@@ -4,7 +4,7 @@ use std::{sync::mpsc, time::Duration};
 
 use ocelli_render::{Caps, GpuContext, Tier};
 
-use crate::{BufferPool, ComputeCtx, ComputeError, Kernel, SizeClass, dispatch_route};
+use crate::{BufferPool, ComputeCtx, ComputeError, Kernel, KernelFamily, SizeClass};
 
 /// Maximum number of input words in one frequency request.
 pub const FREQUENCY_SAMPLES: usize = 1 << 20;
@@ -31,7 +31,7 @@ impl<'gpu> FrequencyKernel<'gpu> {
     /// # Errors
     /// Requires a compute-capable live device and a fitting bank.
     pub fn new(gpu: &'gpu GpuContext) -> Result<Self, ComputeError> {
-        dispatch_route(gpu.caps(), Tier::A, false)?;
+        KernelFamily::ModalityFrequencies.require_gpu(gpu.caps())?;
         let pool = BufferPool::new(
             gpu,
             1,

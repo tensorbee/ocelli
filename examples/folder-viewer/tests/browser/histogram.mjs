@@ -2398,7 +2398,7 @@ async function main() {
       window: ["0", "20"], slope: "2", intercept: "-8", padding: 0,
     }));
     const providers = process.env.OCELLI_F262_EQUIPPED === "1"
-      ? [[{}, "gpu"], [{ OCELLI_TIER: "b" }, "cpu"]]
+      ? [[{}, "gpu"], [{ OCELLI_TIER: "b" }, "cpu"], [{ OCELLI_TIER: "cpu" }, "cpu"]]
       : [[{ OCELLI_TIER: "cpu" }, "cpu"]];
     for (const [env, provider] of providers) {
       await withViewer(binary, env, holder => observePaddedStatistics(holder.server.url, chromium, paddedFolder, provider));

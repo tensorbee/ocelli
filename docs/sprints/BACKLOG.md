@@ -546,7 +546,7 @@ Kernels sharing the renderer's device, every tier-A kernel carrying a declared f
 | F-128 | E31.4 | S59 | Per-frame histogram and ROI statistics on GPU | Rust | 8w | F-125 | done |
 | F-129 | E31.5 | S60 | Full-resolution MPR and oblique resampling on compute | Rust | 10w | F-125 | pending |
 | F-130 | E31.6 | S61 | Registration refinement kernels | Rust | 10w | F-127 | pending |
-| F-131 | E31.7 | S59 | Tier-B fallback path for every kernel | Rust | 8w | F-126 | pending |
+| F-131 | E31.7 | S59 | Tier-B fallback path for every kernel | Rust | 8w | F-126 | done |
 
 ### M16, Prompted segmentation and standards-native annotations
 

@@ -507,3 +507,34 @@ fn modality_frequencies_clear_the_reused_bank() -> Result<(), Box<dyn std::error
     assert_eq!(frequencies.count(&[0, 0, 0], 1), Some(vec![3]));
     Ok(())
 }
+
+#[test]
+#[ignore = "needs a physical adapter that can resolve Tier B"]
+fn downlevel_context_refuses_all_shipped_compute_pipelines()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_compute::{
+        FilterDispatchError, FilterKernel, FrequencyKernel, GrowError, RegionGrow,
+    };
+    let start = Instant::now();
+    let mut clock = || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let adapter = pollster::block_on(resolve_adapter(TierRequest::Requested(Tier::B), &mut clock))
+        .ok_or("F-131 requires an adapter with a resolved Tier B context")?;
+    let gpu = pollster::block_on(adapter.open())?;
+    assert_eq!(gpu.caps().tier, Tier::B);
+    assert!(!gpu.supports_compute());
+    let refused = |error: &ComputeError| {
+        matches!(
+            error,
+            ComputeError::Unavailable {
+                required: Tier::A,
+                resolved: Tier::B
+            }
+        )
+    };
+    assert!(matches!(RegionGrow::new(&gpu), Err(GrowError::Compute(error)) if refused(&error)));
+    assert!(
+        matches!(FilterKernel::new(&gpu), Err(FilterDispatchError::Compute(error)) if refused(&error))
+    );
+    assert!(matches!(FrequencyKernel::new(&gpu), Err(error) if refused(&error)));
+    Ok(())
+}

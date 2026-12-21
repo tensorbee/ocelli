@@ -9,7 +9,7 @@ and provide a Tier B fallback for every kernel.
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-128 | E31.4 | Per-frame histogram and ROI statistics on GPU | Rust | 8w | done |
-| F-131 | E31.7 | Tier-B fallback path for every kernel | Rust | 8w | pending |
+| F-131 | E31.7 | Tier-B fallback path for every kernel | Rust | 8w | done |
 
 ## What this sprint is
 

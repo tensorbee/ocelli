@@ -137,8 +137,10 @@ impl Statistics {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::Frequencies;
-    use ocelli_compute::{FREQUENCY_SAMPLES, FREQUENCY_VALUES, FrequencyKernel};
-    use ocelli_render::{Tier, TierRequest, compute_available, resolve_adapter};
+    use ocelli_compute::{
+        DispatchRoute, FREQUENCY_SAMPLES, FREQUENCY_VALUES, FrequencyKernel, KernelFamily,
+    };
+    use ocelli_render::{Tier, TierRequest, resolve_adapter};
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::{Duration, Instant};
 
@@ -202,7 +204,9 @@ mod native {
                 let Some(adapter) = pollster::block_on(resolve_adapter(request, &mut clock)) else {
                     return;
                 };
-                if !compute_available(&adapter.resolution().caps) {
+                if KernelFamily::ModalityFrequencies.route(&adapter.resolution().caps)
+                    == DispatchRoute::Fallback
+                {
                     return;
                 }
                 let Ok(gpu) = pollster::block_on(adapter.open()) else {

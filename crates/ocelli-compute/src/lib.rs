@@ -122,6 +122,41 @@ pub fn dispatch_route(
     }
 }
 
+/// The shader families with supported CPU consumers. The display family
+/// covers denoise, smooth, sharpen and gradient. Histogram and ROI use
+/// the same modality-frequency pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelFamily {
+    /// Connected segmentation, via `grow_cpu`.
+    RegionGrow,
+    /// Windowed display filtering, via the shared Rust filter evaluator.
+    DisplayFilter,
+    /// Modality histogram and ROI metrics, via the native CPU reductions.
+    ModalityFrequencies,
+}
+
+impl KernelFamily {
+    /// Resolve before creating a pipeline or allocating its resources.
+    #[must_use]
+    pub fn route(self, caps: &Caps) -> DispatchRoute {
+        match self {
+            Self::RegionGrow | Self::DisplayFilter | Self::ModalityFrequencies => {
+                dispatch_route(caps, Tier::A, true).unwrap_or(DispatchRoute::Fallback)
+            }
+        }
+    }
+
+    fn require_gpu(self, caps: &Caps) -> Result<(), ComputeError> {
+        match self.route(caps) {
+            DispatchRoute::Gpu => Ok(()),
+            DispatchRoute::Fallback => Err(ComputeError::Unavailable {
+                required: Tier::A,
+                resolved: caps.tier,
+            }),
+        }
+    }
+}
+
 fn workgroup_fits(size: [u32; 3], limits: &Limits) -> bool {
     let axes = [
         limits.max_compute_workgroup_size_x,

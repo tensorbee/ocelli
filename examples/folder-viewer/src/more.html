@@ -1516,6 +1516,7 @@ match graph.show_fusion(&amp;ctx, &amp;adapter, &amp;request) {
 
   <section class="feature" id="histogram">
     <h2>Histogram</h2>
+    <p>Tier B provides WebGL2 rendering where supported. Its compute fallbacks use the CPU for Grow region, all four Image filters, histograms and region statistics. The Folder preview and DICOMweb stack draw through their existing CPU paths.</p>
     <span class="status done">Implemented in the viewer for monochrome frames from local sources.</span>
     <p>A histogram counts how many pixels fall in each value range. It helps choose a window, shows whether an image is clipped, and summarises a region. The View sidebar has a Histogram section. It shows the current frame's modality-value distribution over 256 bins, with the unit, the least and greatest value, the bin width, the count and the padding tally in one caption line, and the active window drawn as a band over the bars. The graph follows the scrubber, the active cell, the series selection and a selected region mark, whose distribution runs over that mark's own samples. The values are stage 1 of the LUT chain, PS3.3 C.11.1, and the window never enters them.</p>
     <p class="where">Lives in <code>ocelli-geom</code>, <code>crates/ocelli-geom/src/stats.rs</code>. The counts go into a buffer you own. The viewer's route is <code>POST /histogram</code>, beside <code>/measure</code> and <code>/region</code>.</p>
