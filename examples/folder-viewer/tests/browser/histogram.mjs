@@ -1,3 +1,4 @@
+/* global togglePanel */
 // F-248. The histogram panel in headless Chromium, over synthetic folders.
 //
 //   stale    frame 0's reply is held while the page scrubs to frame 1. The
@@ -202,6 +203,8 @@
 // ending by confirming that none is still alive.
 // `bin/ocelli.sh gate viewer-browser` runs it after auto.mjs.
 
+import assert from "node:assert/strict";
+import { chooseFilterControl } from "./filter-case-receipts.mjs";
 import { viewerAction } from "./viewer-tool.mjs";
 import { Buffer } from "node:buffer";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -360,7 +363,7 @@ function u32(value) {
  * proves the parsed StudyInstanceUID against the requested study before the
  * Display button enables, so the instance served to that route must carry it.
  */
-function monoFile({ sop, series, number, columns, rows, frames = 1, values, window = null, voi = null, intercept = "0", photometric = "MONOCHROME2", sopClass = "1.2.840.10008.5.1.4.1.1.7", modality = "CT", study = null }) {
+function monoFile({ sop, series, number, columns, rows, frames = 1, values, window = null, voi = null, intercept = "0", slope = "1", padding = null, photometric = "MONOCHROME2", sopClass = "1.2.840.10008.5.1.4.1.1.7", modality = "CT", study = null }) {
   const elements = [
     el(0x0008, 0x0016, "UI", uid(sopClass)),
     el(0x0008, 0x0018, "UI", uid(sop)),
@@ -376,9 +379,10 @@ function monoFile({ sop, series, number, columns, rows, frames = 1, values, wind
     el(0x0028, 0x0102, "US", u16(15)),
     el(0x0028, 0x0103, "US", u16(0)),
     el(0x0028, 0x1052, "DS", text(intercept)),
-    el(0x0028, 0x1053, "DS", text("1")),
+    el(0x0028, 0x1053, "DS", text(slope)),
     el(0x0028, 0x1054, "CS", text("HU")),
   ];
+  if (padding !== null) elements.push(el(0x0028, 0x0120, "US", u16(padding)));
   if (study) elements.push(el(0x0020, 0x000d, "UI", uid(study)));
   if (frames > 1) elements.push(el(0x0028, 0x0008, "IS", text(String(frames))));
   if (window) {
@@ -838,6 +842,7 @@ async function observedPage(browser, url, folder, holdFirst = null, named = fals
     seen.replies.push({
       status: response.status(),
       source: response.headers()["x-ocelli-source"] || "",
+      provider: response.headers()["x-ocelli-statistics-provider"],
       body: response.status() === 200 ? await response.text() : ""
     });
     await route.fulfill({ response });
@@ -901,6 +906,7 @@ async function observedPage(browser, url, folder, holdFirst = null, named = fals
         const record = {
           status: response.status(),
           source: response.headers()["x-ocelli-source"] || "",
+          provider: response.headers()["x-ocelli-statistics-provider"],
           body: response.status() === 200 ? await response.text() : ""
         };
         seen.replies.push(record);
@@ -1092,6 +1098,54 @@ async function paintedHistogram(page, frame) {
   try { return await witness.jsonValue(); } finally { await witness.dispose(); }
 }
 
+async function observePaddedStatistics(url, chromium, folder, expectedProvider) {
+  return withBrowser(chromium, async browser => {
+    const { page, seen } = await observedPage(browser, url, folder);
+    const image = await waitForGraph(page);
+    // PS3.3 C.11.1 and C.7.5.1.1.2. Each row has four padding
+    // samples, six stored ones and six stored threes. 2s-8 gives 96
+    // values of -6 and 96 of -2 after excluding 64 padding samples.
+    const expectedBins = Array.from({ length: 256 }, (_, i) => i === 0 || i === 255 ? 96 : 0);
+    const check = (shape) => {
+      const row = seen.replies.find(entry => entry.status === 200 && JSON.parse(entry.body).shape === shape);
+      const reply = JSON.parse(row?.body ?? "{}");
+      assert.deepEqual([row?.provider, reply.min, reply.max, reply.width, reply.count, reply.padding_excluded],
+        [expectedProvider, -6, -2, 1 / 64, 192, 64]);
+      assert.deepEqual(reply.counts, expectedBins);
+    };
+    check("image");
+    await viewerAction(page.locator("#tool-rect"), "click");
+    const response = page.waitForResponse(reply => new URL(reply.url()).pathname === "/measure" &&
+      reply.request().headers()["x-ocelli-shape"] === "rectangle")
+      .then(async reply => [reply.headers()["x-ocelli-statistics-provider"], await reply.json()]);
+    const [a, b] = await page.evaluate(() => [
+      imageToClient(activeViewport(), {x: .25, y: .25}),
+      imageToClient(activeViewport(), {x: 15.75, y: 15.75}),
+    ]);
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.y, { steps: 5 });
+    await page.mouse.up();
+    const [provider, { stats }] = await response;
+    assert.deepEqual([provider, stats.count, stats.mean, stats.sd, stats.min, stats.max, stats.padding_excluded, stats.unit],
+      [expectedProvider, 192, -4, 2, -6, -2, 64, "HU"]);
+    await page.waitForFunction(text => document.querySelector("#marks .mark-main")?.title.includes(text), stats.text);
+    await page.locator("#sidebar-tab-view").click();
+    const region = await waitForGraph(page, image);
+    check("rectangle");
+    const before = seen.requests;
+    await chooseFilterControl(page, "image-filter", 2);
+    await page.waitForFunction(() => activeViewport()?.grey?.filterCode === ((2 << 8) | 100));
+    await panelSettled(page);
+    const after = await page.evaluate(panelState);
+    assert.equal(after.counts, region.counts);
+    assert.equal(seen.requests, before);
+    await page.locator("#sidebar-tab-annotations").click();
+    assert((await page.locator("#marks .mark-main").getAttribute("title"))?.includes(stats.text));
+    console.log(`F-128 ${expectedProvider}: exact modality histogram and displayed ROI survived display filtering`);
+  });
+}
+
 async function observeMain(url, chromium, folder, named = null) {
   return withBrowser(chromium, async (browser) => {
     // stale. Frame 0's first reply is held while the page scrubs to frame 1.
@@ -1111,6 +1165,14 @@ async function observeMain(url, chromium, folder, named = null) {
     await page.keyboard.press("ArrowDown");
     const second = await waitForGraph(page);
     if (second.caption !== FRAME1_CAPTION) throw new Error(`frame 1's caption read ${second.caption}`);
+    const provider = process.env.OCELLI_F128_EXPECT_PROVIDER ??
+      (process.env.OCELLI_F262_EQUIPPED === "1" ? "gpu" : null);
+    if (provider) {
+      const reply = seen.replies.find(row => row.status === 200 && JSON.parse(row.body).frame === 1);
+      if (!reply || reply.provider !== provider) {
+        throw new Error(`the Folder histogram must complete on the ${provider}`);
+      }
+    }
     if (live) live.second = await paintedHistogram(page, 1);
     await view.releaseHeld();
     await panelSettled(page);
@@ -1130,6 +1192,27 @@ async function observeMain(url, chromium, folder, named = null) {
     const firstReply = seen.replies[seen.replies.length - 1];
     if (firstReply.source !== "held") throw new Error(`the settled scrub read ${firstReply.source}, not held`);
     const frame0Counts = first.counts;
+    // Hold frame 1 across a round trip to frame 0. The old reply must
+    // not overwrite a new settlement on frame 1.
+    view.holdHistogram(request => request.headers()["x-ocelli-frame"] === "1");
+    await page.keyboard.press("ArrowDown");
+    await awaitHeld(page, seen, 2);
+    await page.evaluate(() => togglePanel("no-inspector"));
+    await page.keyboard.press("ArrowUp");
+    await page.waitForFunction(() => currentImage(activeViewport()).frame === 0);
+    await page.keyboard.press("ArrowDown");
+    await page.waitForFunction(() => currentImage(activeViewport()).frame === 1);
+    await page.evaluate(() => togglePanel("no-inspector"));
+    const again = await waitForGraph(page, first);
+    if (again.caption !== FRAME1_CAPTION) throw new Error("fresh frame 1 did not settle");
+    await view.releaseHeld(reply => { reply.counts[0] += 1; });
+    await panelSettled(page);
+    const afterRoundTrip = await page.evaluate(panelState);
+    if (afterRoundTrip.counts !== again.counts) {
+      throw new Error("an obsolete frame 1 histogram overwrote the fresh frame 1 result");
+    }
+    await page.keyboard.press("ArrowUp");
+    await waitForGraph(page, again);
     // noreask. Seven triggers, no new request, the counts byte-identical.
     const before = seen.requests;
     await viewerAction(page.locator("#invert"), "click");
@@ -2190,16 +2273,19 @@ async function observeSameFrame(url, chromium, folder) {
       const image = currentImage(vp);
       return Boolean(vp && vp.drawnKey && image && image.frame === 1 && vp.drawnKey === noteKey(image));
     });
+    await panelSettled(page);
     const counts = await page.evaluate(panelState);
     if (counts.counts !== frame1.counts) throw new Error("cell 1's bars are not frame 1's");
     await page.locator('.cell[data-cell="0"]').click();
     await page.keyboard.press("2");
     await page.waitForFunction(() => (viewports[0].dom.cell.querySelector(".overlay.br").textContent || "").includes("Lung"));
+    await panelSettled(page);
     const lungBand = (await page.evaluate(panelState)).band;
     if (!lungBand) throw new Error("cell 0's Lung preset drew no band");
     await page.locator('.cell[data-cell="1"]').click();
     await page.keyboard.press("1");
     await page.waitForFunction(() => (viewports[1].dom.cell.querySelector(".overlay.br").textContent || "").includes("Soft tissue"));
+    await panelSettled(page);
     const soft = await page.evaluate(panelState);
     if (!soft.band || soft.band === lungBand) throw new Error(`the Soft tissue band read ${soft.band}, Lung's read ${lungBand}`);
     // The switch. The token is the file id, the frame, the mark and the
@@ -2263,6 +2349,7 @@ async function main() {
   const binary = runId ? process.env.OCELLI_WORKFLOW_RECEIPTS_BINARY : await ensureViewerBinary("release", true);
   if (!binary) throw new Error("histogram receipts require the bound release viewer");
   const mainFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-"));
+  const paddedFolder = mkdtempSync(join(tmpdir(), "ocelli-f128-"));
   const bandFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-band-"));
   const bigFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-big-"));
   const freeFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-free-"));
@@ -2305,6 +2392,17 @@ async function main() {
         assets: JSON.parse(readFileSync(process.env.OCELLI_WORKFLOW_RECEIPTS_ASSETS, "utf8")) }) : null;
       return observeMain(url, chromium, mainFolder, named);
     });
+    writeFileSync(join(paddedFolder, "padded.dcm"), monoFile({
+      sop: "2.25.128001", series: "2.25.128002", number: 1, columns: 16, rows: 16,
+      values: () => i => i % 16 < 4 ? 0 : i % 16 < 10 ? 1 : 3,
+      window: ["0", "20"], slope: "2", intercept: "-8", padding: 0,
+    }));
+    const providers = process.env.OCELLI_F262_EQUIPPED === "1"
+      ? [[{}, "gpu"], [{ OCELLI_TIER: "b" }, "cpu"]]
+      : [[{ OCELLI_TIER: "cpu" }, "cpu"]];
+    for (const [env, provider] of providers) {
+      await withViewer(binary, env, holder => observePaddedStatistics(holder.server.url, chromium, paddedFolder, provider));
+    }
     seen.sameFrame = await withViewer(binary, {}, (holder) => observeSameFrame(holder.server.url, chromium, mainFolder));
     seen.band = await withViewer(binary, {}, (holder) => observeBand(holder.server.url, chromium, bandFolder));
     seen.big = await withViewer(binary, {}, (holder) => observeBig(holder.server.url, chromium, bigFolder));
@@ -2323,7 +2421,7 @@ async function main() {
     seen.waveformLocal = await withViewer(binary, {}, (holder) => observeWaveformLocal(holder.server.url, chromium, waveformFolder));
     seen.mpr = await withViewer(binary, {}, (holder) => observeMpr(holder.server.url, chromium, mprFolder));
   } finally {
-    for (const dir of [mainFolder, bandFolder, bigFolder, freeFolder, remoteFolder, hideGoneFolder, hideKeptFolder, waveformFolder, mprFolder]) {
+    for (const dir of [mainFolder, paddedFolder, bandFolder, bigFolder, freeFolder, remoteFolder, hideGoneFolder, hideKeptFolder, waveformFolder, mprFolder]) {
       rmSync(dir, { recursive: true, force: true });
     }
     await upstream.close().catch(() => {});

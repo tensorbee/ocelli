@@ -1327,6 +1327,7 @@ dependencies = [
  "ocelli-viewport",
  "ocelli-wasm",
  "pkg-config",
+ "pollster",
  "safer-ffi",
  "serde_json",
  "sha2",

@@ -20,6 +20,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     document: { visibilityState: "visible" }, videoSources: new Map(), currentGeneration: 1,
     // F-247's page default, the mask drawn. F-248's histogram hooks.
     showPresentationMask: true, histogramRepaintBand: vi.fn(), scheduleHistogram: vi.fn(),
+    histogramSelect: vi.fn(), histogramRegionNote: () => null,
     // F-280's paintedKey, recorded by adoptGrey beside paintedImage.
     cacheKey: () => "synthetic-key",
     // F-246. The selector state the painters resync, a collaborator these

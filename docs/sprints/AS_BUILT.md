@@ -10225,3 +10225,42 @@ API and the LLD index.
 
 **User-facing documentation.** README, Use and More describe filter
 controls and scope. More links the local and DICOMweb workflow cases.
+
+## F-128, GPU histograms and region statistics, completed 2026-12-21
+
+**What was built.** The Folder viewer can count bounded integral modality
+samples on the GPU. The histogram in View and the selected ROI summary in
+Annotations use the shared sample walk and exclude stored padding. The
+CPU path serves other supported values and requests that cannot use the
+GPU. The browser retires source generations before asynchronous previews
+and rebinds a histogram request to the current file ID after a re-post.
+
+**HLD sections implemented.** Sections 7, 26, 27 and 31.
+
+**Deviations.** Existing D-04, D-07, D-10, D-27 and D-33.
+
+**Crates / packages modified.** `ocelli-compute` and
+`ocelli-folder-viewer`.
+
+**Tests added.** Physical frequency dispatch, scratch reuse, exact
+histogram bins and ROI values through the release viewer, CPU fallback,
+publication rounding, late replies and a shared re-post.
+
+**Fixture provenance.** Generated monochrome arrays and synthetic Part 10
+files. PS3.3 C.11.1 governs the modality transform. PS3.3 C.7.5.1.1.2
+governs the stored padding exclusion. The bin and population SD rules are
+viewer policy.
+
+**Verification.** The doubled atomic increment failed the physical
+frequency test. The original shader passed. The matched release viewer
+showed hand-derived values with GPU and CPU provider witnesses.
+The feature profile and corpus passed before completion.
+
+**Tier coverage.** The Mac exercised native Metal and CPU, including a
+native process configured for Tier B. The Folder preview still draws
+through its existing CPU presentation path.
+
+**LLD updated.** Geometry, GPU ownership, feature availability and index.
+
+**User-facing documentation.** README, Use and the More histogram
+description identify supported sources and provider behavior.

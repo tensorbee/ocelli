@@ -21,7 +21,11 @@ use ocelli_render::{Caps, DeviceState, GpuContext, Tier, compute_available};
 use wgpu::{Buffer, CommandEncoder, Limits};
 
 mod filter;
+#[cfg(not(target_arch = "wasm32"))]
+mod frequency;
 pub use filter::{FilterDispatchError, FilterKernel, filter_cpu};
+#[cfg(not(target_arch = "wasm32"))]
+pub use frequency::{FREQUENCY_SAMPLES, FREQUENCY_VALUES, FrequencyKernel};
 pub use ocelli_render::filter::{Filter, FilterError, FilterKind};
 mod pool;
 mod region;

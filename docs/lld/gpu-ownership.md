@@ -1,7 +1,7 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127
-**Last updated:** 2026-12-20
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128
+**Last updated:** 2026-12-21
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
 mechanism. The quote below alters that bullet in one place, splitting its
@@ -267,6 +267,15 @@ exposes only the logical lengths. Each invocation reads the immutable
 source grid and writes one output word. The caller consumes the result
 in the same frame and owns submission. A failed encode requires dropping
 the frame. Device replacement requires a new pipeline and pool.
+
+The private Folder process opens a renderer-owned context on demand for
+eligible statistics work. One request thread owns the context, pipeline,
+one bounded scratch bank and a readback buffer. It reads aggregate counts
+only. A busy owner or failed dispatch selects CPU for that request.
+Tier B and C bypass compute construction. On Apple the private Folder
+build enables the renderer's Metal feature, and the shipped native
+archive continues to build under D-33.
+
 
 ## The device lifecycle
 

@@ -9329,6 +9329,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
   vp.viewIndex = wrapped;
   if (!localFrameAxis(vp, series)) positions.set(series.key, vp.viewIndex);
   const image = series.images[vp.viewIndex];
+  if (active) histogramSelect({image, note: histogramRegionNote(vp, image)});
   // F-280, round 3. The retained kind is the last drawable destination's,
   // so an unreadable slice preserves the window and the invert, and a
   // genuine mono/colour transition between drawable images clears both
@@ -18582,6 +18583,7 @@ function resetChecks() {
 // ask in flight, `committed` the token of the reply or refusal that owns the
 // drawn state. A trigger whose token equals either skips the ask entirely.
 const histogram = {
+  selection: null,
   generation: 0,
   timer: 0,
   issued: null,
@@ -18641,6 +18643,27 @@ function histogramToken(image, note) {
     note ? note.type + ":" + String(note.id) + ":" + String(note.revision || 0) : "image",
     String(histogram.generation)
   ].join("\0");
+}
+
+// Use source identity rather than viewport identity so two cells on the
+// same frame share counts. Advance even while the new preview is pending
+// so returning to a previous selection cannot revive an earlier reply.
+function histogramSelect(target) {
+  const prior = histogram.selection;
+  if (!target) {
+    if (!prior) return;
+    histogram.selection = null;
+  } else {
+    const {image, note} = target;
+    const mark = note?.id ?? null;
+    const revision = note?.revision ?? 0;
+    if (prior?.file === image.file && prior.frame === image.frame &&
+        prior.mark === mark && prior.revision === revision) return;
+    histogram.selection = {file: image.file, frame: image.frame, mark, revision};
+  }
+  histogram.generation += 1;
+  histogram.issued = null;
+  histogram.committed = null;
 }
 
 // One clear of both canvases, the caption, the note and the attributes, so
@@ -18867,6 +18890,7 @@ function scheduleHistogram() {
   }
   clearTimeout(histogram.timer);
   histogram.timer = 0;
+  histogramSelect(target);
   if (!target || document.body.classList.contains("no-inspector")) return;
   if (target.image.info && target.image.info.colour) {
     histogramRefuseColour();
@@ -18914,7 +18938,9 @@ async function askHistogram() {
     histogramRefuseColour();
     return;
   }
+  histogramSelect(target);
   const { image, note } = target;
+  const generation = histogram.generation;
   let token = histogramToken(image, note);
   if (token === histogram.issued || token === histogram.committed) return;
   if (target.vp.drawnKey !== noteKey(image)) return;
@@ -18936,27 +18962,24 @@ async function askHistogram() {
     ),
     body: note ? pointsAttr(note.points) : ""
   });
+  async function request() {
+    const id = await ensureFile(image.file);
+    if (!id || !current() || generation !== histogram.generation) return null;
+    // Another frame can be sharing an in-flight re-post of this file.
+    // Rebind to the resulting id before sending either the first ask
+    // or its retry. Only the captured selection may update issued.
+    const bound = histogramToken(image, note);
+    if (!histogramCommitTarget(bound, image)) return null;
+    token = bound;
+    histogram.issued = token;
+    return send(id);
+  }
   let response = null;
   try {
-    let id = await ensureFile(image.file);
-    if (id && current()) {
-      response = await send(id);
-      if (response.status === 410) {
-        // The file is no longer held: one re-post through ensureFile, the
-        // fetchRegion pattern. The re-post changed the id, so the token
-        // moves with it. Never for an open the page has left: current()
-        // refuses there, since the beacon forgot what this page posted
-        // and a re-post would hold it again.
-        if (current()) {
-          filePosts.delete(image.file);
-          id = await ensureFile(image.file);
-          if (id && current()) {
-            response = await send(id);
-            token = histogramToken(image, note);
-            histogram.issued = token;
-          }
-        }
-      }
+    response = await request();
+    if (response?.status === 410 && current() && histogramCommitTarget(token, image)) {
+      filePosts.delete(image.file);
+      response = await request();
     }
   } catch {
     response = null;

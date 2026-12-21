@@ -490,3 +490,20 @@ fn filter_reuses_bank() -> Result<(), Box<dyn std::error::Error>> {
     assert!(kernel.encode(&mut ctx, [1, 1], &[80], filter).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn modality_frequencies_clear_the_reused_bank() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, gpu) = opened()?;
+    let mut frequencies = ocelli_compute::FrequencyKernel::new(&gpu)?;
+    // PS3.3 C.11.1, 2s-8 for stored 1, 2, 3, 3 gives -6,-4,-2,-2.
+    // The caller excludes stored 0 padding per C.7.5.1.1.2.
+    assert_eq!(
+        frequencies.count(&[0, 2, 4, 4], 5),
+        Some(vec![1, 0, 1, 0, 2])
+    );
+    assert!(frequencies.count(&[0, 5], 5).is_none());
+    assert_eq!(frequencies.count(&[0, 4], 5), Some(vec![1, 0, 0, 0, 1]));
+    assert_eq!(frequencies.count(&[0, 0, 0], 1), Some(vec![3]));
+    Ok(())
+}

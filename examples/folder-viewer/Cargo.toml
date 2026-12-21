@@ -32,6 +32,11 @@ thiserror = { workspace = true }
 # Native process only. The wasm check of this package has no listener.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc = { workspace = true }
+pollster = { workspace = true }
+
+# Private Folder development on Apple uses the renderer-owned Metal device.
+[target.'cfg(target_os = "macos")'.dependencies]
+ocelli-render = { path = "../../crates/ocelli-render", features = ["metal"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 safer-ffi = { version = "=0.1.13", features = ["proc_macros"] }

@@ -221,6 +221,7 @@ struct Reply {
     grey: Option<Box<Grey>>,
     body: Vec<u8>,
     source: Option<&'static str>,
+    statistics_provider: Option<crate::statistics::StatisticsProvider>,
     file_id: Option<String>,
     held_flag: Option<u8>,
     html_page: Option<HtmlPage>,
@@ -3038,9 +3039,10 @@ fn measure_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>)
         Some(points) if shape.accepts(points.len()) => points,
         _ => return text_reply(400, Some("points"), "the point list is not usable"),
     };
+    let statistics = crate::statistics::StatisticsRequest::new(&viewer.statistics);
     let read = |held: &crate::preview::HeldFrame| {
         with_colour_workspace(viewer, held, stream, |scratch| {
-            measure_json_with_scratch(held, frame, shape, &points, scratch)
+            measure_json_with_scratch(held, frame, shape, &points, scratch, Some(&statistics))
         })
     };
     let (result, source) = match viewer.preview_source(id, frame) {
@@ -3057,6 +3059,7 @@ fn measure_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>)
         Some(Ok(json)) => {
             let mut reply = bare(200, "application/json; charset=utf-8", json.into_bytes());
             reply.source = Some(source);
+            reply.statistics_provider = Some(statistics.provider());
             reply
         }
         Some(Err(error)) => error_reply(error),
@@ -3106,19 +3109,20 @@ fn spec_measure_route(
     } else {
         None
     };
+    let statistics = crate::statistics::StatisticsRequest::new(&viewer.statistics);
     let read = |held: &crate::preview::HeldFrame| {
         with_colour_workspace(viewer, held, stream, |scratch| match (&spline, &livewire) {
             (Some((kind, points)), _) => {
-                spline_json_with_scratch(held, frame, *kind, points, scratch)
+                spline_json_with_scratch(held, frame, *kind, points, scratch, Some(&statistics))
                     .map_err(SpecRefusal::Preview)
             }
             (_, Some(body)) => {
-                livewire_json_with_scratch(held, frame, body, scratch).map_err(|refusal| {
-                    match refusal {
+                livewire_json_with_scratch(held, frame, body, scratch, Some(&statistics)).map_err(
+                    |refusal| match refusal {
                         LivewireRefusal::Preview(error) => SpecRefusal::Preview(error),
                         other => SpecRefusal::Named(other.code(), other.sentence()),
-                    }
-                })
+                    },
+                )
             }
             _ => Err(SpecRefusal::Preview(PreviewError::Degenerate)),
         })
@@ -3137,6 +3141,7 @@ fn spec_measure_route(
         Some(Ok(json)) => {
             let mut reply = bare(200, "application/json; charset=utf-8", json.into_bytes());
             reply.source = Some(source);
+            reply.statistics_provider = Some(statistics.provider());
             reply
         }
         Some(Err(SpecRefusal::Preview(error))) => error_reply(error),
@@ -3194,6 +3199,7 @@ fn histogram_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream
         }
     };
     let frame = request.frame.frame;
+    let statistics = crate::statistics::StatisticsRequest::new(&viewer.statistics);
     let read = |held: &crate::preview::HeldFrame| -> Result<String, Reply> {
         match histogram_json(
             held,
@@ -3202,6 +3208,7 @@ fn histogram_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream
                 None => HistogramForm::Image,
                 Some((shape, points)) => HistogramForm::Region(*shape, points),
             },
+            Some(&statistics),
         ) {
             Ok(json) => Ok(json),
             Err(HistogramRefusal::Walk(error)) => Err(error_reply(error)),
@@ -3227,6 +3234,7 @@ fn histogram_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream
         Ok(json) => {
             let mut reply = bare(200, "application/json; charset=utf-8", json.into_bytes());
             reply.source = Some(source);
+            reply.statistics_provider = Some(statistics.provider());
             reply
         }
         Err(reply) => reply,
@@ -4240,6 +4248,7 @@ fn from_preview_with_source(
                 held_flag: None,
                 html_page: None,
                 worker_policy: false,
+                statistics_provider: None,
                 owner: None,
             }
         }
@@ -4284,6 +4293,7 @@ fn bare(status: u16, content_type: &'static str, body: Vec<u8>) -> Reply {
         held_flag: None,
         html_page: None,
         worker_policy: false,
+        statistics_provider: None,
         owner: None,
     }
 }
@@ -4304,6 +4314,7 @@ fn shared(status: u16, content_type: &'static str, body: std::sync::Arc<[u8]>) -
         held_flag: None,
         html_page: None,
         worker_policy: false,
+        statistics_provider: None,
         owner: Some(Box::new(ReplyOwner::Library(body))),
     }
 }
@@ -4498,6 +4509,11 @@ fn write_reply_by(
             head.push_str(reason);
             head.push_str("\r\n");
         }
+    }
+    if let Some(provider) = reply.statistics_provider {
+        head.push_str("X-Ocelli-Statistics-Provider: ");
+        head.push_str(provider.label());
+        head.push_str("\r\n");
     }
     if let Some(source) = reply.source {
         head.push_str("X-Ocelli-Source: ");
@@ -12732,6 +12748,7 @@ mod f239_palette_admission {
             MeasureShape::Length,
             &points,
             &mut crate::colour::ColourScratch::default(),
+            None,
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(result, json);
