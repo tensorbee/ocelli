@@ -24,8 +24,9 @@ configured DICOMweb service.
   Measurements and stored data stay unchanged. Clear segmentation overlays
   and applied presentation states first. DICOMweb stacks also require confirmed absence of stored padding.
 - Explore supported local and DICOMweb series in orthographic or oblique
-  multiplanar views. Choose **Between slices** in Acquired MPR to inspect
-  positions halfway between source slices. Use slab projections where your
+  multiplanar views. WebGPU reslices eligible planes at full source
+  resolution. Other supported routes use the Rust CPU reslice. Choose
+  **Between slices** in Acquired MPR to inspect positions halfway between source slices. Use slab projections where your
   browser and device support them, or choose **3D volume** to orbit, pan and
   zoom an admitted volume. In the 3D cell, choose opacity and colour
   presets, adjust shading, or clip the view with up to six patient-space planes.

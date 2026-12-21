@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124
-**Last updated:** 2026-12-20
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129
+**Last updated:** 2026-12-21
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -485,6 +485,25 @@ CPU or GPU publication. Its separate fixed f64 record carries the applied
 spatial index, patient origin and projection onto the slice normal. Modes
 0 through 4 keep their existing units. The facts and ring records keep
 their existing layouts.
+
+## Full-resolution WebGPU reslice
+
+The browser volume worker uses one path for eligible standalone Folder and
+DICOMweb named and oblique planes. The level-0 grid keeps the same patient
+origin, orientation, dimensions and millimetre spacing as the CPU route.
+Oblique presence uses the CPU patient-space geometry to classify each row's
+valid column span. The shader combines integer and 24-bit fractional
+coordinate parts before sampling across atlas cells. It applies the
+modality rescale before VOI. The viewport retains the plane across canvas
+changes. A window too narrow for the compute error bound rebuilds the
+same plane through the CPU reslice before applying that window.
+
+The GPU route admits a complete integer source lattice and output dimensions
+and resource use that fit the current device. Incomplete and over-budget
+sources, composite requests and tiers B and C use the established CPU
+reslice where applicable. The probe evaluates its one patient point from
+the host volume. Recovery rebuilds the held plane through its CPU reslice,
+and the next eligible standalone request can use the replacement device.
 
 ## The user oblique
 

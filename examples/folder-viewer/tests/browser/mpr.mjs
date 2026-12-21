@@ -147,10 +147,9 @@ function u32(value) {
  * attributes. `k` is the slice's own index in the series' geometry and
  * the Instance Number is k+1, PS3.3 C.7.6.2.1-1 for the plane elements.
  */
-function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0", study = STUDY, fractional = null }) {
+function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0", study = STUDY, fractional = null,
+  columns = 48, rows = 32, sampleAt = null, windowFunction = "LINEAR" }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
-  const columns = 48;
-  const rows = 32;
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
     shortEl(0x0002, 0x0002, "UI", text(sopClass, true)),
@@ -165,7 +164,8 @@ function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0
   const pixels = Buffer.alloc(columns * rows * 2);
   for (let at = 0; at < columns * rows; at += 1) {
     const column = at % columns;
-    pixels.writeUInt16LE(fractional?.sample ?? (1024 + 10 * column + 20 * k), at * 2);
+    pixels.writeUInt16LE(sampleAt?.(Math.floor(at / columns))
+      ?? fractional?.sample ?? (1024 + 10 * column + 20 * k), at * 2);
   }
   return Buffer.concat([
     Buffer.alloc(128),
@@ -199,7 +199,7 @@ function mprSlice({ uid, series, number, k, z, windowCenter, spacing = "1.0\\1.0
     shortEl(0x0028, 0x0103, "US", u16(0)),
     shortEl(0x0028, 0x1050, "DS", text(String(windowCenter))),
     shortEl(0x0028, 0x1051, "DS", text(fractional?.width ?? "400")),
-    shortEl(0x0028, 0x1056, "CS", text("LINEAR")),
+    shortEl(0x0028, 0x1056, "CS", text(windowFunction)),
     shortEl(0x0028, 0x1052, "DS", text(fractional?.intercept ?? "-1024")),
     shortEl(0x0028, 0x1053, "DS", text(fractional?.slope ?? "1")),
     longEl(0x7fe0, 0x0010, "OW", pixels),
@@ -229,15 +229,15 @@ function writeBetweenSlicesFolder(folder, includeNonuniform) {
 }
 
 /** The two series, one file per slice, named so the list order is stable. */
-function writeFolder(folder) {
+function writeFolder(folder, sliceStep = 5) {
   for (let k = 0; k < SLICES; k += 1) {
     // Series 1, ascending: z rises with the Instance Number.
     writeFileSync(join(folder, `a-${String(k).padStart(2, "0")}.dcm`),
-      mprSlice({ uid: `${ASC}.${k + 1}`, series: ASC, number: "1", k, z: 5 * k, windowCenter: 40 }));
+      mprSlice({ uid: `${ASC}.${k + 1}`, series: ASC, number: "1", k, z: sliceStep * k, windowCenter: 40 }));
     // Series 2, reversed: the Instance Number ascends while z descends,
     // and each slice carries its own file window centre 40+k.
     writeFileSync(join(folder, `b-${String(k).padStart(2, "0")}.dcm`),
-      mprSlice({ uid: `${REV}.${k + 1}`, series: REV, number: "2", k, z: (SLICES - 1 - k) * 5, windowCenter: 40 + k }));
+      mprSlice({ uid: `${REV}.${k + 1}`, series: REV, number: "2", k, z: (SLICES - 1 - k) * sliceStep, windowCenter: 40 + k }));
   }
 }
 
@@ -1321,6 +1321,23 @@ function betweenSlicesDeviceLossControl() {
   };
 }
 
+async function retireVolumeDevice(page) {
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const channel = new window.BroadcastChannel("ocelli-f261-fractional-loss");
+    const timeout = setTimeout(() => {
+      channel.close();
+      reject(new Error("the volume worker did not deliver recoverable device loss"));
+    }, 10_000);
+    channel.onmessage = ({ data }) => {
+      if (data !== "delivered") return;
+      clearTimeout(timeout);
+      channel.close();
+      resolve();
+    };
+    channel.postMessage("retire device");
+  }));
+}
+
 async function betweenSlicesGpuRecovery(url, chromium) {
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f261-device-"));
   const browser = await chromium.launch({ args: GPU_ARGS });
@@ -1354,20 +1371,7 @@ async function betweenSlicesGpuRecovery(url, chromium) {
       ["[gpucount] fractional physical device 1"]);
 
     await clearLog(page);
-    await page.evaluate(() => new Promise((resolve, reject) => {
-      const channel = new window.BroadcastChannel("ocelli-f261-fractional-loss");
-      const timeout = setTimeout(() => {
-        channel.close();
-        reject(new Error("the volume worker did not deliver recoverable device loss"));
-      }, 10_000);
-      channel.onmessage = ({ data }) => {
-        if (data !== "delivered") return;
-        clearTimeout(timeout);
-        channel.close();
-        resolve();
-      };
-      channel.postMessage("retire device");
-    }));
+    await retireVolumeDevice(page);
     const acquiredReplacement = page.waitForEvent("console", {
       predicate: (message) => message.text() === "[gpucount] fractional acquired surface on device 2",
     });
@@ -1910,7 +1914,7 @@ async function observeRows(url, chromium, folder) {
  * on the bind reply the row is testing. A host whose worker resolves no
  * adapter ends on tier C and says so.
  */
-async function observeTier(url, chromium, folder, receiptRun = null) {
+async function observeTier(url, chromium, folder, receiptRun = null, requireGpuReslice = false) {
   // This row measures WebGPU detection and its CPU fallback. The slab suite
   // exercises WebGL2 on its own, with WebGPU unavailable.
   const browser = await chromium.launch({ headless: true, args: [...ordinaryMprArgs, "--disable-webgl"] });
@@ -1970,6 +1974,9 @@ async function observeTier(url, chromium, folder, receiptRun = null) {
     const resolvedAdapters = adapterLines.filter((line) => line.endsWith(" resolved"));
     const everyAdapterNull = adapterLines.length > 0 && resolvedAdapters.length === 0;
     if (marker === "absent" || everyAdapterNull) {
+      assert.ok(!requireGpuReslice, "the equipped reslice test requires a WebGPU adapter");
+      await waitFacts(page, 0, 45000);
+      assert.equal((await state(page, 0)).facts.resliceProvider, "cpu");
       assert.ok(bound !== null && bound.m.ok === true && bound.m.gpu === 0,
         `a host whose worker resolved no WebGPU adapter ends on tier C, the tier row`
         + `${bound === null ? ", the bind never answered" : `, got ${JSON.stringify(bound.m).slice(0, 220)}`}`);
@@ -1989,6 +1996,7 @@ async function observeTier(url, chromium, folder, receiptRun = null) {
     assert.equal(bound.m.gpu, 1, "the bind answers a GPU tier, tiers A or B, the tier row");
     await waitFacts(page, 0, 45000);
     const shown = await state(page, 0);
+    assert.equal(shown.facts.resliceProvider, "gpu", "the named plane was computed on WebGPU");
     assert.equal(shown.facts.width, 48, "the coronal plane is 48 columns wide, the tier row");
     assert.equal(shown.facts.height, 20, "the coronal plane is 20 slices tall, the tier row");
     assert.equal(shown.facts.columnMm, 1,
@@ -2304,7 +2312,7 @@ want, { timeout: 30000 });
  * committed plane, never the last presented event, so a planeless resize
  * or window redraw on the GPU tier goes red.
  */
-async function observeObliqueAngles(url, chromium, folder) {
+async function observeObliqueAngles(url, chromium, folder, expectedProvider = null) {
   const browser = await chromium.launch({ headless: true, args: ordinaryMprArgs });
   try {
     const page = await openPage(browser, url, { folder });
@@ -2438,6 +2446,8 @@ async function observeObliqueAngles(url, chromium, folder) {
     // with the tick kept leaves the graph's previous upload's identity
     // standing, and the committed angle's report never comes.
     await waitPlaneReport(page, commitX);
+    if (expectedProvider) assert.equal((await state(page, 0)).facts.resliceProvider, expectedProvider);
+
     // S2, the lead ruling after slice D review pass 11: the GPU tier's
     // resize redraw and the window preset's redraw each report the plane
     // the graph holds, so each report is read against the committed plane
@@ -3035,7 +3045,7 @@ async function observeMprPresetPaint(page, channelName, source, { start, boundar
     planes: first.planes.map((plane, index) => ({ ...plane, provider: providers[index] })) };
 }
 
-async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, receiptRun = null) {
+async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, receiptRun = null, expectedReslice = null) {
   const upstream = "http://127.0.0.1:8401/dicom-web";
   const studies = `${upstream}/studies`;
   const series = `${studies}/${STUDY}/series`;
@@ -3338,6 +3348,25 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
         selectedProbe: { value: acquiredProbe.value, patientZ: acquiredProbe.patientZ }, scrubByte: scrubProbe.value,
         windowFingerprint: [beforePixels, afterPixels], devices: [...new Set(gpu)] });
     }
+    if (expectedReslice) {
+      assert.equal(sagittal.facts.resliceProvider, expectedReslice, "DICOMweb sagittal provider");
+      await mode(page, 0, "oblique");
+      await waitFacts(page, 0);
+      await clearLog(page);
+      const angle = remoteCell.locator(".mpr-angle-x");
+      await angle.fill("30");
+      await angle.press("Tab");
+      const sent = await page.waitForFunction(() => window.__log.find(entry => entry.dir === "out"
+        && entry.m.kind === "plane" && entry.m.mode === 4 && entry.m.horizontal === 30)?.m);
+      await waitPlaneReport(page, await sent.jsonValue());
+      const oblique = await state(page, 0);
+      assert.equal(oblique.facts.resliceProvider, expectedReslice, "DICOMweb oblique provider");
+      assert.equal(oblique.residency, acquired.residency);
+      assert.ok(oblique.facts.absent > 0);
+      assert.ok((await planePixels(page, 0)).distinct > 2, "the remote oblique plane paints samples");
+      await mode(page, 0, "sagittal");
+      await waitFacts(page, 0);
+    }
     await choosePicker(page, page.locator('.cell[data-cell="0"] .mpr-blend-select'), "3");
     const thickness = page.locator('.cell[data-cell="0"] .mpr-thickness');
     await thickness.fill("3");
@@ -3431,8 +3460,181 @@ async function observeRemoteMpr(binary, chromium, folder, doubleResize = false, 
   }
 }
 
+async function observeReslicePrecision(url, chromium) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f129-precision-"));
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const centre = 23139.451171875;
+    // Patient-grid row 23 at seven degrees crosses y=64.35308540383603.
+    // The stored interpolation of 0 and 65535 rounds to the centre.
+    for (let k = 0; k < 16; k += 1) {
+      writeFileSync(join(folder, String(k).padStart(2, "0") + ".dcm"), mprSlice({
+        uid: `${ASC}.${k + 1}`, series: ASC, number: "1", k, z: k,
+        columns: 8, rows: 128, sampleAt: row => row <= 64 ? 0 : 65535,
+        windowCenter: centre, windowFunction: "LINEAR_EXACT",
+        fractional: { intercept: "0", width: "1" },
+      }));
+    }
+    const page = await openPage(browser, url, { folder, seriesCount: 1 });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0);
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0);
+    const cell = page.locator('.cell[data-cell="0"]');
+    const angle = cell.locator(".mpr-angle-x");
+    const setAngle = async horizontal => {
+      await clearLog(page);
+      await angle.evaluate((input, value) => {
+        input.valueAsNumber = value;
+        input.dispatchEvent(new window.Event("change", { bubbles: true }));
+      }, horizontal);
+      const sent = await page.waitForFunction(value => window.__log.find(entry => entry.dir === "out"
+        && entry.m.kind === "plane" && entry.m.mode === 4 && entry.m.horizontal === value)?.m,
+      horizontal);
+      await waitPlaneReport(page, await sent.jsonValue());
+    };
+    const setWindow = async width => {
+      await clearLog(page);
+      assert.equal(await page.evaluate(({ center, width }) => chooseWindow(viewports[0], {
+        override: { center, width, fn: "LINEAR_EXACT", from: "manual" },
+      }), { center: centre, width }), true);
+      await waitVolumeStatus(page, "window", true);
+    };
+    const grey = () => page.evaluate(() => {
+      const canvas = viewports[0].mprCanvas;
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const ctx = copy.getContext("2d");
+      ctx.drawImage(canvas, 0, 0);
+      const scale = Math.min(copy.width / 9, copy.height / 33);
+      const x = Math.floor(copy.width / 2);
+      const y = Math.floor(copy.height / 2 + scale * (23.5 - 16.5));
+      return ctx.getImageData(x, y, 1, 1).data[0];
+    });
+    await setAngle(7);
+    const held = await state(page, 0);
+    assert.deepEqual([held.facts.width, held.facts.height, held.facts.resliceProvider], [9, 33, "cpu"]);
+    await pollRemote(async () => Math.abs(await grey() - 128) <= 1, "CPU interpolation at the narrow window centre");
+    await setWindow(1000);
+    await setAngle(8);
+    await setAngle(7);
+    assert.equal((await state(page, 0)).facts.resliceProvider, "gpu");
+    await setWindow(1);
+    const narrow = await state(page, 0);
+    assert.equal(narrow.residency, held.residency);
+    assert.equal(narrow.facts.resliceProvider, "cpu");
+    await pollRemote(async () => Math.abs(await grey() - 128) <= 1, "narrowing the held GPU plane reproduces the CPU byte");
+    console.log("F-129: a steep oblique gradient uses the CPU result under a one-unit window");
+  } finally {
+    await browser.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+async function replayOldResliceReply(page) {
+  const before = await state(page, 0);
+  await page.evaluate(() => {
+    const original = window.volumeReply;
+    window.volumeReply = function (reply, worker) {
+      if (!window.__deliverOldReslice && reply.kind === "facts" && reply.ok
+          && reply.viewport === 0 && reply.resliceProvider === "gpu") {
+        window.__deliverOldReslice = () => {
+          window.volumeReply = original;
+          original.call(this, reply, worker);
+          return reply.residencyId;
+        };
+        return;
+      }
+      return original.call(this, reply, worker);
+    };
+  });
+  const angle = page.locator('.cell[data-cell="0"] .mpr-angle-x');
+  await angle.fill("12");
+  await angle.press("Tab");
+  await page.waitForFunction(() => typeof window.__deliverOldReslice === "function");
+  await pickSeries(page, 0, 2);
+  if (await page.locator(sel(0)).inputValue() === "stack") await mode(page, 0, "coronal");
+  await page.waitForFunction(prior => viewports[0].mprResidency > 0
+    && viewports[0].mprResidency !== prior && viewports[0].mprFacts?.resliceProvider === "gpu",
+  before.residency);
+  const drawn = await state(page, 0);
+  const bitmap = await planeFingerprint(page, 0);
+  assert.equal(await page.evaluate(() => window.__deliverOldReslice()), before.residency);
+  assert.deepEqual(await state(page, 0), drawn);
+  assert.equal(await planeFingerprint(page, 0), bitmap);
+}
+
+async function observeFullResolutionReslice(url, chromium) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f129-reslice-"));
+  try {
+    writeFolder(folder, 48);
+    for (const [tier, args, provider] of [
+      ["A", GPU_ARGS, "gpu"],
+      ["B", BETWEEN_WEBGL_ARGS, "cpu"],
+      ["C", TIER_C_ARGS, "cpu"],
+    ]) {
+      const browser = await chromium.launch({ headless: true, args });
+      try {
+        const page = await openPage(browser, url, { folder });
+        if (tier !== "C") {
+          await page.route("**/volume-worker.js", async route => {
+            const response = await route.fetch();
+            const prefix = tier === "A" ? `(${betweenSlicesDeviceLossControl.toString()})();\n` : BETWEEN_WEBGL_WRAP;
+            await route.fulfill({ response, body: prefix + await response.text() });
+          });
+        }
+        await pickSeries(page, 0, 1);
+        await mode(page, 0, "coronal");
+        await waitFacts(page, 0, 45000);
+        const bound = (await log(page)).find(entry => entry.dir === "in" && entry.m.gpu !== undefined)?.m;
+        assert.equal(bound?.gpu, tier === "C" ? 0 : 1, `Tier ${tier} bound its presentation path`);
+        assert.equal((await state(page, 0)).facts.resliceProvider, provider);
+        await mode(page, 0, "oblique");
+        await waitFacts(page, 0, 45000);
+        const oblique = await state(page, 0);
+        // Coronal base, zero rotation. 19 gaps of 48 mm and a centre
+        // sample yield 913 rows at the one-mm in-plane sample spacing.
+        assert.equal(oblique.facts.height, 913);
+        assert.equal(oblique.facts.resliceProvider, provider);
+        const bitmap = await planePixels(page, 0);
+        assert.ok(bitmap.height < oblique.facts.height && bitmap.distinct > 2);
+        await page.setViewportSize({ width: 1050, height: 780 });
+        await page.waitForFunction(prior => viewports[0].mprCanvas.height !== prior, bitmap.height);
+        assert.equal((await state(page, 0)).facts.height, 913);
+        assert.equal((await state(page, 0)).facts.resliceProvider, provider);
+        console.log(`F-129 Tier ${tier}: ${provider} reslice retained 913 source rows across a canvas resize`);
+        if (tier === "A") {
+          await replayOldResliceReply(page);
+          const held = await state(page, 0);
+          const replacement = page.waitForEvent("console", {
+            predicate: message => message.text() === "[gpucount] fractional acquired surface on device 2",
+          });
+          await clearLog(page);
+          await retireVolumeDevice(page);
+          await page.evaluate(() => chooseWindow(viewports[0], {
+            override: { center: 70, width: 410, fn: "LINEAR", from: "manual" },
+          }));
+          await Promise.all([waitVolumeStatus(page, "window", false), replacement]);
+          await page.waitForFunction(() => viewports[0].mprFacts?.resliceProvider === "cpu");
+          const recovered = await state(page, 0);
+          assert.equal(recovered.residency, held.residency);
+          assert.equal(recovered.facts.height, held.facts.height);
+          assert.ok((await planePixels(page, 0)).distinct > 2);
+        }
+      } finally {
+        await browser.close();
+      }
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
+  const equipped = process.env.OCELLI_F262_EQUIPPED === "1";
   if (hostedCpu !== undefined) assert(hostedCpu === "1" && runId && process.argv.length === 2,
     "hosted CPU MPR requires its bound named invocation");
   ensureVolumeModule();
@@ -3449,6 +3651,17 @@ async function main() {
   const server = await startViewer(binary);
   console.log(`viewer ${server.url} pid ${server.pid}`);
   try {
+    if (process.argv.includes("--reslice-gpu")) {
+      writeFolder(folder);
+      await observeTier(server.url, chromium, folder, null, true);
+      await observePlaneCamera(server.url, chromium, folder);
+      await observeObliqueAngles(server.url, chromium, folder, "gpu");
+      await observeRemoteMpr(binary, chromium, folder, false, null, "gpu");
+      await observeFullResolutionReslice(server.url, chromium);
+      await observeReslicePrecision(server.url, chromium);
+      console.log("F-129: named and oblique GPU reslices drew through local Folder and DICOMweb");
+      return;
+    }
     const remoteResize = process.argv.includes("--between-slices-remote-resize-b");
     if (remoteResize || process.argv.includes("--between-slices-remote")) {
       writeFolder(folder);
@@ -3479,15 +3692,15 @@ async function main() {
     assert.equal(unarmed.status, 404, "the unarmed server answers the volume trap route 404");
     assert.equal(unarmed.headers.get("x-ocelli-error"), "test-arming", "the unarmed volume trap route named no test-arming error");
 
-    await observeRemoteMpr(binary, chromium, folder, false, receiptRun);
+    await observeRemoteMpr(binary, chromium, folder, false, receiptRun, equipped ? "gpu" : null);
     console.log("AC15: DICOMweb staging, shared worker, spatial facts and retry asserted");
     await observePresetAndLayout(server.url, chromium, folder, receiptRun && { ...receiptRun, binary });
     console.log("AC18, AC9, D9 and the S1 commit row: all asserted");
     await observeRows(server.url, chromium, folder);
     console.log("D1, D2, D3, D4, D5, D6, D7 and the S1 drain rows: all asserted");
-    await observeTier(server.url, chromium, folder, receiptRun && { ...receiptRun, binary });
+    await observeTier(server.url, chromium, folder, receiptRun && { ...receiptRun, binary }, equipped);
     await observePlaneCamera(server.url, chromium, folder);
-    await observeObliqueAngles(server.url, chromium, folder);
+    await observeObliqueAngles(server.url, chromium, folder, equipped ? "gpu" : null);
     console.log("the angle row: all asserted");
     await observeFocusAndMarks(server.url, chromium, folder);
     console.log("the focus and marks row: all asserted");

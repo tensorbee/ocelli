@@ -1302,68 +1302,28 @@ fn stage_ready_bricks(
     let residency_capacity = full.dims.iter().copied().max().unwrap_or(0);
     let requested = geometry.dims.iter().copied().max().unwrap_or(0);
     let steps = geometry.dims[2];
-    let expected =
-        ocelli_cache::AtlasFormat::of_sample(ocelli_cache::BrickSample::from(volume.voxel));
+    let edge = volume
+        .brick_grid_at(level)
+        .map_err(VolumeRefusal::Volume)?
+        .edge;
+    let flag_steps = usize::try_from(steps).map_err(|_| VolumeRefusal::RayCapacity)?;
     with_volume_named_row(viewport, SurfaceRow::Ray, |graph, ctx, adapter, id| {
         graph
             .volume_ray_capacity_fits(ctx, id, requested, steps, residency_capacity)
             .map_err(graph_refusal)?;
-        // F-122. Pin every reusable candidate for the whole admission before
-        // the first upload. A pressure trial then cannot evict an upcoming
-        // mandatory member, and an old peer keeps its own pin and handle.
-        scratch.pinned.clear();
-        let mut hits = 0_u64;
-        let mut misses = 0_u64;
-        for key in keys {
-            if graph.residency_format(key) == Some(expected) {
-                hits = hits.saturating_add(1);
-                if graph.pin_ray_key(key) {
-                    scratch.pinned.push(*key);
-                }
-            } else {
-                misses = misses.saturating_add(1);
-            }
-        }
-        for key in keys {
-            if graph.residency_format(key) == Some(expected) {
-                continue;
-            }
-            // A miss cuts into a released replay stamp, so the hot path
-            // allocates only when the pool is empty. The upload moves that
-            // buffer into the graph's stamps.
-            let samples = graph.take_stamp_buffer();
-            let brick = match volume.cut_level_brick_into(level, key.brick, samples) {
-                Ok(brick) => brick,
-                Err(error) => {
-                    for held in &scratch.pinned {
-                        graph.unpin_ray_key(held);
-                    }
-                    scratch.pinned.clear();
-                    return Err(VolumeRefusal::Volume(error));
-                }
-            };
-            match graph.upload_brick(ctx, adapter, *key, brick) {
-                Ok(()) => {
-                    if graph.pin_ray_key(key) {
-                        scratch.pinned.push(*key);
-                    }
-                }
-                Err((brick, error)) => {
-                    for held in &scratch.pinned {
-                        graph.unpin_ray_key(held);
-                    }
-                    scratch.pinned.clear();
-                    graph.recycle_stamp_buffer(brick.samples);
-                    return Err(graph_refusal(error));
-                }
-            }
-        }
+        let (hits, misses) = stage_atlas_bricks(
+            graph,
+            (ctx, adapter),
+            volume,
+            level,
+            keys,
+            &mut scratch.pinned,
+        )?;
         scratch.bricks.clear();
         scratch.bricks.extend(keys.iter().map(|key| VolumeBrick {
             key: *key,
             coord: key.brick,
         }));
-        let flag_steps = usize::try_from(steps).map_err(|_| VolumeRefusal::RayCapacity)?;
         scratch.flags.clear();
         scratch.flags.resize(flag_steps, 0);
         let bound = graph.bind_volume_ray(
@@ -1373,10 +1333,7 @@ fn stage_ready_bricks(
             VolumeRaySource {
                 bricks: scratch.bricks.as_slice(),
                 time: residency.time,
-                edge: volume
-                    .brick_grid_at(level)
-                    .map_err(VolumeRefusal::Volume)?
-                    .edge,
+                edge,
                 dims: geometry.dims,
                 flags: scratch.flags.as_slice(),
                 sampled_limit: sampled_texture_limit(adapter),
@@ -1390,10 +1347,7 @@ fn stage_ready_bricks(
         );
         // The bind pinned the accepted keys itself, so the admission pins go
         // whether it accepted or refused.
-        for held in &scratch.pinned {
-            graph.unpin_ray_key(held);
-        }
-        scratch.pinned.clear();
+        unpin_atlas_bricks(graph, &mut scratch.pinned);
         bound.map_err(|error| match error {
             GraphError::ResourcePressure | GraphError::IndirectionLimit => {
                 VolumeRefusal::RayPressure
@@ -1403,6 +1357,66 @@ fn stage_ready_bricks(
         graph.note_ray_bind(keys, hits, misses);
         Ok(())
     })
+}
+
+/// Fill missing atlas cells and pin the complete candidate through binding
+/// or command submission. A refusal releases every admission pin.
+pub(super) fn stage_atlas_bricks(
+    graph: &mut RenderGraph,
+    (ctx, adapter): (&GpuContext, &ocelli_render::ResolvedAdapter),
+    volume: &ocelli_volume::Volume,
+    level: u32,
+    keys: &[BrickKey],
+    pinned: &mut Vec<BrickKey>,
+) -> Result<(u64, u64), VolumeRefusal> {
+    let expected = AtlasFormat::of_sample(BrickSample::from(volume.voxel));
+    pinned.clear();
+    let mut hits = 0_u64;
+    let mut misses = 0_u64;
+    // Pin reusable cells before the first miss can evict an upcoming key.
+    for key in keys {
+        if graph.residency_format(key) == Some(expected) {
+            hits = hits.saturating_add(1);
+            if graph.pin_ray_key(key) {
+                pinned.push(*key);
+            }
+        } else {
+            misses = misses.saturating_add(1);
+        }
+    }
+    for key in keys {
+        if graph.residency_format(key) == Some(expected) {
+            continue;
+        }
+        let samples = graph.take_stamp_buffer();
+        let brick = match volume.cut_level_brick_into(level, key.brick, samples) {
+            Ok(brick) => brick,
+            Err(error) => {
+                unpin_atlas_bricks(graph, pinned);
+                return Err(VolumeRefusal::Volume(error));
+            }
+        };
+        match graph.upload_brick(ctx, adapter, *key, brick) {
+            Ok(()) => {
+                if graph.pin_ray_key(key) {
+                    pinned.push(*key);
+                }
+            }
+            Err((brick, error)) => {
+                unpin_atlas_bricks(graph, pinned);
+                graph.recycle_stamp_buffer(brick.samples);
+                return Err(graph_refusal(error));
+            }
+        }
+    }
+    Ok((hits, misses))
+}
+
+/// Release the admission pins after the caller accepts or rejects the draw.
+pub(super) fn unpin_atlas_bricks(graph: &mut RenderGraph, pinned: &mut Vec<BrickKey>) {
+    for key in pinned.drain(..) {
+        graph.unpin_ray_key(&key);
+    }
 }
 
 #[expect(

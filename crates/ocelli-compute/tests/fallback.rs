@@ -71,6 +71,10 @@ fn shipped_kernels_declare_cpu_on_downlevel_and_cpu() -> Result<(), Box<dyn std:
             KernelFamily::ModalityFrequencies.route(&caps),
             DispatchRoute::Fallback
         );
+        assert_eq!(
+            KernelFamily::VolumeReslice.route(&caps),
+            DispatchRoute::Fallback
+        );
     }
     let capable = Caps {
         tier: Tier::A,
@@ -82,6 +86,7 @@ fn shipped_kernels_declare_cpu_on_downlevel_and_cpu() -> Result<(), Box<dyn std:
         KernelFamily::RegionGrow,
         KernelFamily::DisplayFilter,
         KernelFamily::ModalityFrequencies,
+        KernelFamily::VolumeReslice,
     ] {
         assert_eq!(family.route(&capable), DispatchRoute::Gpu);
     }

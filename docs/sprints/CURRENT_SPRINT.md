@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-129 | E31.5 | Full-resolution MPR and oblique resampling on compute | Rust | 10w | pending |
+| F-129 | E31.5 | Full-resolution MPR and oblique resampling on compute | Rust | 10w | done |
 
 ## What this sprint is
 

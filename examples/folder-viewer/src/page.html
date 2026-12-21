@@ -21763,6 +21763,18 @@ function volumeReply(message, source) {
   if (message.kind === "trap") { volumeTrap(); return; }
   if (message.kind === "events") { volumeEvents(message.events); return; }
   if (message.kind === "solid-fallback") { volumeSolidFallback(message); return; }
+  if (message.kind === "reslice-provider") {
+    const vp = viewports[message.viewport];
+    const shown = vp?.mprShownSnap;
+    if (shown && !shown.slab && vp.mprFacts?.resliceProvider === "gpu" &&
+        message.generation === vp.mprGeneration && message.residencyId === vp.mprResidency &&
+        message.mode === volumeModeWire(shown.mode) && message.index === shown.index &&
+        message.horizontal === Math.fround(shown.horizontal) && message.vertical === Math.fround(shown.vertical) &&
+        message.resliceProvider === "cpu") {
+      vp.mprFacts.resliceProvider = message.resliceProvider;
+    }
+    return;
+  }
   if (Number.isInteger(message.viewport) && Number.isSafeInteger(message.id)) {
     const vp = viewports[message.viewport];
     if (vp?.mprCaptureSent === message.id && vp.mprGeneration === message.generation) {
@@ -24144,6 +24156,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
     width: reply.width, height: reply.height,
     columnMm: reply.columnMm, rowMm: reply.rowMm,
     absent: reply.absent, letters: reply.letters,
+    resliceProvider: reply.resliceProvider,
     // F-253. The trailing slab maximum, computed after every plane draw,
     // so the control shows the maximum before the first slab draw and it
     // follows the still index, the ruling on review S3.

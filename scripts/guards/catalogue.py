@@ -12298,11 +12298,10 @@ GUARDS: tuple[Guard, ...] = (
                 "graph that loses the renderer or the demuxer or names a "
                 "package outside the render graph and the pinned parser "
                 "additions, a volume-worker feature set that is not "
-                "exactly render-worker, ocelli-volume, ocelli-dicom, "
-                "ocelli-codec, ocelli-pixel and ocelli-codec/image, a "
-                "volume graph that loses the renderer, the parser or "
-                "ocelli-volume or names a package outside the render "
-                "graph, the pinned decode additions and ocelli-volume, a "
+                "the reviewed render, parser, codec, volume, segmentation and "
+                "compute edges, a volume graph without the renderer or parser "
+                "or without direct dependencies on volume and compute, a "
+                "volume graph naming packages outside the reviewed paths, a "
                 "wasm32 wgpu feature set other than the D-27 "
                 "set, a native table that drops a default backend, a shipped "
                 "native table on ocelli-render or ocelli-compute that drops "
@@ -12449,9 +12448,9 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.check_features(manifest)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                "volume-worker must enable exactly the F-203 and F-251 edges "
+                "volume-worker must enable exactly the reviewed volume worker edges "
                 "render-worker, ocelli-volume, ocelli-seg, ocelli-dicom, ocelli-codec, "
-                "ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
+                "ocelli-compute, ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
                 "and web-sys/WebGlSync, and nothing else",
                 level=1,
                 control=python_snippet(
@@ -12501,9 +12500,9 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0\\nsome-future-decoder v1.0.0', "
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0\\nsome-future-decoder v1.0.0', "
                     "0, 'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
-                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 "the volume graph links crates outside the reviewed route: "
@@ -12516,9 +12515,9 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-volume v0.1.0')\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 note="F-203. The volume walk is bounded by the render walk, "
@@ -12530,17 +12529,20 @@ GUARDS: tuple[Guard, ...] = (
             Probe(
                 "decode-graph.volume-graph-indirect-crate", None,
                 python_snippet(
-                    "decode_graph_check.classify_volume_graph, indirect volume crate",
+                    "decode_graph_check.classify_volume_graph, indirect volume and compute edges",
                     "import sys\n"
                     "sys.path.insert(0, 'scripts')\n"
                     "import decode_graph_check as d\n"
-                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1\\nocelli-render v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1\\nocelli-render v0.1.0', 0, "
-                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1')\n"
-                    "print('\\n'.join(bad))\n"
-                    "sys.exit(1 if bad else 0)\n"),
+                    "render = 'ocelli-wasm v0.1.0\\nwgpu v30.0.1'\n"
+                    "volume = 'ocelli-volume v0.1.0'\n"
+                    "compute = 'ocelli-compute v0.1.0'\n"
+                    "full = '\\n'.join([render, 'ocelli-dicom v0.1.0', volume, compute])\n"
+                    "missing_volume = d.classify_volume_graph(0, full, 0, render, 0, compute)\n"
+                    "missing_compute = d.classify_volume_graph(0, full, 0, render, 0, volume)\n"
+                    "if missing_compute != ['the volume build does not directly link its reslice compute provider']:\n"
+                    "    sys.exit(0)\n"
+                    "print('\\n'.join(missing_volume))\n"
+                    "sys.exit(1 if missing_volume else 0)\n"),
                 "the volume build does not name ocelli-volume as a direct "
                 "dependency",
                 level=1,
@@ -12549,21 +12551,16 @@ GUARDS: tuple[Guard, ...] = (
                     "import sys\n"
                     "sys.path.insert(0, 'scripts')\n"
                     "import decode_graph_check as d\n"
-                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1\\nocelli-render v0.1.0\\n"
-                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0', 0, "
-                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1"
-                    "\\nocelli-render v0.1.0', 0, "
-                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "render = 'ocelli-wasm v0.1.0\\nwgpu v30.0.1'\n"
+                    "direct = 'ocelli-volume v0.1.0\\nocelli-compute v0.1.0'\n"
+                    "full = '\\n'.join([render, 'ocelli-dicom v0.1.0', direct])\n"
+                    "bad = d.classify_volume_graph(0, full, 0, render, 0, direct)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                note="F-203 slice C1 review S2. The full tree still names "
-                     "ocelli-volume when the render graph links it through "
-                     "ocelli-render and ocelli-viewport, so only the "
-                     "depth-1 walk of the volume build sees a dropped "
-                     "`dep:ocelli-volume`: the direct edge is what the "
-                     "volume-worker feature adds, and this probe deletes "
-                     "it from that walk alone."),
+                note="F-203 and F-129. Remove each direct edge in a separate "
+                     "classification, while keeping both packages in the full "
+                     "build. The probe can refuse only when compute's dedicated "
+                     "reason is present, and the runner checks volume's reason."),
             Probe(
                 "decode-graph.volume-graph-direct-walk-unresolved", None,
                 python_snippet(
@@ -12573,7 +12570,7 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1', 1, '')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
@@ -12586,9 +12583,9 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-volume v0.1.0')\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 note="F-203 slice C1 review S2. A depth-1 walk that itself "
@@ -12603,9 +12600,9 @@ GUARDS: tuple[Guard, ...] = (
                     "sys.path.insert(0, 'scripts')\n"
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0', 0, "
+                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, "
                     "'ocelli-wasm v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-volume v0.1.0')\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 "the volume graph does not link wgpu",
@@ -12617,9 +12614,9 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-volume v0.1.0')\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 note="F-203, slice C1 review N3. One probe per loss, so "
@@ -12634,9 +12631,9 @@ GUARDS: tuple[Guard, ...] = (
                     "sys.path.insert(0, 'scripts')\n"
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1\\nocelli-volume v0.1.0', 0, "
+                    "wgpu v30.0.1\\nocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, "
                     "'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
-                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 "the volume graph does not link the parser",
@@ -12648,9 +12645,9 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-volume v0.1.0')\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 note="F-203, slice C1 review N3. The parser loss alone, "
@@ -12664,9 +12661,9 @@ GUARDS: tuple[Guard, ...] = (
                     "sys.path.insert(0, 'scripts')\n"
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1\\nocelli-dicom v0.1.0', 0, "
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\nocelli-compute v0.1.0', 0, "
                     "'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
-                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 "the volume graph does not link ocelli-volume",
@@ -12678,9 +12675,9 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
-                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
-                    "ocelli-volume v0.1.0')\n"
+                    "ocelli-volume v0.1.0\\nocelli-compute v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 note="F-203, slice C1 review N3. The volume crate loss "

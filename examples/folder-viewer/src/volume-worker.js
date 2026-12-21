@@ -921,7 +921,8 @@ function parseFactsRecord(record) {
   if (record.byteLength !== 64) {
     throw invalid("ExportUnavailable", "the facts record is not the fixed 64-byte record");
   }
-  return parseFactsFields(new DataView(record.buffer, record.byteOffset, record.byteLength));
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  return { ...parseFactsFields(view), resliceProvider: view.getUint8(53) === 1 ? "gpu" : "cpu" };
 }
 
 /** Read the current acquired plane's five finite scalar facts. */
@@ -1952,6 +1953,19 @@ async function runSolidChange(request) {
   postSolid(request, residency, expectedRevision);
 }
 
+/** Announce a provider change only when Rust can name the held presentation. */
+function refreshResliceProvider(viewport, cell) {
+  const previous = cell.reslicePublication;
+  if (!previous) return;
+  const record = requireExport("volume_facts")(viewport);
+  if (record.byteLength !== 64) return;
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  if (view.getUint8(53) !== 0 || view.getUint8(54) !== 1
+      || Number(view.getBigUint64(0, true)) !== previous.residencyId) return;
+  cell.reslicePublication = null;
+  post({ kind: "reslice-provider", viewport, ...previous, resliceProvider: "cpu" });
+}
+
 async function recoverVolume() {
   captureDeviceEpoch += 1;
   let rebuilt;
@@ -1963,6 +1977,7 @@ async function recoverVolume() {
   }
   if (rebuilt === 1) {
     for (const [viewport, cell] of cells) {
+      refreshResliceProvider(viewport, cell);
       const solid = cell.solid;
       if (solid && !solidScale(viewport, solid.residencyId, solid.segRevision)) {
         forgetSolid(viewport);
@@ -2001,6 +2016,7 @@ function runPlane(request) {
   if (!drawn) {
     const refusal = refusalOfLastCode();
     if (refusal.refusalName === "device-lost") throw refusal;
+    refreshResliceProvider(request.viewport, cells.get(request.viewport));
     replyRefusal(request.id, refusal, {
       residencyId: residency,
       viewport: request.viewport,
@@ -2022,7 +2038,12 @@ function runPlane(request) {
     });
     return;
   }
-  cells.get(request.viewport).fractionalResizeUnpresented = false;
+  const cell = cells.get(request.viewport);
+  cell.fractionalResizeUnpresented = false;
+  cell.reslicePublication = facts.resliceProvider === "gpu" ? {
+    generation, residencyId: residency, mode: request.mode, index: request.index,
+    horizontal: Math.fround(request.horizontal), vertical: Math.fround(request.vertical),
+  } : null;
   const temporal = member ? acceptTemporalDraw(request.viewport, residency) : null;
   post({
     kind: "facts", id: request.id, ok: true,
@@ -2438,6 +2459,7 @@ function runWindow(request) {
   if (!updated) {
     const refusal = refusalOfLastCode();
     if (refusal.refusalName === "device-lost") throw refusal;
+    refreshResliceProvider(request.viewport, cells.get(request.viewport));
     replyRefusal(request.id, refusal, {
       residencyId: residency,
       viewport: request.viewport,
@@ -2455,6 +2477,7 @@ function runWindow(request) {
     cell.fractionalResizeUnpresented = false;
     rememberCaptureExtent(cell);
   }
+  refreshResliceProvider(request.viewport, cell);
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, residencyId: residency,

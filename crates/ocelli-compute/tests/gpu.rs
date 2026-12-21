@@ -513,7 +513,8 @@ fn modality_frequencies_clear_the_reused_bank() -> Result<(), Box<dyn std::error
 fn downlevel_context_refuses_all_shipped_compute_pipelines()
 -> Result<(), Box<dyn std::error::Error>> {
     use ocelli_compute::{
-        FilterDispatchError, FilterKernel, FrequencyKernel, GrowError, RegionGrow,
+        FilterDispatchError, FilterKernel, FrequencyKernel, GrowError, RegionGrow, ResliceError,
+        ResliceKernel,
     };
     let start = Instant::now();
     let mut clock = || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -536,5 +537,186 @@ fn downlevel_context_refuses_all_shipped_compute_pipelines()
         matches!(FilterKernel::new(&gpu), Err(FilterDispatchError::Compute(error)) if refused(&error))
     );
     assert!(matches!(FrequencyKernel::new(&gpu), Err(error) if refused(&error)));
+    assert!(
+        matches!(ResliceKernel::new(&gpu), Err(ResliceError::Compute(error)) if refused(&error))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn reslice_samples_the_level_zero_lattice_across_signed_atlas_cells()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ocelli_compute::{ResliceKernel, ReslicePlane, ResliceSource};
+    use wgpu::{TextureDimension, TextureFormat, TextureUsages};
+
+    let (_, gpu) = opened()?;
+    let device = gpu.device();
+    let texture = |size, dimension, format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            dimension,
+            format,
+            usage,
+            mip_level_count: 1,
+            sample_count: 1,
+            view_formats: &[],
+        })
+    };
+    // The two x bricks are deliberately reversed in the atlas; y uses a
+    // second pair of cells. Source is 12i + 28j + 64k - 20.
+    let size = wgpu::Extent3d {
+        width: 4,
+        height: 4,
+        depth_or_array_layers: 2,
+    };
+    let atlas = texture(
+        size,
+        TextureDimension::D3,
+        TextureFormat::R16Sint,
+        TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+    );
+    let mut data = Vec::new();
+    for k in 0_i16..2 {
+        for j in 0_i16..4 {
+            for x in 0_i16..4 {
+                let i = (x + 2) % 4;
+                data.push(12 * i + 28 * j + 64 * k - 20);
+            }
+        }
+    }
+    gpu.queue().write_texture(
+        atlas.as_image_copy(),
+        bytemuck::cast_slice(&data),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(4),
+        },
+        size,
+    );
+    let size = wgpu::Extent3d {
+        width: 7,
+        height: 3,
+        depth_or_array_layers: 1,
+    };
+    let usage = TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+    let values = texture(size, TextureDimension::D2, TextureFormat::R32Float, usage);
+    let presence = texture(size, TextureDimension::D2, TextureFormat::R8Unorm, usage);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 1536,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut kernel = ResliceKernel::new(&gpu)?;
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let source = ResliceSource {
+        atlas: &atlas,
+        cells: &[[2, 0, 0, 0], [0, 0, 0, 0], [2, 2, 0, 0], [0, 2, 0, 0]],
+        dims: [4, 3, 2],
+        edge: 2,
+    };
+    let plane = ReslicePlane {
+        first: [-0.5, 0.0, -0.25],
+        across: [0.5, 0.0, 0.25],
+        down: [0.0, 1.0, 0.0],
+        spans: &[[1, 6]; 3],
+        modality: [1.0, 0.0],
+    };
+    let flat_atlas = texture(
+        size,
+        TextureDimension::D2,
+        TextureFormat::R16Sint,
+        TextureUsages::TEXTURE_BINDING,
+    );
+    let read_only_mask = texture(
+        size,
+        TextureDimension::D2,
+        TextureFormat::R8Unorm,
+        TextureUsages::COPY_SRC,
+    );
+    for (bad_source, bad_mask) in [
+        (
+            ResliceSource {
+                atlas: &flat_atlas,
+                ..source
+            },
+            &presence,
+        ),
+        (
+            ResliceSource {
+                cells: &[[u32::MAX, 0, 0, 0]; 4],
+                ..source
+            },
+            &presence,
+        ),
+        (source, &read_only_mask),
+    ] {
+        assert!(matches!(
+            kernel.encode(
+                &mut ComputeCtx::new(&gpu, &mut encoder),
+                bad_source,
+                plane,
+                &values,
+                bad_mask
+            ),
+            Err(ocelli_compute::ResliceError::Layout)
+        ));
+    }
+    kernel.encode(
+        &mut ComputeCtx::new(&gpu, &mut encoder),
+        source,
+        plane,
+        &values,
+        &presence,
+    )?;
+    for (texture, offset) in [(&values, 0), (&presence, 768)] {
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+    }
+    let commands = encoder.finish();
+    let (tx, rx) = mpsc::channel();
+    commands.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    let submission = gpu.queue().submit([commands]);
+    device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    })?;
+    rx.recv_timeout(Duration::from_secs(5))??;
+    let mapped = readback.get_mapped_range(..)?;
+    for (row, expected) in [
+        [0.0_f32, -20.0, 2.0, 24.0, 46.0, 68.0, 0.0],
+        [0.0, 8.0, 30.0, 52.0, 74.0, 96.0, 0.0],
+        [0.0, 36.0, 58.0, 80.0, 102.0, 124.0, 0.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = row * 256;
+        assert_eq!(
+            mapped.get(offset..offset + 28).ok_or("missing value row")?,
+            &expected.map(f32::to_le_bytes).concat()
+        );
+        assert_eq!(
+            mapped
+                .get(768 + offset..775 + offset)
+                .ok_or("missing mask row")?,
+            &[0, 255, 255, 255, 255, 255, 0]
+        );
+    }
     Ok(())
 }

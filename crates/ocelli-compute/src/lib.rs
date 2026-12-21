@@ -29,7 +29,9 @@ pub use frequency::{FREQUENCY_SAMPLES, FREQUENCY_VALUES, FrequencyKernel};
 pub use ocelli_render::filter::{Filter, FilterError, FilterKind};
 mod pool;
 mod region;
+mod reslice;
 pub use region::{GrowError, Region, RegionGrow, classify, grow_cpu};
+pub use reslice::{ResliceError, ResliceKernel, ReslicePlane, ResliceSource};
 
 pub use pool::{BufferPool, ComputeFrame, SizeClass};
 
@@ -133,6 +135,8 @@ pub enum KernelFamily {
     DisplayFilter,
     /// Modality histogram and ROI metrics, via the native CPU reductions.
     ModalityFrequencies,
+    /// Standalone named and oblique planes, via the existing Rust reslice.
+    VolumeReslice,
 }
 
 impl KernelFamily {
@@ -140,7 +144,10 @@ impl KernelFamily {
     #[must_use]
     pub fn route(self, caps: &Caps) -> DispatchRoute {
         match self {
-            Self::RegionGrow | Self::DisplayFilter | Self::ModalityFrequencies => {
+            Self::RegionGrow
+            | Self::DisplayFilter
+            | Self::ModalityFrequencies
+            | Self::VolumeReslice => {
                 dispatch_route(caps, Tier::A, true).unwrap_or(DispatchRoute::Fallback)
             }
         }

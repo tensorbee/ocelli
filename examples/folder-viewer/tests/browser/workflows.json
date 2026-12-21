@@ -1153,7 +1153,8 @@
       "workflow": "mpr-dicomweb",
       "moreRow": "multiplanar-reconstruction",
       "features": [
-        "F-203"
+        "F-203",
+        "F-129"
       ],
       "delivery": "partial",
       "sources": [
@@ -1200,7 +1201,8 @@
       "workflow": "mpr-local",
       "moreRow": "multiplanar-reconstruction",
       "features": [
-        "F-203"
+        "F-203",
+        "F-129"
       ],
       "delivery": "partial",
       "sources": [
@@ -1247,7 +1249,8 @@
       "workflow": "mpr-preset",
       "moreRow": "multiplanar-reconstruction",
       "features": [
-        "F-203"
+        "F-203",
+        "F-129"
       ],
       "delivery": "partial",
       "sources": [

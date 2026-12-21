@@ -22,6 +22,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Changed
 
+- Eligible Folder and DICOMweb MPR planes reslice at full source resolution
+  on WebGPU. The viewer uses CPU reslicing when the series, device or
+  requested window falls outside the GPU path's limits.
+
 - Verified local 4D stacks show independent **Slice** and **Time** controls
   below the image. Cine advances Time on the selected Slice. Ordinary
   stacks keep the single image scrubber.

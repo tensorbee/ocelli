@@ -143,13 +143,12 @@ its allocations. A valid redraw re-establishes them from the held source.
 
 ## Approach
 
-Separate plane geometry from CPU materialization so the compute route
-can prepare a draw without walking every plane pixel on CPU. Convert
-the patient-space origin and two spaced axes to continuous voxel
-coordinates once. Read each level-0 sample from the resident brick
-representation and keep mask validation independent from numerical
-zero. Build a checked compute dispatch through the same renderer device
-as the render pass. Reuse the stack presentation LUT and camera.
+Prepare the plane geometry and oblique presence spans on the CPU.
+Convert the patient-space origin and two spaced axes to continuous
+voxel coordinates for the compute dispatch. Interpolate samples from
+resident level-0 bricks on the renderer device and keep mask validation
+independent from numerical zero. Reuse the stack presentation LUT and
+camera.
 For display acceptance apply existing HLD §25.1 geometry and
 monochrome tolerances. Domain classifications and literal controlled
 fixtures are exact. An ineligible numeric path falls back to the existing

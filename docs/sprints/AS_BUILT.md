@@ -10307,3 +10307,47 @@ evidence and compute fallback evidence are separate observations.
 
 **User-facing documentation.** README, Use and More describe the
 operations with CPU fallbacks and their presentation scope.
+
+## F-129, full-resolution MPR and oblique resampling on compute, completed 2026-12-21
+
+**What was built.** Eligible local Folder and DICOMweb named and oblique
+planes reslice level-0 integer bricks on the volume worker's WebGPU
+device. The existing stack renderer reads the computed plane and
+presence mask in the same submission. The plane has its own source
+extent and patient geometry. The worker admits the GPU path within the
+device and display precision bounds, and reports the provider of the
+published plane.
+
+**HLD sections implemented.** Sections 7, 18, 19, 22, 25 and 31.
+
+**Deviations.** Existing D-07, D-10 and D-27.
+
+**Crates / packages modified.** `ocelli-volume`, `ocelli-compute`,
+`ocelli-render`, `ocelli-wasm` and `ocelli-folder-viewer`.
+
+**Tests added.** An anisotropic interpolation fixture, a GPU atlas seam
+with signed samples and presence, layout refusals, the volume dependency graph, full source dimensions
+through canvas resize, a late old-source reply and a width-one window
+over a steep oblique gradient. The release browser checks both admitted
+source paths and the three presentation tiers.
+
+**Fixture provenance.** Generated pixel arrays and synthetic Part 10
+files, with no patient attributes. PS3.3 C.7.6.2.1.1 governs the plane
+equation and PS3.3 C.11.1 and C.11.2 govern the modality and VOI steps.
+
+**Verification.** The physical seam fixture rejected a mutation that
+removed slice interpolation. The restored shader passed. The release
+viewer drew the local and remote GPU planes, retained the source grid
+at reduced presentation size and reproduced the expected narrow-window
+byte on CPU reslicing. Feature profile and corpus passed before
+completion.
+
+**Tier coverage.** Tier A uses compute on admitted standalone planes.
+Tier B presents the Rust CPU reslice through WebGL2. Tier C presents it
+through the existing CPU raster. The Mac exercised all three tiers in
+the release browser. Composite workflows retain their own providers.
+
+**LLD updated.** Volumes, GPU ownership, feature availability and index.
+
+**User-facing documentation.** README, Use and More describe supported
+sources, WebGPU reslicing and CPU fallback.

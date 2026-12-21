@@ -94,6 +94,8 @@ mod lod;
 #[cfg(target_arch = "wasm32")]
 mod ray;
 mod ray_appearance;
+#[cfg(target_arch = "wasm32")]
+mod reslice;
 mod retained_capture;
 mod temporal;
 // The typed MPR provider is independently qualified before the draw bridge.
@@ -1080,6 +1082,8 @@ struct CellWindow {
 /// presence mask itself is the image's own absent samples, which
 /// `present_cpu_plane` and the plane shader apply after the LUT.
 struct CellPlane {
+    /// A committed GPU grid holds geometry here and samples on the device.
+    gpu_resliced: bool,
     seg_rgba: Option<Vec<u8>>,
     geometry: ObliquePlane,
     image: OrthoImage,
@@ -1099,6 +1103,8 @@ struct CellPlane {
 /// read, `cell.cpu.is_none() && cell.needs_chain`, the value the draw
 /// order's `set_voi` acts on.
 struct PlanePrep {
+    #[cfg(target_arch = "wasm32")]
+    reslice: Option<reslice::Candidate>,
     request: PlaneRequest,
     cell_index: usize,
     cell_plane: CellPlane,
@@ -2974,7 +2980,8 @@ impl VolumeWorker {
         residency.holds.remove(hold);
         let last = residency.holds.is_empty();
         if last && !was_temporal && !self.fusion.pins(id) {
-            self.residencies.remove(position);
+            let member = self.residencies.remove(position);
+            self.release_atlas_bricks(&member, viewport);
         }
         if self.cell_residency(viewport) == Some(id) {
             self.retire_fusion_viewport(viewport);
@@ -3125,7 +3132,7 @@ impl VolumeWorker {
         candidates.sort_by_key(|&(position, ..)| core::cmp::Reverse(position));
         for &(position, id, _, _) in &candidates {
             let member = self.residencies.remove(position);
-            self.release_temporal_bricks(&member, viewport);
+            self.release_atlas_bricks(&member, viewport);
             self.push_evicted(id);
         }
         self.reclaim_optional_capture_sources(needed);
@@ -3663,7 +3670,7 @@ impl VolumeWorker {
         horizontal: f64,
         vertical: f64,
     ) -> Result<(), VolumeRefusal> {
-        match self.plane_draw(handle, viewport, mode, index, horizontal, vertical) {
+        match self.plane_draw(handle, viewport, mode, index, horizontal, vertical, None) {
             Ok(()) => Ok(()),
             Err((refusal, residency)) => {
                 self.push_refused(viewport, refusal.clone(), residency);
@@ -3686,6 +3693,10 @@ impl VolumeWorker {
     /// [`VolumeRefusal`], named: the residency, cell or request the draw
     /// needs being gone, a GPU cell's missing window or unbuildable chain,
     /// or the device being lost.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The plane wire fields and the optional transactional window travel together"
+    )]
     fn prepare_plane_draw(
         &self,
         handle: u32,
@@ -3694,6 +3705,7 @@ impl VolumeWorker {
         index: f64,
         horizontal: f64,
         vertical: f64,
+        window_override: Option<CellWindow>,
     ) -> Result<PlanePrep, VolumeRefusal> {
         let id = u64::from(handle);
         if handle == 0 {
@@ -3754,14 +3766,42 @@ impl VolumeWorker {
                 return Err(VolumeRefusal::SegMode);
             }
         }
-        let (geometry, image, background) = {
-            let volume = self
-                .residencies
-                .get(position)
-                .map(|residency| &residency.volume)
-                .ok_or(VolumeRefusal::UnknownResidency)?;
-            resolve_plane(volume, base, request)?
+        let window = window_override.or(cell.window);
+        #[cfg(target_arch = "wasm32")]
+        let reslice = if cell.cpu.is_none()
+            && cell.temporal_candidate.is_none()
+            && cell.seg_selection.is_none()
+            && cell.ray.is_none()
+            && cell.solid.is_none()
+            && !self.fusion.owns_viewport(viewport)
+            && window.is_some_and(|window| reslice::window_fits(residency, request, window))
+            && reslice::available(viewport)
+        {
+            reslice::prepare(residency, base, request)
+        } else {
+            None
         };
+        #[cfg(target_arch = "wasm32")]
+        let (geometry, image, background) = if let Some(candidate) = reslice.as_ref() {
+            let geometry = candidate.grid.geometry;
+            let image = OrthoImage {
+                width: geometry.columns,
+                height: geometry.rows,
+                column_mm: geometry.column_mm,
+                row_mm: geometry.row_mm,
+                samples: Vec::new(),
+            };
+            let background = if matches!(request, PlaneRequest::Oblique { .. }) {
+                Background::Mask
+            } else {
+                Background::Refuse
+            };
+            (geometry, image, background)
+        } else {
+            resolve_plane(&residency.volume, base, request)?
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (geometry, image, background) = resolve_plane(&residency.volume, base, request)?;
         // Ruling S3's maximum is the read's own, D1 and S1's lead ruling
         // after slice 3b review pass 6: the facts record computes it from
         // the current state each time a reply is built, through
@@ -3769,17 +3809,23 @@ impl VolumeWorker {
         // maximum before the first slab draw, it follows the still index,
         // and another cell's draw cannot leave it stale. No copy is
         // stored here.
-        let window = self
-            .cells
-            .get(cell_index)
-            .and_then(Option::as_ref)
-            .and_then(|cell| cell.window);
         let facts = plane_facts(id, viewport, &geometry, &image, window.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        let facts = match reslice.as_ref() {
+            Some(candidate) => PlaneFacts {
+                absent: candidate.absent,
+                ..facts
+            },
+            None => facts,
+        };
         let (needs_chain, css_width, css_height, dpr) = {
             let cell = self.cells.get(cell_index).and_then(Option::as_ref);
             let needs_chain = cell
                 .map(|cell| {
-                    cell.cpu.is_none() && (cell.needs_chain || cell.temporal_candidate == Some(id))
+                    cell.cpu.is_none()
+                        && (window_override.is_some()
+                            || cell.needs_chain
+                            || cell.temporal_candidate == Some(id))
                 })
                 .unwrap_or(false);
             let (css_width, css_height, dpr) = cell
@@ -3799,6 +3845,10 @@ impl VolumeWorker {
         };
         let seg_rgba = self.seg_plane(cell, residency, &geometry, &image)?;
         let cell_plane = CellPlane {
+            #[cfg(target_arch = "wasm32")]
+            gpu_resliced: reslice.is_some(),
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_resliced: false,
             seg_rgba,
             geometry,
             image,
@@ -3824,6 +3874,8 @@ impl VolumeWorker {
             None
         };
         Ok(PlanePrep {
+            #[cfg(target_arch = "wasm32")]
+            reslice,
             request,
             cell_index,
             cell_plane,
@@ -3838,6 +3890,10 @@ impl VolumeWorker {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The plane wire fields and the optional transactional window travel together"
+    )]
     fn plane_draw(
         &mut self,
         handle: u32,
@@ -3846,6 +3902,7 @@ impl VolumeWorker {
         index: f64,
         horizontal: f64,
         vertical: f64,
+        window_override: Option<CellWindow>,
     ) -> Result<(), (VolumeRefusal, u64)> {
         let id = u64::from(handle);
         // S1's lead ruling after slice 4 review pass 2: the draw's prepare
@@ -3853,14 +3910,23 @@ impl VolumeWorker {
         // consumes the same answer, so the rows stop replaying the read.
         // An unknown residency names no volume, so its refusal carries the
         // zero id, the old arm's own payload.
-        let prep =
-            match self.prepare_plane_draw(handle, viewport, mode, index, horizontal, vertical) {
-                Ok(prep) => prep,
-                Err(VolumeRefusal::UnknownResidency) => {
-                    return Err((VolumeRefusal::UnknownResidency, 0));
-                }
-                Err(refusal) => return Err((refusal, id)),
-            };
+        let prep = match self.prepare_plane_draw(
+            handle,
+            viewport,
+            mode,
+            index,
+            horizontal,
+            vertical,
+            window_override,
+        ) {
+            Ok(prep) => prep,
+            Err(VolumeRefusal::UnknownResidency) => {
+                return Err((VolumeRefusal::UnknownResidency, 0));
+            }
+            Err(refusal) => return Err((refusal, id)),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let mut prep = prep;
         // D2's lead ruling after slice D review pass 7, pass 9's own: the
         // draw tick reports the plane the graph holds. The nonce marks this
         // draw attempt, so the record answers only the draw whose tick ran.
@@ -3875,11 +3941,52 @@ impl VolumeWorker {
                 cell.cpu.is_none()
                     && (matches!(prep.request, PlaneRequest::AcquiredSpatial(_))
                         || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_)))
-                        || cell.temporal_candidate == Some(id))
+                        || cell.temporal_candidate == Some(id)
+                        || cell.held.as_ref().is_some_and(|plane| plane.gpu_resliced))
             });
         #[cfg(target_arch = "wasm32")]
         let attempted = prep.cell_plane.stamp;
         GRAPH_PLANE_STAGE.with(|stage| stage.set(None));
+        #[cfg(target_arch = "wasm32")]
+        if let Some(candidate) = prep.reslice.as_ref() {
+            let residency = self
+                .residencies
+                .iter()
+                .find(|held| held.id == id)
+                .ok_or((VolumeRefusal::UnknownResidency, id))?;
+            match reslice::draw(viewport, residency, &prep, candidate, draw) {
+                Ok(Some(true)) => {
+                    return self.commit_plane_drawn(
+                        viewport,
+                        id,
+                        prep.cell_index,
+                        prep.request,
+                        prep.cell_plane,
+                        prep.facts,
+                        true,
+                        draw,
+                    );
+                }
+                Ok(Some(false)) => return Err((VolumeRefusal::PlaneNotPresented, id)),
+                Err(refusal) => return Err((refusal, id)),
+                Ok(None) => {
+                    let base = self
+                        .cells
+                        .get(prep.cell_index)
+                        .and_then(Option::as_ref)
+                        .map(|cell| cell.base)
+                        .ok_or((VolumeRefusal::NoCell, id))?;
+                    let (geometry, image, background) =
+                        resolve_plane(&residency.volume, base, prep.request)
+                            .map_err(|error| (error, id))?;
+                    prep.facts = plane_facts(id, viewport, &geometry, &image, prep.window.as_ref());
+                    prep.cell_plane.geometry = geometry;
+                    prep.cell_plane.image = image;
+                    prep.cell_plane.background = background;
+                    prep.cell_plane.gpu_resliced = false;
+                }
+            }
+        }
         let outcome = {
             let Some(cell) = self.cells.get_mut(prep.cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id));
@@ -3996,21 +4103,42 @@ impl VolumeWorker {
         let Ok(chain) = chain_of(&held.modality, held.photometric, window) else {
             return;
         };
+        let materialized = if plane.gpu_resliced {
+            let Some(request) = cell.request else { return };
+            let Ok((_, image, _)) = resolve_plane(&held.volume, cell.base, request) else {
+                return;
+            };
+            Some(image)
+        } else {
+            None
+        };
+        let image = materialized.as_ref().unwrap_or(&plane.image);
         self.draw_nonce = self.draw_nonce.wrapping_add(1);
         let draw = self.draw_nonce;
-        let _ = glue::show_plane(
+        let restored = glue::show_plane(
             viewport,
-            &plane.image,
+            image,
             plane.background,
             Some(chain),
             true,
-            plane_camera(cell.css_width, cell.css_height, &plane.image),
+            plane_camera(cell.css_width, cell.css_height, image),
             cell.dpr,
             draw,
             plane.stamp,
             plane.seg_rgba.as_deref(),
             true,
         );
+        if matches!(restored, Ok(true))
+            && let Some(image) = materialized
+            && let Some(held) = self
+                .cells
+                .get_mut(cell_index)
+                .and_then(Option::as_mut)
+                .and_then(|cell| cell.held.as_mut())
+        {
+            held.image = image;
+            held.gpu_resliced = false;
+        }
         let _ = take_graph_drawn(draw);
     }
 
@@ -4056,6 +4184,8 @@ impl VolumeWorker {
         if cell.temporal_candidate == Some(id)
             || matches!(request, PlaneRequest::AcquiredSpatial(_))
             || matches!(cell.request, Some(PlaneRequest::AcquiredSpatial(_)))
+            || cell_plane.gpu_resliced
+            || cell.held.as_ref().is_some_and(|plane| plane.gpu_resliced)
         {
             let matching = match frame.as_ref() {
                 Some(DrawnFrame::Slot(actual)) => *actual == stamp,
@@ -4239,6 +4369,35 @@ impl VolumeWorker {
         // last plane, the refusal rule the presentation layer states.
         chain_of(&residency.modality, residency.photometric, &window)
             .map_err(|refusal| (refusal, id))?;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(cell) = self.cells.get(cell_index).and_then(Option::as_ref)
+            && cell.slab.is_none()
+            && cell.ray.is_none()
+            && !self.fusion.owns_viewport(viewport)
+            && let Some(held) = cell.held.as_ref().filter(|plane| plane.gpu_resliced)
+            && let Some(request) = cell.request
+            && !reslice::window_fits(residency, request, window)
+        {
+            let stamp = held.stamp;
+            let (horizontal, vertical) = match request {
+                PlaneRequest::Oblique {
+                    horizontal,
+                    vertical,
+                } => (horizontal, vertical),
+                _ => (0.0, 0.0),
+            };
+            self.plane_draw(
+                handle,
+                viewport,
+                stamp.mode(),
+                stamp.index(),
+                horizontal,
+                vertical,
+                Some(window),
+            )?;
+            self.restore_cell_window(cell_index, Some(window));
+            return Ok(());
+        }
         let modality = residency.modality.clone();
         let photometric = residency.photometric;
         // The window moves now, because the tier C re-present rebuilds the
@@ -4907,11 +5066,27 @@ impl VolumeWorker {
             .unwrap_or(0)
             .saturating_mul(width)
             .saturating_add(usize::try_from(column).unwrap_or(0));
-        let sample = match held.image.samples.get(offset) {
-            Some(PlaneSample::Present(value)) => *value,
-            Some(PlaneSample::Absent) | None => return Err(VolumeRefusal::NoSample),
-        };
         let patient = held.geometry.pixel_world(column, row);
+        let sample = if held.gpu_resliced {
+            match cell.request {
+                Some(PlaneRequest::Named(name, index)) => {
+                    let grid = ocelli_volume::named_grid(&residency.volume, name, f64::from(index))
+                        .map_err(VolumeRefusal::Volume)?;
+                    let [i, j, k] = grid.index_at(column, row);
+                    residency.volume.sample_at(i, j, k)
+                }
+                _ => residency.volume.sample_world(patient),
+            }
+        } else {
+            held.image
+                .samples
+                .get(offset)
+                .copied()
+                .unwrap_or(PlaneSample::Absent)
+        };
+        let PlaneSample::Present(sample) = sample else {
+            return Err(VolumeRefusal::NoSample);
+        };
         let record = ProbeRecord {
             residency: id,
             value: residency.modality.apply(ocelli_core::Stored(sample)).0,
@@ -5170,7 +5345,17 @@ impl VolumeWorker {
         let cell = self.cells.get(index).and_then(Option::as_ref)?;
         let facts = cell.facts.as_ref()?;
         let max_thickness_mm = self.shown_max_mm(cell);
-        Some(facts.encode(max_thickness_mm))
+        let mut record = facts.encode(max_thickness_mm);
+        if cell.slab.is_none()
+            && let Some(held) = cell
+                .held
+                .as_ref()
+                .filter(|held| cell.drawn == Some(held.stamp))
+            && let Some(provider) = record.get_mut(53..55)
+        {
+            provider.copy_from_slice(&[u8::from(held.gpu_resliced), 1]);
+        }
+        Some(record)
     }
 
     /// Read the spatial position of the matching acquired publication.
@@ -5300,7 +5485,9 @@ impl VolumeWorker {
                 blend: held.blend,
             });
             cell.generation = cell.generation.wrapping_add(1);
-            if cell.cpu.is_none() && matches!(request, PlaneRequest::AcquiredSpatial(_)) {
+            if cell.cpu.is_none()
+                && (plane.gpu_resliced || matches!(request, PlaneRequest::AcquiredSpatial(_)))
+            {
                 cell.drawn = None;
             }
             entries.push(ReshowEntry {
@@ -5384,6 +5571,7 @@ impl VolumeWorker {
             };
             cell.request = Some(entry.request);
             cell.held = Some(CellPlane {
+                gpu_resliced: false,
                 seg_rgba,
                 geometry,
                 image: image.clone(),
@@ -6898,9 +7086,10 @@ impl PlaneFacts {
     /// `u32` at 36..40, the four letters as single ASCII bytes at 40..44 in
     /// left, right, top, bottom order, D9's applied window: the centre
     /// as an `f32` at 44..48, the width as an `f32` at 48..52, the VOI LUT
-    /// Function wire code as a `u8` at 52, and three zero bytes at 53..56,
-    /// and F-253's trailing maximum: the thickness a slab over this plane
-    /// admits as an `f64` at 56..64, 0 on tier C. The maximum is the
+    /// Function wire code as a `u8` at 52. The worker fills provider
+    /// at 53 (0 for CPU, 1 for GPU) and the presented flag at 54.
+    /// Byte 55 is reserved. The trailing `f64` at 56..64 stores the
+    /// maximum slab thickness this plane admits, 0 on tier C. The maximum is the
     /// caller's, computed at read from the current state, D1 and S1's lead
     /// ruling after slice 3b review pass 6: no record stores it.
     fn encode(&self, max_thickness_mm: f64) -> Vec<u8> {
@@ -7092,6 +7281,8 @@ pub(crate) fn install_recovered_sets_slab_max(
     recovered: &Recovered,
 ) {
     graph.install_recovered(context, recovered);
+    #[cfg(target_arch = "wasm32")]
+    reslice::clear();
     set_slab_max_from_context(recovered.caps.max_tex_3d);
 }
 
@@ -8057,8 +8248,8 @@ pub fn volume_cursor_point(x: f64, y: f64, z: f64, frame: &str, targets: &[u32])
 
 /// One cell's last plane's facts, the post-pass's own spacing from the
 /// plane and the edge letters from its own cosines, PS3.3 C.7.6.2.1-1 and
-/// C.7.6.1.1.1. The fixed 44-byte record, empty when the cell holds no
-/// plane.
+/// C.7.6.1.1.1. Returns the fixed 64-byte record, or an empty vector
+/// when the cell holds no plane.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_facts))]
 #[must_use]
 pub fn volume_facts(viewport: u32) -> Vec<u8> {
@@ -12085,10 +12276,14 @@ mod tests {
             let ticket = worker.prepare_fusion(0, 1, pair)?;
             let check = |worker: &super::VolumeWorker| {
                 assert!(matches!(
-                    worker.prepare_plane_draw(base, 0, 5, 0.5, 0.0, 0.0),
+                    worker.prepare_plane_draw(base, 0, 5, 0.5, 0.0, 0.0, None),
                     Err(VolumeRefusal::FusionActive)
                 ));
-                assert!(worker.prepare_plane_draw(base, 1, 5, 0.5, 0.0, 0.0).is_ok());
+                assert!(
+                    worker
+                        .prepare_plane_draw(base, 1, 5, 0.5, 0.0, 0.0, None)
+                        .is_ok()
+                );
             };
             check(worker);
             worker.commit_fusion(ticket)?;
@@ -12102,7 +12297,7 @@ mod tests {
             let retry = [fusion_source(11, base), fusion_source(13, 0)];
 
             let present = |worker: &mut super::VolumeWorker, mode, position, nonce| {
-                let prep = worker.prepare_plane_draw(base, 0, mode, position, 0.0, 0.0)?;
+                let prep = worker.prepare_plane_draw(base, 0, mode, position, 0.0, 0.0, None)?;
                 super::record_graph_drawn(nonce, prep.cell_plane.stamp, None);
                 worker
                     .commit_plane_drawn(
@@ -17585,7 +17780,9 @@ mod tests {
         let apply = |drew, reported| {
             with_worker(|worker| {
                 let prep = require(
-                    worker.prepare_plane_draw(handle, 0, 5, 0.5, 0.0, 0.0).ok(),
+                    worker
+                        .prepare_plane_draw(handle, 0, 5, 0.5, 0.0, 0.0, None)
+                        .ok(),
                     "the fractional draw prepares",
                 );
                 if let Some((nonce, actual)) = reported {
@@ -18707,7 +18904,7 @@ mod tests {
         // at 40..44 in left, right, top, bottom order, D9's applied
         // window: the centre as an f32 at 44..48, the width as an f32 at
         // 48..52, the VOI LUT Function wire code as a u8 at 52, 0 LINEAR,
-        // 1 LINEAR_EXACT, 2 SIGMOID, three zero bytes at 53..56, and
+        // 1 LINEAR_EXACT, 2 SIGMOID, provider and presentation at 53..55, and
         // F-253's trailing maximum: the thickness a slab over this plane
         // admits as an f64 at 56..64. The AC1 sagittal plane's facts are
         // the hand-computed ones: width 3, height 3, column_mm 0.8, row_mm
@@ -18782,14 +18979,9 @@ mod tests {
         assert!((centre - 11.0).abs() < 1e-6, "the applied centre");
         assert!((width - 4.0).abs() < 1e-6, "the applied width");
         assert_eq!(record.get(52), Some(&0_u8), "the applied function, LINEAR");
-        assert!(
-            record
-                .get(53..56)
-                .unwrap_or(&[1, 1, 1])
-                .iter()
-                .all(|byte| *byte == 0),
-            "the reserved bytes are zero"
-        );
+        assert_eq!(record.get(53), Some(&0), "CPU reslice provider");
+        assert_eq!(record.get(54), Some(&1), "the CPU slot presented");
+        assert_eq!(record.get(55), Some(&0), "the reserved byte stays zero");
         // F-253's trailing maximum, 0 on tier C, ruling S3.
         let maximum = f64::from_le_bytes(
             record
@@ -21576,6 +21768,7 @@ mod tests {
             };
             cell.request = Some(request);
             cell.held = Some(CellPlane {
+                gpu_resliced: false,
                 seg_rgba: None,
                 geometry,
                 image,
@@ -21600,7 +21793,7 @@ mod tests {
     fn draw_plane_leg(handle: u32, mode: u32, index: f64) {
         with_worker(|worker| {
             let prep = worker
-                .prepare_plane_draw(handle, 0, mode, index, 0.0, 0.0)
+                .prepare_plane_draw(handle, 0, mode, index, 0.0, 0.0, None)
                 .unwrap_or_else(|r| unreachable!("the named draw prepares: {r:?}"));
             worker
                 .commit_plane_drawn(
@@ -21643,7 +21836,7 @@ mod tests {
         // one host-compiled function the wasm32 glue calls.
         let prep = with_worker(|worker| {
             worker
-                .prepare_plane_draw(handle, 0, mode, index, 0.0, 0.0)
+                .prepare_plane_draw(handle, 0, mode, index, 0.0, 0.0, None)
                 .unwrap_or_else(|r| unreachable!("the named draw prepares: {r:?}"))
         })
         .unwrap_or_else(|| unreachable!("the worker thread local is always present"));
@@ -21916,6 +22109,7 @@ mod tests {
                     0,
                     request,
                     CellPlane {
+                        gpu_resliced: false,
                         seg_rgba: None,
                         geometry,
                         image,
@@ -23506,6 +23700,7 @@ mod tests {
             };
             cell.request = Some(request);
             cell.held = Some(CellPlane {
+                gpu_resliced: false,
                 seg_rgba: None,
                 geometry,
                 image,
