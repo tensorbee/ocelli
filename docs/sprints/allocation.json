@@ -3692,13 +3692,13 @@
       "phase": "P1.5",
       "epic": "E31 WebGPU compute subsystem",
       "epic_key": "E31",
-      "story": "Filtering: denoise, smooth, sharpen, gradient",
-      "layer": "Rust",
+      "story": "End-to-end viewer filtering with denoise, smooth, sharpen and gradient",
+      "layer": "All",
       "weeks": 10,
       "depends_eids": [
         "E31.1"
       ],
-      "notes": " Showcase-first replan, 2026-11-08: shifted four sprints. Any user-facing capability in this story must ship as a real workflow in the single showcase viewer, with its capability matrix and browser acceptance updated before completion.",
+      "notes": "Showcase-first replan, 2026-11-08: shifted four sprints. S58 scope confirmed 2026-12-20. Deliver all four filters through Image and View in the showcase viewer, including any required native server changes. Verify displayed pixels and reset in the browser and update the capability matrix. Use equipped macOS for acceptance. No Windows host is available.",
       "milestone": "M15",
       "sprint": "S58",
       "depends_fids": [

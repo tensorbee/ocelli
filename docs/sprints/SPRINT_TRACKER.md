@@ -333,3 +333,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-333 | Evaluate separate Slice and Time controls on the folder viewer frame rail for 4D studies | S55 | 1w | not measured | 2026-12-20 |
 | F-125 | Compute dispatch and buffer pools on the renderer device | S56 | 10w | not measured | 2026-12-20 |
 | F-126 | Region growing and interactive segmentation kernels | S57 | 12w | not measured | 2026-12-20 |
+| F-127 | End-to-end viewer filtering with denoise, smooth, sharpen and gradient | S58 | 10w | not measured | 2026-12-20 |

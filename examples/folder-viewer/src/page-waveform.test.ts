@@ -128,7 +128,7 @@ function signalHarness() {
     // these transitions do not assert on.
     updateInterpControl: vi.fn(),
     // The waveform fixtures start with no segmentation edit in flight.
-    segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(),
+    segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), syncFilter: vi.fn(),
     // F-249. The Headers sheet's remote branch and the badge the remote paths resync.
     remoteHeaders: null, remoteHeadersSheet: null, remoteHeadersSettle: vi.fn(), remoteHeadersRelease: vi.fn(), remoteHeadersReply: vi.fn(), syncChecksBadge: vi.fn(),
     vp: undefined,

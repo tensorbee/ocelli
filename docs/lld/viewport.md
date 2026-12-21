@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328
-**Last updated:** 2026-12-19
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127
+**Last updated:** 2026-12-20
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -657,6 +657,21 @@ nodes are new pairs on the `.ref-lines` layer each cell already owns, and
 layer's own display holding while any cut, grid or reference node in it is
 visible. A cell in an MPR mode and a remote-owned cell are excluded as
 sources, both refusing the toggles by name.
+
+## Display filters
+
+One viewport owns one optional filter. Nearest samples a filtered
+source texel before placement. The neighbourhood uses the existing
+display chain including inversion. Outside the image, padding and
+mask hits contribute the centre value. Excluded centres keep their
+own display value. A filter never writes to the source samples.
+
+Local preview keys include operation and strength. The image corner
+names the painted setting. A newer choice supersedes outstanding
+previews and stale window trials. Remote commands carry the choice
+on the current frame and intent, including resident returns. The
+remote owner retains its own setting until release. Show local
+returns to the local choice.
 
 ## The stack view's CPU canvas, F-301
 

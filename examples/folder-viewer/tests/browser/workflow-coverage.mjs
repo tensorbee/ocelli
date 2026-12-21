@@ -35,6 +35,7 @@ import { colourRegionCase, verifyColourRegion } from "./colour-region-case-recei
 import { circleRoiCase, verifyCircleRoi } from "./circle-roi-case-receipts.mjs";
 import { dragProbeCase, verifyDragProbe } from "./drag-probe-case-receipts.mjs";
 import { etdrsCase, verifyEtdrsWitness } from "./etdrs-case-receipts.mjs";
+import { filterCases, verifyFilterFrames } from "./filter-case-receipts.mjs";
 import { localWindowCase, verifyLocalWindowWitness } from "./local-window-case-receipts.mjs";
 import { numericWindowLinkCase, numericWindowLinkArgs, verifyNumericWindowLink } from "./numeric-window-link-case-receipts.mjs";
 import { hierarchyCase, verifyHierarchy } from "./dicomweb-hierarchy-case-receipts.mjs";
@@ -114,7 +115,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -476,6 +477,13 @@ function validate({
         ["invocation", "script", "case", "source"].every(field => item[field] === localMprCase[field]),
       key, "expected exact named Folder Coronal Plane evidence");
     }
+    const filter = filterCases.find(item => item.workflow === key);
+    if (filter) {
+      requireFact(row.control === filter.control && row.sources.length === 1 &&
+        row.sources[0] === filter.source && row.cases.length === 1 && row.cases[0].tier === "C" &&
+        ["invocation", "script", "case", "source"].every(field => row.cases[0][field] === filter[field]),
+      key, "expected the named filter action");
+    }
     const localWindow = key === localWindowCase.workflow;
     if (localWindow) {
       const [item] = row.cases;
@@ -701,6 +709,11 @@ function validate({
           receipt.forced === false && receipt.provider === "cpu", key, "missing ordinary local MPR cursor evidence");
         try { requireFact(verifyMprCursorWitness(receipt.routeWitness).tier === "C", key, "MPR cursor lacks addressed CPU evidence"); }
         catch (error) { throw new Error(`${key}: invalid local MPR cursor witness`, { cause: error }); }
+      }
+      if (filter) {
+        requireFact(Array.isArray(invocation.args) && invocation.args.length === 0 && route && action &&
+          receipt.forced === false && receipt.provider === "cpu", key, "missing CPU filter evidence");
+        verifyFilterFrames(filter.source, receipt.routeWitness?.frames);
       }
       if (localWindow) {
         requireFact(Array.isArray(invocation.args) && invocation.args.length === 0 && route && action &&

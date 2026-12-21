@@ -69,6 +69,8 @@
 // Browser globals inside page.evaluate callbacks.
 /* global requestAnimationFrame, dragWindow */
 
+import assert from "node:assert/strict";
+import { chooseFilterControl, observeFilter } from "./filter-case-receipts.mjs";
 import { viewerAction } from "./viewer-tool.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import { Buffer } from "node:buffer";
@@ -2676,6 +2678,126 @@ export function kindTilesAcrossFaultProblems(seen) {
   return problems;
 }
 
+// PS3.3 C.11.1, C.11.2.1.2. Stored 1184 -> HU 160. LINEAR 128/256
+// gives a 160 impulse on zero. Second slice changes the peak to 80.
+async function observeFilters(url, chromium, folder, binary) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    for (const k of [0, 1]) {
+      const file = slice({ sop: "2.25.1270" + k, series: "2.25.127", number: 1,
+        instance: k + 1, modality: "CT", centers: "128", widths: "256", explanation: "Impulse" });
+      const samples = file.subarray(-2048);
+      for (let i = 0; i < 1024; i++) samples.writeUInt16LE(i === 528 ? 1184 - k * 80 : 1024, 2 * i);
+      writeFileSync(join(folder, "impulse-" + k + ".dcm"), file);
+    }
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    page.setDefaultTimeout(8000);
+    await armPassthroughRoute(page);
+    await page.goto(url);
+    await page.locator("#folder").setInputFiles(folder);
+    const read = async (code, index = 0) => {
+      await page.waitForFunction(([code, index]) => {
+        const vp = activeViewport();
+        return vp?.paintedImage === currentImage(vp) && vp.viewIndex === index &&
+          vp.grey?.filterCode === code && !vp.mainBusy;
+      }, [code, index]);
+      return page.evaluate(() => {
+        const vp = activeViewport();
+        if (!vp.dom.canvas.checkVisibility() || vp.viewContext.canvas !== vp.dom.canvas ||
+            !vp.dom.fault.hidden) throw new Error("missing local canvas");
+        return [16, 17].map(x => Array.from(vp.viewContext.getImageData(x,16,1,1).data));
+      });
+    };
+    const frames = [await read(0)];
+    const recordFilters = await observeFilter(page, url, "local", binary);
+    for (const kind of [1, 2, 3, 4]) {
+      await chooseFilterControl(page, "image-filter", kind);
+      frames.push(await read(kind * 256 + 100));
+      await page.click("#sidebar-tab-view");
+      await chooseFilterControl(page, "filter-strength", 50, true);
+      frames.push(await read(kind * 256 + 50));
+      await page.click("#ribbon-tab-navigate");
+      await page.click("#sidebar-tab-segmentation");
+      assert.deepEqual(await read(kind * 256 + 50), frames.at(-1));
+      await page.click("#sidebar-tab-view");
+      await chooseFilterControl(page, "image-filter", 0);
+      assert.deepEqual(await read(0), frames[0]);
+      await chooseFilterControl(page, "image-filter", kind, true);
+      assert.deepEqual(await read(kind * 256 + 100), frames.at(-2));
+      await chooseFilterControl(page, "filter-strength", 50);
+      assert.deepEqual(await read(kind * 256 + 50), frames.at(-1));
+      await chooseFilterControl(page, "image-filter", 0, true);
+      assert.deepEqual(await read(0), frames[0]);
+    }
+    await chooseFilterControl(page, "image-filter", 2);
+    await read(612);
+    // The preset owns a separate trial signal. A late success must not
+    // put filtered pixels back after Off.
+    const hold = await holdRequests(page, await cellTuple(page, 0, { preset: "bone" }));
+    try {
+      await page.evaluate(() => document.activeElement.blur());
+      await page.keyboard.press("3");
+      await hold.admitted;
+      await chooseFilterControl(page, "image-filter", 0);
+      assert.deepEqual(await read(0), frames[0]);
+      hold.release();
+      await hold.receipts();
+      await settled(page);
+      assert.deepEqual(await read(0), frames[0]);
+    } finally { await hold.dispose(); }
+    await chooseFilterControl(page, "image-filter", 2);
+    await read(612);
+    // Hold a previously uncached strength, then change slice and turn off.
+    let release;
+    const wait = new Promise(resolve => { release = resolve; });
+    const admitted = page.waitForRequest(req => req.headers()["x-ocelli-filter"] === "smooth:75");
+    await page.route("**/preview", async route => {
+      if (route.request().headers()["x-ocelli-filter"] !== "smooth:75") return route.continue();
+      const response = await route.fetch();
+      await wait;
+      await route.fulfill({ response }).catch(() => {});
+    });
+    try {
+      await chooseFilterControl(page, "filter-strength", 75);
+      await admitted;
+      await chooseFilterControl(page, "image-filter", 0);
+      await page.locator("#scrub").press("End");
+      frames.push(await read(0,1));
+    } finally { release(); }
+    await settled(page);
+    assert.deepEqual(await read(0,1),frames.at(-1));
+    await page.unroute("**/preview");
+    // Try an uncached strength so prefetch cannot satisfy the request.
+    await chooseFilterControl(page, "image-filter", 1);
+    const prior = await read(356, 1);
+    await page.route("**/preview", route => route.fulfill({ status: 400, body: "Filter trial refused" }));
+    await chooseFilterControl(page, "filter-strength", 25);
+    await page.getByText("Filter trial refused", { exact: true }).waitFor();
+    assert.deepEqual(await read(356, 1), prior);
+    assert.equal(await page.inputValue("#filter-strength"), "100");
+    await page.unroute("**/preview");
+    await chooseFilterControl(page, "filter-strength", 25);
+    const retry = await read(281, 1);
+    assert.equal(retry[0][0], 60);
+    await viewerAction(page.locator("#layout"), "click");
+    await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
+    const other = page.locator('.cell[data-cell="1"]');
+    await page.locator("#series-list button", { hasText: "#1" }).dragTo(other);
+    await other.click();
+    await page.locator("#scrub").press("Home");
+    assert.deepEqual(await read(0), frames[0]);
+    assert.equal(await page.inputValue("#image-filter"), "0");
+    await choosePicker(page, other.locator(".interp-select"), "1");
+    await page.getByText("Choose Nearest interpolation to filter.", { exact: true }).waitFor();
+    assert(await page.locator("#image-filter").isDisabled());
+    await page.locator('.cell[data-cell="0"]').click();
+    assert.deepEqual(await read(281, 1), retry);
+    assert.equal(await page.inputValue("#image-filter"), "1");
+    assert.equal(await page.inputValue("#filter-strength"), "25");
+    await recordFilters(frames);
+  } finally { await browser.close(); }
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
   const runId = process.env.OCELLI_LOCAL_WINDOW_RECEIPT_RUN;
@@ -2721,6 +2843,10 @@ async function main() {
   let choiceAcrossSlice, copyInvert, copyFocus, kindArms, kindTiles, receipt;
   try {
     writeFolder(folder);
+    const filters = mkdtempSync(join(tmpdir(), "ocelli-f127-"));
+    try {
+      await alone("display filters", url => observeFilters(url, chromium, filters, binary));
+    } finally { rmSync(filters, { recursive: true, force: true }); }
     writeMultiframe(multi);
     writeTiles(tiled);
     writeLate(late);

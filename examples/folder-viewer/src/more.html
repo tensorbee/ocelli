@@ -1126,6 +1126,33 @@
         </ul>
       </details>
     </td><td class="delivery">S48: F-280</td></tr>
+    <tr data-features="F-127" data-workflow="display-filters"><th scope="row">Image filters</th><td>Not measured against the tested baseline</td><td>Four display filters</td><td><span class="viewer-state part">Partial</span>Choose Denoise, Smooth, Sharpen or Gradient on a Nearest monochrome stack. Adjust strength in View. Measurements use the original image. Remote filtering requires an image without stored padding.
+      <details data-workflow-details>
+        <summary>Workflow details</summary>
+        <ul>
+          <li data-workflow-leaf="filter-local" data-delivery="partial">
+            <strong data-workflow-name>Filter a local monochrome stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose an image filter and change its strength in View.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The CPU preview showed all four filters and restored the original pixels with Off.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Filter a local monochrome stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="filter-dicomweb" data-delivery="partial">
+            <strong data-workflow-name>Filter a DICOMweb monochrome stack</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Change strength and step through the remote stack with Gradient on.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGPU result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No qualifying WebGL2 result is recorded for this route in this inventory.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The CPU canvas showed Gradient through a frame change and a cached return, then restored the original pixels.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Filter a DICOMweb monochrome stack</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S58: F-127</td></tr>
     <tr data-features="F-260" data-workflow="dicom-conformance-checks"><th scope="row">DICOM VR, VM and Type-rule findings</th><td>No corresponding report in the tested baseline</td><td>Scoped conformance report built</td><td><span class="viewer-state done">Implemented</span>Local checks badge and findings, with no file values in findings
       <details data-workflow-details>
         <summary>Headers Checks routes</summary>

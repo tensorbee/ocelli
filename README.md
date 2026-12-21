@@ -18,6 +18,11 @@ configured DICOMweb service.
   window or zoom.
   In a supported local 4D stack, **Slice** and **Time** stay below the image.
   Playback cycles through Time while keeping the selected Slice.
+- On a single monochrome stack with Nearest interpolation, choose **Denoise**,
+  **Smooth**, **Sharpen** or **Gradient** in **Image**. Set strength in
+  **View** from 25% to 100%. The CPU filters windowed grey values before zoom.
+  Measurements and stored data stay unchanged. Clear segmentation overlays
+  and applied presentation states first. DICOMweb stacks also require confirmed absence of stored padding.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. Choose **Between slices** in Acquired MPR to inspect
   positions halfway between source slices. Use slab projections where your

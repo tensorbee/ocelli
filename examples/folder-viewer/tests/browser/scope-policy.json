@@ -451,6 +451,15 @@
       "leaves": [
         "segmentation-region-grow"
       ]
+    },
+    {
+      "fid": "F-127",
+      "sprint": "S58",
+      "kind": "workflow",
+      "leaves": [
+        "filter-local",
+        "filter-dicomweb"
+      ]
     }
   ]
 }

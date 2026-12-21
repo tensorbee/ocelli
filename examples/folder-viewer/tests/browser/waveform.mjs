@@ -15,7 +15,7 @@ const { startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/be
 const {loadPlaywright} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/aspect.mjs'));
 const {startSyntheticDicomweb} = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/dicomweb.mjs'));
 import { file, traceWaveform, u16, u32, el, sequence, longEl } from './waveform-records.mjs';
-import { createWaveformObserver, observeNativeEcg } from './waveform-case-receipts.mjs';
+import { createWaveformObserver, selectHeldWaveform } from './waveform-case-receipts.mjs';
 async function freePort() {
   const server = createServer();
   await new Promise((resolve, reject) => {server.once('error', reject); server.listen(0, '127.0.0.1', resolve);});
@@ -98,10 +98,7 @@ async function main() {
     assert.equal(requests.filter(r => r.path === '/waveform').length, 0, 'thumbnail must not request record');
     assert.equal(requests.filter(r => r.path === '/preview' && r.id === ecgId).length, 0, 'thumbnail must not preview waveform');
     await receipt?.reach(page);
-    const recordReply = receipt && page.waitForResponse(response => new URL(response.url()).origin === new URL(viewer.url).origin &&
-      new URL(response.url()).pathname === '/waveform' && response.request().method() === 'POST' &&
-      response.request().headers()['x-ocelli-file'] === ecgId);
-    await ecgButton.click();
+    const ecgNative = await selectHeldWaveform(page, ecgButton, viewer.url, receipt && ecgId);
     await page.waitForFunction(() => activeViewport()?.signalDisplayed === true);
     const picture = await page.evaluate(observe => {
       const vp = activeViewport(), canvas = vp.dom.canvas;
@@ -137,7 +134,7 @@ async function main() {
     assert.equal(requests.filter(r => r.path === '/waveform').length, 1);
     if (receipt) {
       const { owner, ...bitmap } = picture;
-      receipt.settle({ owner, picture: bitmap, native: await observeNativeEcg(await recordReply),
+      receipt.settle({ owner, picture: bitmap, native: ecgNative,
         recordRequests: requests.filter(request => request.path === '/waveform').map(request => request.id) });
     }
     await page.waitForFunction(() => !document.getElementById('ecg-controls').hidden);
@@ -228,10 +225,8 @@ async function main() {
       return file && filePosts.get(file);
     });
     if (caliperReceipt) assert(caliperId, 'the Caliper synthetic file was not held');
-    const caliperRecord = caliperReceipt && page.waitForResponse(response => new URL(response.url()).origin === new URL(viewer.url).origin &&
-      new URL(response.url()).pathname === '/waveform' && response.request().method() === 'POST' &&
-      response.request().headers()['x-ocelli-file'] === caliperId);
-    await page.locator('#series-list button', {hasText: 'Caliper synthetic'}).click();
+    const caliperSeries = page.locator('#series-list button', {hasText: 'Caliper synthetic'});
+    const caliperNative = await selectHeldWaveform(page, caliperSeries, viewer.url, caliperId);
     await page.waitForFunction(() => activeViewport()?.signalDisplayed && activeViewport().signal.image.file.name === 'synthetic-caliper.dcm'
       && !document.getElementById('ecg-controls').hidden);
     await page.locator('#ecg-controls').getByRole('button', {name: 'Amplitude −', exact: true}).click();
@@ -291,7 +286,7 @@ async function main() {
     const caliperWitness = caliperReceipt && {
       control: caliperControl, initial: caliperInitial, gesture: caliperGesture, resize: caliperResize, traces: resizeAfter.traces,
       pressed: { armed: caliperArmed, cleared: await caliperButton.getAttribute('aria-pressed') },
-      native: await observeNativeEcg(await caliperRecord),
+      native: caliperNative,
       recordRequests: requests.filter(request => request.path === '/waveform').slice(caliperRequestStart).map(request => request.id),
     };
     const localBeforeRemote = await page.evaluate(() => {

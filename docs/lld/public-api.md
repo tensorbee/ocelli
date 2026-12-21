@@ -1,6 +1,6 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264, F-300, F-301, F-302, F-303, F-305, F-299, F-320, F-322, F-324, F-325, F-330, F-328, F-124, F-126
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241, F-258, F-264, F-300, F-301, F-302, F-303, F-305, F-299, F-320, F-322, F-324, F-325, F-330, F-328, F-124, F-126, F-127
 **Last updated:** 2026-12-20
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
@@ -8,6 +8,26 @@ F-101 built the wire. F-104 moved every boundary number into one Rust table
 and generates the TypeScript declarations from it. This file names what that
 wire carries. The wire lives in `ocelli-viewport`, `ocelli-wasm` and
 `@ocelli/core`, not in this file.
+
+## Display filtering
+
+`ocelli_compute::filter_cpu` accepts dimensions, two row-major word
+slices and a checked `Filter`. The low byte is a display level. Bit
+8 marks padding or a presentation mask hit. Other bits are invalid.
+`FilterKernel::encode` takes the same input on Tier A and returns a
+borrowed output buffer on the caller's compute frame.
+
+Denoise takes the median of nine values. Smooth uses the outer
+product of [1, 2, 1] divided by 16. Sharpen subtracts that rounded
+result from twice the centre. Gradient uses the sum of absolute
+Sobel responses divided by four. Saturate to a byte, then blend at
+25, 50, 75 or 100 percent. Round nonnegative quotients half up.
+
+The native preview accepts and echoes `X-Ocelli-Filter`, for example
+`smooth:50`. Omit it for Off. The render module's `setCpuFilter`
+uses zero for Off or 256 times the operation number in the above order
+starting at one, plus the percentage. Invalid codes preserve state.
+The decode module's `filter_without_padding` reports eligibility.
 
 ## Seeded region growing in Rust
 

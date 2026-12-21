@@ -3211,6 +3211,16 @@ mod exports {
         .unwrap_or(0)
     }
 
+    /// The render side receives modality samples. Only the decoder
+    /// can certify that no stored-space padding exclusion is necessary.
+    #[wasm_bindgen(js_name = filter_without_padding)]
+    pub fn filter_without_padding() -> bool {
+        with(|route| {
+            matches!(&route.staged, Some(super::StagedSource::Image(image)) if matches!(image.padding, Ok(None)))
+        })
+        .unwrap_or(false)
+    }
+
     /// F-300. The staged image's Modality as trimmed text, empty when absent.
     #[wasm_bindgen(js_name = stage_modality)]
     pub fn stage_modality() -> Result<String, String> {

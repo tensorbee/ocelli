@@ -2181,6 +2181,7 @@ fn a_window_override_maps_stored_50_to_grey_128() -> Result<(), String> {
         FrameRequest {
             frame: 0,
             invert: false,
+            filter: None,
             window_center: Some(50.0),
             window_width: Some(1.0),
             window_function: Some(VoiFunction::LinearExact),

@@ -20,6 +20,9 @@
 use ocelli_render::{Caps, DeviceState, GpuContext, Tier, compute_available};
 use wgpu::{Buffer, CommandEncoder, Limits};
 
+mod filter;
+pub use filter::{FilterDispatchError, FilterKernel, filter_cpu};
+pub use ocelli_render::filter::{Filter, FilterError, FilterKind};
 mod pool;
 mod region;
 pub use region::{GrowError, Region, RegionGrow, classify, grow_cpu};

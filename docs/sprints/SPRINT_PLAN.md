@@ -992,14 +992,18 @@ Segmentation.
 
 #### Sprint S58
 
-**Goal**: Filtering: denoise, smooth, sharpen, gradient.
+**Goal**: End-to-end viewer filtering with denoise, smooth, sharpen and gradient.
 
-**Viewer integration.** If filtering is exposed in the viewer, put its entry
-in Image and its settings in View.
+**Viewer integration.** Deliver all four filters in the showcase viewer.
+Put filter selection in Image and settings in View. Connect the Rust
+kernels to the active viewport, including native server and preview
+changes as needed. Verify the displayed result and reset through browser
+tests and update the capability matrix. Use the equipped Mac for S58
+acceptance. Windows verification remains separate under F-312.
 
 | F-ID | Epic ref | Story | Layer | Est |
 |------|----------|-------|-------|-----|
-| F-127 | E31.3 | Filtering: denoise, smooth, sharpen, gradient | Rust | 10w |
+| F-127 | E31.3 | End-to-end viewer filtering with denoise, smooth, sharpen and gradient | All | 10w |
 
 #### Sprint S59
 

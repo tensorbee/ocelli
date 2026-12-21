@@ -44,6 +44,22 @@ function verifyWitness(witness) {
   assert.equal(picture.fault, "");
 }
 
+// Chromium can discard a response body while later gestures and resizes run.
+// Read the matched POST as it arrives and keep only its parsed evidence.
+export async function selectHeldWaveform(page, button, viewerUrl, held) {
+  if (!held) return button.click();
+  const origin = new URL(viewerUrl).origin;
+  const [native] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === origin && url.pathname === "/waveform" &&
+        response.request().method() === "POST" && response.request().headers()["x-ocelli-file"] === held;
+    }).then(observeNativeEcg),
+    button.click(),
+  ]);
+  return native;
+}
+
 export async function observeNativeEcg(response) {
   const bytes = await response.body();
   assert.ok(bytes.length >= 8);

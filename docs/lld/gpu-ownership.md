@@ -1,6 +1,6 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127
 **Last updated:** 2026-12-20
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
@@ -259,6 +259,14 @@ exchange. Decreasing links prevent cycles. The final pass marks voxels
 whose root matches the seed. Consumers record use of the mask in the
 same frame. The caller discards the frame on error and recreates the
 pipelines and pool after device replacement.
+
+`FilterKernel` prepares a Tier A pipeline on the renderer device. Each
+encode reserves 16 bytes for dimensions, operation and strength, plus
+separate input and output slots of four bytes per pixel. The bind group
+exposes only the logical lengths. Each invocation reads the immutable
+source grid and writes one output word. The caller consumes the result
+in the same frame and owns submission. A failed encode requires dropping
+the frame. Device replacement requires a new pipeline and pool.
 
 ## The device lifecycle
 
