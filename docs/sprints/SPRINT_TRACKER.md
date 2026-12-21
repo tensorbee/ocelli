@@ -334,3 +334,5 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-125 | Compute dispatch and buffer pools on the renderer device | S56 | 10w | not measured | 2026-12-20 |
 | F-126 | Region growing and interactive segmentation kernels | S57 | 12w | not measured | 2026-12-20 |
 | F-127 | End-to-end viewer filtering with denoise, smooth, sharpen and gradient | S58 | 10w | not measured | 2026-12-20 |
+| F-128 | Per-frame histogram and ROI statistics on GPU | S59 | 8w | not measured | 2026-12-21 |
+| F-131 | Tier-B fallback path for every kernel | S59 | 8w | not measured | 2026-12-21 |

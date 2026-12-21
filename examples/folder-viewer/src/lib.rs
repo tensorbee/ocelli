@@ -20,6 +20,7 @@ mod link;
 mod measure;
 mod native_video_capability;
 mod preview;
+mod statistics;
 mod synthetic;
 mod value;
 

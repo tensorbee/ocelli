@@ -1203,6 +1203,7 @@ pub(crate) struct InflightStep {
 
 /// One process-local cache of posted files and decoded frames.
 pub struct Viewer {
+    pub(crate) statistics: crate::statistics::Statistics,
     generation: u64,
     serial: AtomicU64,
     cache_bytes: usize,
@@ -1328,6 +1329,7 @@ impl Viewer {
     pub fn server(config: ViewerConfig) -> Self {
         let mut viewer = Self::with_connection_cap(config, CONNECTION_CAP);
         viewer.scheduler = Some(schedule::Scheduler::start(Arc::clone(&viewer.grey_gate)));
+        viewer.statistics = crate::statistics::Statistics::server();
         viewer
     }
 
@@ -1352,6 +1354,7 @@ impl Viewer {
         }
         let (recycle_tx, recycle_rx) = std::sync::mpsc::channel();
         Self {
+            statistics: crate::statistics::Statistics::default(),
             generation: mix_generation(),
             serial: AtomicU64::new(0),
             cache_bytes: config.cache_bytes,

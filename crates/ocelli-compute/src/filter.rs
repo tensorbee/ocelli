@@ -1,5 +1,5 @@
 //! Integer display filtering on one source plane.
-use crate::{ComputeCtx, ComputeError, Filter, FilterError, Kernel, dispatch_route};
+use crate::{ComputeCtx, ComputeError, Filter, FilterError, Kernel, KernelFamily};
 use ocelli_render::{Caps, DeviceState, GpuContext, Tier};
 
 fn validate([w, h]: [u32; 2], input: &[u32]) -> Result<u32, FilterError> {
@@ -64,7 +64,7 @@ impl<'gpu> FilterKernel<'gpu> {
     /// # Errors
     /// Requires a live compute-capable device.
     pub fn new(gpu: &'gpu GpuContext) -> Result<Self, FilterDispatchError> {
-        dispatch_route(gpu.caps(), Tier::A, false)?;
+        KernelFamily::DisplayFilter.require_gpu(gpu.caps())?;
         if gpu.state() != DeviceState::Live {
             return Err(ComputeError::DeviceLost.into());
         }

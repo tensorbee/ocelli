@@ -1,53 +1,47 @@
-# Current sprint, S58
+# Current sprint, S59
 
 **Milestone**: M15, The WebGPU compute subsystem.
-**Branch**: `sprint/s58`
-**Opened**: 2026-12-20
-**Goal**: Deliver denoise, smooth, sharpen and gradient filters from the
-viewer controls through to the displayed image.
+**Branch**: `sprint/s59`
+**Opened**: 2026-12-21
+**Goal**: Compute per-frame histograms and region statistics on the GPU
+and provide a Tier B fallback for every kernel.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-127 | E31.3 | End-to-end viewer filtering with denoise, smooth, sharpen and gradient | All | 10w | done |
+| F-128 | E31.4 | Per-frame histogram and ROI statistics on GPU | Rust | 8w | done |
+| F-131 | E31.7 | Tier-B fallback path for every kernel | Rust | 8w | done |
 
 ## What this sprint is
 
-F-127 connects the showcase viewer to the Rust filters on the shared
-compute subsystem. Choose a filter in Image, adjust its settings in
-View and see the result in the active viewport. Include any changes
-needed in the native folder viewer server and preview path. Users can
-turn filtering off to restore the original view.
+F-128 connects the GPU histogram to View and the statistics for a selected
+region of interest to Annotations. F-131 gives each compute kernel a CPU or
+worker path on Tier B, where WebGL2 lacks compute shaders. Keep the same
+viewer controls across tiers.
 
 ## What is carried in
 
-S57 closed at tag `s57` with F-126 complete. Nothing was carried forward.
+S58 closed at tag `s58` with F-127 complete. Nothing was carried forward.
 
 ## Dependency order
 
-F-127 depends on F-125, which is complete.
-
-## Verification host
-
-Use the equipped Mac for native and browser acceptance. A Windows
-host is unavailable. S58 makes no Windows verification claim and
-does not depend on the Windows port in F-312.
+F-128 depends on F-125 and F-131 depends on F-126. Both prerequisites
+are done. F-128 runs first so F-131 can exercise its kernels alongside the existing
+filters and region growing. Run the two stories serially on the equipped Mac.
 
 ## The defect class this sprint is exposed to
 
-A filter can read across a row boundary, treat padding as signal or
-reuse a value that another invocation has already filtered. These errors
-can create a false edge in a uniform area or shift a real edge by a pixel.
-A late preview can also replace a newer slice or reapply a filter after
-the user turns it off.
+A pixel on a bin or region boundary can be counted twice or omitted.
+Reusing a histogram buffer without clearing it can add counts from the
+previous frame. Changing the frame or selection during a GPU readback
+can put old statistics beside a new image. A fallback that measures
+filtered display pixels can silently disagree with the source values.
 
 ## What done means
 
-Check the filters against independently calculated results for constant
-regions, isolated impulses and ramps, including the image boundaries.
-Verify the declared behavior on each rendering tier, including fallback
-or named unavailability. Exercise all four filters through the release
-viewer's visible controls with pointer and keyboard. Check the displayed
-pixels against independent expectations after changing settings and
-after turning filtering off. Check that switching tabs preserves the
-view and that late results cannot overwrite a newer selection. Update
-the capability matrix and browser workflow coverage.
+Check bin counts and region statistics against hand-calculated examples
+on the GPU and the fallback path. Cover boundary values, padding, empty
+regions and repeated use of the same buffers. Exercise every kernel on
+Tier B. Verify that a late result cannot overwrite a newer selection and
+that changing a display filter leaves measurements unchanged. Check View
+and Annotations through the release viewer, update the capability matrix
+and record browser coverage for the supported paths.

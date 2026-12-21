@@ -31,6 +31,8 @@ use ocelli_geom::{
 };
 use ocelli_viewport::view::f32_from_f64;
 
+use crate::statistics::StatisticsRequest;
+
 use crate::preview::{HeldFrame, PreviewError, decode_held, json_string, push_field};
 use crate::value::{ImagePoint, stored_at, stored_integer};
 
@@ -332,6 +334,7 @@ pub(crate) fn measure_json(
         shape,
         points,
         &mut crate::colour::ColourScratch::default(),
+        None,
     )
 }
 
@@ -341,6 +344,7 @@ pub(crate) fn measure_json_with_scratch(
     shape: MeasureShape,
     points: &[ImagePoint],
     scratch: &mut crate::colour::ColourScratch,
+    statistics: Option<&StatisticsRequest<'_>>,
 ) -> Result<String, PreviewError> {
     if !shape.accepts(points.len()) {
         return Err(PreviewError::Degenerate);
@@ -407,7 +411,12 @@ pub(crate) fn measure_json_with_scratch(
                     scratch,
                 )?)
             } else {
-                RegionResult::Monochrome(region_statistics(held, &region, measured.area)?)
+                RegionResult::Monochrome(region_statistics(
+                    held,
+                    &region,
+                    measured.area,
+                    statistics,
+                )?)
             };
             // The reference's order, `CircleROITool.js` 668 to 690: the
             // radius line then the area line before the statistics.
@@ -496,7 +505,7 @@ pub(crate) fn measure_json_with_scratch(
             let stats = if let Some(recipe) = crate::colour::recipe(held)? {
                 RegionResult::Colour(colour_statistics(held, recipe, &region, area, scratch)?)
             } else {
-                RegionResult::Monochrome(region_statistics(held, &region, area)?)
+                RegionResult::Monochrome(region_statistics(held, &region, area, statistics)?)
             };
             push_measure(
                 &mut out,
@@ -737,7 +746,7 @@ fn decode_for_histogram(bytes: &[u8], frame: u32) -> Result<HeldFrame, Histogram
 /// value.
 pub fn histogram_frame(bytes: &[u8], frame: u32) -> Result<String, HistogramRefusal> {
     let held = decode_for_histogram(bytes, frame)?;
-    histogram_json(&held, frame, HistogramForm::Image)
+    histogram_json(&held, frame, HistogramForm::Image, None)
 }
 
 /// Decode one frame and return one region mark's histogram as one JSON
@@ -757,7 +766,7 @@ pub fn histogram_region_frame(
     points: &[ImagePoint],
 ) -> Result<String, HistogramRefusal> {
     let held = decode_for_histogram(bytes, frame)?;
-    histogram_json(&held, frame, HistogramForm::Region(shape, points))
+    histogram_json(&held, frame, HistogramForm::Region(shape, points), None)
 }
 
 /// One histogram of one held frame, as one JSON object.
@@ -783,6 +792,7 @@ pub(crate) fn histogram_json(
     held: &HeldFrame,
     frame: u32,
     form: HistogramForm<'_>,
+    statistics: Option<&StatisticsRequest<'_>>,
 ) -> Result<String, HistogramRefusal> {
     // A colour frame has no modality-value domain: D-23 and D-29 record that
     // a three-sample frame never enters stages 1 to 3 because PS3.3 C.11's
@@ -816,9 +826,17 @@ pub(crate) fn histogram_json(
     if walked.samples.is_empty() {
         return Err(HistogramRefusal::Padding);
     }
-    let mut counts = vec![0_u32; 256];
-    let range = histogram(&walked.samples, &mut counts)
-        .map_err(|error| HistogramRefusal::Walk(geom(error)))?;
+    let mut counts = [0_u32; 256];
+    let range = match statistics.and_then(|request| request.frequencies(&walked.samples)) {
+        Some(frequencies) => {
+            if let Some(request) = statistics {
+                request.used_gpu();
+            }
+            frequencies.histogram(&mut counts)
+        }
+        None => histogram(&walked.samples, &mut counts)
+            .map_err(|error| HistogramRefusal::Walk(geom(error)))?,
+    };
     let facts = held
         .value
         .as_ref()
@@ -1186,13 +1204,26 @@ fn region_statistics(
     held: &HeldFrame,
     region: &RegionShape<'_>,
     area: f64,
+    statistics: Option<&StatisticsRequest<'_>>,
 ) -> Result<RegionStats, PreviewError> {
     let walked = region_samples(held, region)?;
     let facts = held.value.as_ref().map_err(|error| *error)?;
-    let stats = roi_statistics(&walked.samples, area).map_err(|error| match error {
-        GeomError::Degenerate => PreviewError::Degenerate,
-        GeomError::Frame => PreviewError::Attribute,
-    })?;
+    let accelerated = statistics
+        .filter(|_| area.is_finite())
+        .and_then(|service| service.frequencies(&walked.samples))
+        .and_then(|frequencies| frequencies.roi(area));
+    let stats = match accelerated {
+        Some(stats) => {
+            if let Some(request) = statistics {
+                request.used_gpu();
+            }
+            stats
+        }
+        None => roi_statistics(&walked.samples, area).map_err(|error| match error {
+            GeomError::Degenerate => PreviewError::Degenerate,
+            GeomError::Frame => PreviewError::Attribute,
+        })?,
+    };
     Ok(RegionStats {
         count: stats.count,
         padding_excluded: walked.padding_excluded,
@@ -1397,6 +1428,7 @@ pub fn spline_frame(bytes: &[u8], frame: u32, body: &SplineBody) -> Result<Strin
         body.kind,
         &body.points,
         &mut crate::colour::ColourScratch::default(),
+        None,
     )
 }
 
@@ -1421,6 +1453,7 @@ pub(crate) fn spline_json_with_scratch(
     kind: SplineType,
     points: &[ImagePoint],
     scratch: &mut crate::colour::ColourScratch,
+    statistics: Option<&StatisticsRequest<'_>>,
 ) -> Result<String, PreviewError> {
     if !MeasureShape::Spline.accepts(points.len()) {
         return Err(PreviewError::Degenerate);
@@ -1440,7 +1473,7 @@ pub(crate) fn spline_json_with_scratch(
     let stats = if let Some(recipe) = crate::colour::recipe(held)? {
         RegionResult::Colour(colour_statistics(held, recipe, &region, area, scratch)?)
     } else {
-        RegionResult::Monochrome(region_statistics(held, &region, area)?)
+        RegionResult::Monochrome(region_statistics(held, &region, area, statistics)?)
     };
     let mut out = String::from("{");
     push_field(&mut out, "shape", MeasureShape::Spline.token(), true);
@@ -1868,6 +1901,7 @@ pub fn livewire_frame(
         frame,
         body,
         &mut crate::colour::ColourScratch::default(),
+        None,
     )
 }
 
@@ -1893,6 +1927,7 @@ pub(crate) fn livewire_json_with_scratch(
     frame: u32,
     body: &LivewireBody,
     scratch: &mut crate::colour::ColourScratch,
+    statistics: Option<&StatisticsRequest<'_>>,
 ) -> Result<String, LivewireRefusal> {
     // P1-AC17. The pinned `toLowHighRange` throws for SIGMOID, so the
     // request refuses here, before any search, and a valid LINEAR retry
@@ -2046,7 +2081,7 @@ pub(crate) fn livewire_json_with_scratch(
                         .map_err(LivewireRefusal::Preview)?,
                 )
             } else {
-                RegionResult::Monochrome(region_statistics(held, &region, area)?)
+                RegionResult::Monochrome(region_statistics(held, &region, area, statistics)?)
             };
         push_measure(
             &mut out,

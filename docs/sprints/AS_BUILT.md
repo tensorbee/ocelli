@@ -10225,3 +10225,85 @@ API and the LLD index.
 
 **User-facing documentation.** README, Use and More describe filter
 controls and scope. More links the local and DICOMweb workflow cases.
+
+## F-128, GPU histograms and region statistics, completed 2026-12-21
+
+**What was built.** The Folder viewer can count bounded integral modality
+samples on the GPU. The histogram in View and the selected ROI summary in
+Annotations use the shared sample walk and exclude stored padding. The
+CPU path serves other supported values and requests that cannot use the
+GPU. The browser retires source generations before asynchronous previews
+and rebinds a histogram request to the current file ID after a re-post.
+
+**HLD sections implemented.** Sections 7, 26, 27 and 31.
+
+**Deviations.** Existing D-04, D-07, D-10, D-27 and D-33.
+
+**Crates / packages modified.** `ocelli-compute` and
+`ocelli-folder-viewer`.
+
+**Tests added.** Physical frequency dispatch, scratch reuse, exact
+histogram bins and ROI values through the release viewer, CPU fallback,
+publication rounding, late replies and a shared re-post.
+
+**Fixture provenance.** Generated monochrome arrays and synthetic Part 10
+files. PS3.3 C.11.1 governs the modality transform. PS3.3 C.7.5.1.1.2
+governs the stored padding exclusion. The bin and population SD rules are
+viewer policy.
+
+**Verification.** The doubled atomic increment failed the physical
+frequency test. The original shader passed. The matched release viewer
+showed hand-derived values with GPU and CPU provider witnesses.
+The feature profile and corpus passed before completion.
+
+**Tier coverage.** The Mac exercised native Metal and CPU, including a
+native process configured for Tier B. The Folder preview still draws
+through its existing CPU presentation path.
+
+**LLD updated.** Geometry, GPU ownership, feature availability and index.
+
+**User-facing documentation.** README, Use and the More histogram
+description identify supported sources and provider behavior.
+
+## F-131, shipped Tier B compute fallbacks, completed 2026-12-21
+
+**What was built.** The region-growing, display-filter and modality-frequency
+kernel families identify their CPU fallback in the dispatch policy. Tier B
+chooses it before workspace allocation and GPU pipeline creation. The viewer
+uses the existing Rust CPU algorithms for region growth, all four display
+filters and measurements with the same supported inputs.
+
+**HLD sections implemented.** Sections 7, 26, 27 and 31.
+
+**Deviations.** Existing D-04, D-07, D-10, D-27 and D-33.
+
+**Crates / packages modified.** `ocelli-compute` and `ocelli-folder-viewer`.
+
+**Tests added.** Typed routes for tiers B and C, Tier A without compute and
+Tier A with compute. A physical downlevel context refuses every compute
+constructor. The release DICOMweb canvas tests all four impulse responses,
+strength and Off. The release histogram tests GPU, Tier B fallback and
+Tier C with the same expected values.
+
+**Fixture provenance.** The region fixture uses an acquired grid from
+PS3.3 C.7.6.2.1.1 and compares connected synthetic islands. The filter
+fixture uses the modality and LINEAR display mapping from PS3.3 C.11.
+The filter coefficients, neighbourhood edges and strength blend are
+viewer policy.
+
+**Verification.** A mutation that tests only the adapter compute bit
+failed the Tier B dispatch fixture. The restored fixture passed. The
+equipped release viewer exercised the local and remote filters, local
+region growth and undo, and CPU histogram and ROI fallbacks. Feature
+profile and corpus passed before completion.
+
+**Tier coverage.** Physical Metal covered Tier A kernels. The Mac's
+release Chromium displayed the Tier B WebGL2 Fusion result and CPU
+stack fallback workflows. The native statistics providers reported
+CPU for B and C and GPU for the supported Tier A fixture. GPU rendering
+evidence and compute fallback evidence are separate observations.
+
+**LLD updated.** Tier resolution, feature availability and index.
+
+**User-facing documentation.** README, Use and More describe the
+operations with CPU fallbacks and their presentation scope.

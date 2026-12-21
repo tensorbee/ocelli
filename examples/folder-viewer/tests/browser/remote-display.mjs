@@ -22,6 +22,7 @@ const SERIES = "2.25.202002";
 const A = "2.25.202003";
 const B = "2.25.202004";
 const C = "2.25.202005";
+const FILTER_IMPULSE = "2.25.131001";
 const D = "2.25.202006";
 const E = "2.25.202007";
 const WF = "2.25.202008";
@@ -428,7 +429,7 @@ function colourImage(uid) {
 // Enhanced CT per-frame transformations, PS3.3 C.7.6.16.2.9/.10.
 // Both stored frames are identical. Only the resolved frame facts can
 // distinguish the images. Top-level rescale 3/0 is a deliberate wrong fallback.
-function enhancedImage(uid = C, aspect = false) {
+function enhancedImage(uid = C, aspect = false, impulse = false) {
   const sop = "1.2.840.10008.5.1.4.1.1.2.1";
   const meta = Buffer.concat([
     longEl(2, 1, "OB", Buffer.from([0, 1])),
@@ -458,7 +459,11 @@ function enhancedImage(uid = C, aspect = false) {
     ])))
   ]));
   const pixels = Buffer.alloc(2 * 64 * 64 * 2);
-  for (let offset = 0; offset < pixels.length; offset += 2) pixels.writeUInt16LE(1000, offset);
+  for (let offset = 0; offset < pixels.length; offset += 2) {
+    // PS3.3 C.11.1 and C.11.2.1.2 at the first frame's slope/intercept
+    // and LINEAR window give display 0 for stored 864, and 160 for 1114.
+    pixels.writeUInt16LE(impulse ? (offset / 2 === 32 * 64 + 32 ? 1114 : 864) : 1000, offset);
+  }
   return Buffer.concat([
     Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
     shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
@@ -704,6 +709,51 @@ async function handbackWaveformPixels(page, uid, start, bands) {
   try { return await observed.jsonValue(); } finally { await observed.dispose(); }
 }
 
+async function fallbackImpulse(page) {
+  await page.click("#remote-local");
+  await state(page, IDLE);
+  await page.locator("#remote-list button", { hasText: FILTER_IMPULSE }).click();
+  await state(page, FETCHED);
+  await page.click("#remote-display");
+  await state(page, SHOWN);
+  await page.waitForFunction(uid => remoteOwner?.identity.instanceUid === uid &&
+    remoteOwner.publishedFrame === 0 && remoteOwner.paintedFilter === 0, FILTER_IMPULSE);
+  const read = async (code) => {
+    await page.waitForFunction(code => remoteOwner?.publishedFrame === 0 && remoteOwner.paintedFilter === code, code);
+    return page.evaluate(() => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      if (!canvas?.checkVisibility()) throw new Error("the remote fallback canvas is hidden");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const ctx = copy.getContext("2d");
+      ctx.drawImage(canvas, 0, 0);
+      const scale = Math.min(copy.width, copy.height) / 64;
+      const left = (copy.width - 64 * scale) / 2;
+      const top = (copy.height - 64 * scale) / 2;
+      return [32.5, 33.5].map(x => [...ctx.getImageData(
+        Math.floor(left + x * scale), Math.floor(top + 32.5 * scale), 1, 1,
+      ).data]);
+    });
+  };
+  const grey = row => row.map(v => [v, v, v, 255]);
+  assert.deepEqual(await read(0), grey([160, 0]));
+  // Centre and right neighbour. Median removes the impulse, Gaussian
+  // contributes 4/16 and 2/16; the unsharp and Sobel controls distinguish
+  // clipping and signed neighbour handling. Strength blends the old view.
+  for (const [kind, full, half] of [
+    [1, [0, 0], [80, 0]], [2, [40, 20], [100, 10]],
+    [3, [255, 0], [208, 0]], [4, [0, 80], [80, 40]],
+  ]) {
+    await chooseFilterControl(page, "image-filter", kind);
+    assert.deepEqual(await read(kind * 256 + 100), grey(full));
+    await chooseFilterControl(page, "filter-strength", 50);
+    assert.deepEqual(await read(kind * 256 + 50), grey(half));
+    await chooseFilterControl(page, "image-filter", 0);
+    assert.deepEqual(await read(0), grey([160, 0]));
+  }
+}
+
 async function remoteWindowFrames(multiframeContext, origin, receipt, filterBinary) {
   await multiframeContext.addInitScript(() => {
     window.__f202DecodeFrames = [];
@@ -758,6 +808,7 @@ async function remoteWindowFrames(multiframeContext, origin, receipt, filterBina
     await chooseFilterControl(multi, "image-filter", 0);
     await capture(0, 0);
     assert.deepEqual(await multi.evaluate(() => window.__f202DecodeFrames), [0,1]);
+    await fallbackImpulse(multi);
     await multi.click("#remote-local");
     await state(multi, IDLE);
     await multi.waitForFunction(() => activeViewport().grey?.filterCode === 612 && !activeViewport().mainBusy);
@@ -820,7 +871,7 @@ async function main() {
   // answers both relay origins.
   const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
   const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
-    instances: [{ uid: A, part10: image(A, true) }, { uid: B, part10: image(B, false) }, { uid: C, part10: enhancedImage() }, { uid: D, part10: enhancedImage(D, true) }, { uid: E, part10: colourImage(E) }, { uid: WF, part10: waveformImage(WF) },
+    instances: [{ uid: A, part10: image(A, true) }, { uid: B, part10: image(B, false) }, { uid: C, part10: enhancedImage() }, { uid: D, part10: enhancedImage(D, true) }, { uid: FILTER_IMPULSE, part10: enhancedImage(FILTER_IMPULSE, false, true) }, { uid: E, part10: colourImage(E) }, { uid: WF, part10: waveformImage(WF) },
       { uid: AUTOWIN, part10: autoWindowInstance(AUTOWIN) }, { uid: MULTIVAL, part10: multiValuedWindowInstance(MULTIVAL) },
       { uid: LEXACT, part10: linearExactInstance(LEXACT) }, { uid: SIGMOID, part10: sigmoidInstance(SIGMOID) },
       { uid: MONO1, part10: windowedMonoInstance(MONO1, "MONOCHROME1") }, { uid: PALETTE, part10: paletteInstance(PALETTE) },

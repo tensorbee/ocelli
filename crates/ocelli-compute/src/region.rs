@@ -1,6 +1,6 @@
 //! Threshold-connected segmentation. The caller chooses an aligned grid,
 //! supplies modality samples and owns the label transaction.
-use crate::{ComputeCtx, ComputeError, Kernel, dispatch_route};
+use crate::{ComputeCtx, ComputeError, Kernel, KernelFamily};
 use ocelli_render::{Caps, DeviceState, GpuContext, Tier};
 
 /// A row-major voxel grid and a zero-based (column, row, plane) seed.
@@ -160,7 +160,7 @@ impl<'gpu> RegionGrow<'gpu> {
     /// # Errors
     /// Returns the tier or device refusal from the shared context.
     pub fn new(gpu: &'gpu GpuContext) -> Result<Self, GrowError> {
-        dispatch_route(gpu.caps(), Tier::A, false)?;
+        KernelFamily::RegionGrow.require_gpu(gpu.caps())?;
         if gpu.state() != DeviceState::Live {
             return Err(ComputeError::DeviceLost.into());
         }

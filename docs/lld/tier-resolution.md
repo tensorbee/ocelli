@@ -1,7 +1,7 @@
 # Tier resolution
 
-**F-IDs that contributed:** F-004, F-037, F-039, F-042, F-050, F-X001, F-X002, F-X016, F-110, F-238
-**Last updated:** 2026-11-07
+**F-IDs that contributed:** F-004, F-037, F-039, F-042, F-050, F-X001, F-X002, F-X016, F-110, F-238, F-131
+**Last updated:** 2026-12-21
 
 How a session decides whether it is tier A, tier B or tier C, and how it
 records why. This describes what the code does today.
@@ -378,6 +378,14 @@ dev-dependency table is the test suite's restore, because
 `cargo test -p ocelli-render` builds that crate without its dependents, and
 `probe::tests::a_development_build_compiles_at_least_one_backend` is the test
 that turns the removal of that restore red.
+
+The three shipped compute families are region growth, display filtering
+and modality frequencies. `KernelFamily::route` uses the resolved tier
+and the compute capability together. Tier B and C select CPU before
+building a compute pipeline. The viewer's display provider is independent
+of that compute choice. A Tier B Fusion view uses WebGL2, while native local
+statistics and stack tools can still use Rust CPU arithmetic.
+
 
 ## Filling `Caps`
 

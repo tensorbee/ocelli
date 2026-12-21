@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- The Folder viewer uses a compatible GPU for supported monochrome
+  histograms and region statistics. CPU fallback preserves the same
+  modality values and padding rules.
+
 - Choose **Denoise**, **Smooth**, **Sharpen** or **Gradient** in **Image**
   and set strength in **View**. Filters affect only the displayed pixels
   of supported local and DICOMweb monochrome stacks.

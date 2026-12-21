@@ -1,7 +1,7 @@
 # Geometry
 
-**F-IDs that contributed:** F-070, F-073, F-074, F-075, F-076, F-077, F-079, F-195, F-211, F-263
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-070, F-073, F-074, F-075, F-076, F-077, F-079, F-195, F-211, F-263, F-128
+**Last updated:** 2026-12-21
 
 Hit-testing, projection and measurement in `ocelli-geom`. The HLD names the
 crate and does not give the formulas. The rules below are the local
@@ -90,6 +90,15 @@ add a second sampler. Mean, standard deviation, SUV and the histogram are
 not these functions.
 
 ## Region statistics
+
+The Folder statistics routes use the same mono sample walk for the CPU
+and GPU providers. The walk excludes padding in stored space, applies the
+modality transform and selects the same pixel centres for either provider.
+The accelerated provider counts exact integral offsets. Native code
+folds those frequencies into the 256 bins or the population moments.
+An ROI whose SD label could change with summation order uses the raster
+order calculation.
+
 
 `roi_statistics` summarises a caller-supplied sample list. An empty list is
 `Degenerate`. The mean is the sum divided by the count. The standard
