@@ -554,7 +554,7 @@ SAM2-class prompting against GPU-resident tensors, and GSPS write with coded con
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-132 | E32.1 | S62 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w | F-125 | pending |
+| F-132 | E32.1 | S62 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w | F-125 | done |
 | F-133 | E32.2 | S63 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w | F-132 | pending |
 | F-134 | E32.3 | S64 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w | F-133 | pending |
 | F-135 | E32.4 | S66 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | F-142 | pending |

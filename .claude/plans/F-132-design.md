@@ -45,8 +45,13 @@ the worker and publish only assertions and adapter evidence.
 
 ## Scope, API and compatibility
 
-Use ORT Web `1.31.1` (MIT) with its WebGPU entry point and same-release local
-runtime assets. Keep invocation inside the private volume worker. Proposed
+Use ORT Web `1.30.0` (MIT) with its WebGPU entry point and same-release local
+Asyncify runtime assets. The initial `1.31.1` pin was replaced after a
+synthetic probe reproduced its upstream external-device tensor binding
+regression. The previous stable release completed the same probe with the
+renderer-supplied device and buffers.
+[Upstream device-ID regression](https://github.com/microsoft/onnxruntime/issues/33642)
+Keep invocation inside the private volume worker. Proposed
 entry points are a Rust wasm-only bridge to borrow the active WebGPU device
 and a prepared storage buffer from its renderer generation, and a worker-local
 `runGpuInference({ model, input, output })` receiving generation-bound leases.
@@ -148,7 +153,8 @@ Existing D-07 and D-27 apply.
 
 ## LLD impact
 
-GPU ownership, volume worker boundary and feature availability.
+`docs/lld/gpu-ownership.md`, `docs/lld/volumes.md` and
+`docs/lld/feature-availability.md`.
 
 ## User-facing documentation impact
 

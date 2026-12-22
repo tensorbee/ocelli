@@ -25,7 +25,9 @@ function assetsFor(profile) {
     ["/more", `${viewer}/src/more.html`],
     ["/use", `${viewer}/src/use.html`],
     ...["decode", "render", "volume"].map(name => [`/${name}-worker.js`, `${viewer}/src/${name}-worker.js`]),
-    ...["viewer-select", "rendered-capture"].map(name => [`/lib/${name}.js`, `${viewer}/dist/${name}.js`]),
+    ...["viewer-select", "rendered-capture", "gpu-inference"].map(name => [`/lib/${name}.js`, `${viewer}/dist/${name}.js`]),
+    ...["ort.webgpu.min.mjs", "ort-wasm-simd-threaded.asyncify.mjs", "ort-wasm-simd-threaded.asyncify.wasm", "LICENSE"]
+      .map(name => [`/lib/onnxruntime-web/${name}`, `${viewer}/dist/onnxruntime-web/${name}`]),
     ...["index", "dicomweb-viewer", "conformance", "conformance.generated", "bulk", "commands",
       "ocelli-error", "options", "generated", "document-codec", "generated/document-wasm",
     ].map(name => [`/lib/ocelli-core/${name}.js`, `packages/core/dist/${name}.js`]),

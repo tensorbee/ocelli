@@ -477,7 +477,7 @@
       "kind": "foundation",
       "reason": "model execution and GPU tensor interoperability ahead of prompted segmentation controls",
       "authority": "S62 approved design",
-      "locator": ".claude/plans/F-132-design.md"
+      "locator": "docs/sprints/BACKLOG.md"
     },
     {
       "fid": "F-139",

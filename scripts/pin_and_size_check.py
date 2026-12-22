@@ -1025,6 +1025,10 @@ VOLUME_EXPORTS = (
     # grid, and volume_slab_facts, the slabFacts reply's record.
     "volume_alloc",
     "volume_alloc_time",
+    # F-132 admits renderer-owned GPU tensor handles inside the worker.
+    # These functions expose no pixel readback.
+    "prepareVolumeGpuTensor",
+    "volumeGpuInferenceDevice",
     "volume_bulk_ticket",
     "volume_release_bulk",
     "volume_stage",

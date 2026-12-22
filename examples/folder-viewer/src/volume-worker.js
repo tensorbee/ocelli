@@ -710,6 +710,38 @@ function requireExport(name) {
   return guarded(name);
 }
 
+// Both calls are private to this worker. The page message dispatcher has no
+// inference request or tensor reply.
+function checkInferenceGeneration(viewport, generation) {
+  if (poisoned || cellGeneration(viewport) !== generation) throw new Error("gpu-inference-stale");
+}
+
+let inferenceProvider;
+
+export function prepareVolumeInferenceTensor(viewport, generation, shape) {
+  checkInferenceGeneration(viewport, generation);
+  if (!(shape instanceof Uint32Array)) throw new Error("gpu-inference-invalid-tensor");
+  return requireExport("prepareVolumeGpuTensor")(viewport, generation, shape);
+}
+
+export async function runVolumeGpuInference(request) {
+  const { viewport, generation, input, output, model, inputName, outputName } = request;
+  checkInferenceGeneration(viewport, generation);
+  if (!(input instanceof glue.VolumeGpuTensor) || !(output instanceof glue.VolumeGpuTensor)) {
+    throw new Error("gpu-inference-invalid-tensor");
+  }
+  const device = () => {
+    checkInferenceGeneration(viewport, generation);
+    return requireExport("volumeGpuInferenceDevice")(viewport, generation, input, output);
+  };
+  inferenceProvider ??= import("/lib/gpu-inference.js").catch(() => {
+    inferenceProvider = undefined;
+    throw new Error("gpu-inference-runtime");
+  });
+  const { runGpuInference } = await inferenceProvider;
+  return runGpuInference({ input, output, model, inputName, outputName }, device);
+}
+
 /** The volume exports the landed `writeVolumeInstance` drives, in the
  * `SessionVolumeExports` shape, each call through the trap guard. */
 function volumeExports() {

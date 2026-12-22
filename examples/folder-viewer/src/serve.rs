@@ -1263,6 +1263,34 @@ fn library_reply_through(
             "library",
             "rendered capture is not built. Run npm run build -w @ocelli/folder-viewer in the repository",
         ),
+        "/lib/gpu-inference.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/gpu-inference.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "GPU inference is not built. Run npm run build -w @ocelli/folder-viewer",
+        ),
+        "/lib/onnxruntime-web/ort.webgpu.min.mjs"
+        | "/lib/onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs"
+        | "/lib/onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm"
+        | "/lib/onnxruntime-web/LICENSE" => {
+            let name = path.rsplit_once('/').map_or("", |(_, name)| name);
+            let content_type = match name {
+                "ort-wasm-simd-threaded.asyncify.wasm" => "application/wasm",
+                "LICENSE" => "text/plain; charset=utf-8",
+                _ => "text/javascript; charset=utf-8",
+            };
+            (
+                Some(LibraryPayload::File(
+                    root.join("examples/folder-viewer/dist/onnxruntime-web")
+                        .join(name),
+                )),
+                content_type,
+                "library",
+                "ONNX Runtime Web is not built. Run npm run build -w @ocelli/folder-viewer",
+            )
+        }
         // The compiled-in marks script, served from the same shared cache
         // as the `/lib/` files instead of copied per request. There is no
         // file behind the static entry, so the error code and message are

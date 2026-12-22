@@ -1561,6 +1561,15 @@ class WasmPaths(unittest.TestCase):
                 self.assertEqual(self.check_volume_bindings(),
                                  [f"volume bindings do not export {missing}"])
 
+    def test_volume_bindings_require_both_gpu_tensor_exports(self):
+        for missing in ("prepareVolumeGpuTensor", "volumeGpuInferenceDevice"):
+            with self.subTest(missing=missing):
+                names = [name for name in pin_and_size_check.VOLUME_EXPORTS
+                         if name != missing]
+                self.plant_volume_bindings(names)
+                self.assertEqual(self.check_volume_bindings(),
+                                 [f"volume bindings do not export {missing}"])
+
     def test_volume_bindings_require_held_segmentation_exports(self):
         for missing in (
             "volume_construct_seg_sources",

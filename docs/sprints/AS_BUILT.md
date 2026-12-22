@@ -10515,3 +10515,44 @@ have no qualified viewer case for this route.
 
 **User-facing documentation.** README, Use, More and the changelog describe
 the supported export.
+
+## F-132, GPU-resident ONNX inference, completed 2026-12-22
+
+**What was built.** The private volume worker binds ONNX Runtime Web to
+the active renderer's WebGPU device. Rust retains input and output
+storage buffers and validates their layout, viewport generation and
+device identity. The worker binds the preallocated GPU tensors, serializes
+access to the runtime and rejects duplicate destinations and stale results.
+The viewer serves the pinned runtime and its matching Asyncify module on
+its own origin.
+
+**HLD sections implemented.** Sections 31 and 32.
+
+**Deviations.** Existing D-07 and D-27.
+
+**Crates / packages modified.** `ocelli-wasm` and the Folder viewer.
+
+**Tests added.** Checked tensor extents, a Chrome volume-worker proof on all
+three tiers, a stale cell generation, a recovered physical WebGPU device,
+a duplicate destination, wrong shape and foreign buffer refusals, and an
+observer negative control for unexpected worker messages.
+
+**Fixture provenance.** A synthetic ONNX IR 8, opset 13 Transpose and Add
+graph with two literal input and expected score vectors. The scores are
+derived by hand from the two-dimensional transpose and six constant biases.
+
+**Verification.** The Rust extent fixture and 87 existing volume-worker
+tests passed. Chrome 159.0.8154.113 observed six model dispatches and zero
+new inference devices during the initial Tier A proof. The same provider
+rejected old leases after renderer recovery and ran on the new physical
+device. WebGL2 and CPU refused before loading ONNX Runtime Web. The final
+independent review found zero defects, smells and nitpicks.
+
+**Tier coverage.** Tier A binds resident tensors on the renderer's device.
+Tiers B and C report inference unavailable.
+
+**LLD updated.** GPU ownership, volumes, feature availability and index.
+
+**User-facing documentation.** README describes the worker capability
+and its tier limits. The Images controls for prompted segmentation
+belong to the later interaction story.

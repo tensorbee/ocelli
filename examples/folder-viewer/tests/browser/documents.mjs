@@ -956,8 +956,10 @@ async function remoteCaptureBrowser(binary, input, output, receipts) {
     try {
       await bindReceiptServer(receipts, viewer.url);
       const { chromium } = await loadPlaywright();
-      const browser = await chromium.launch();
+      const equipped = process.env.OCELLI_F262_EQUIPPED === "1";
+      const browser = await chromium.launch(equipped ? { channel: "chrome", headless: false } : {});
       try {
+        if (equipped) assert.equal(browser.version(), process.env.OCELLI_F262_CHROME_VERSION);
         const page = await browser.newPage({ viewport: { width: 860, height: 640 }, acceptDownloads: true });
         await page.addInitScript(() => {
           window.__f258CaptureReplies = [];
