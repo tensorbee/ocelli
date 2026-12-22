@@ -10469,3 +10469,11 @@ completion entry. This cross-reference records its delivery provenance.
 
 The S52 batch commit `366843265c4614c918c55541c9ad1d8d0a653e33` added the original F-316
 completion entry. This cross-reference records its delivery provenance.
+
+### F-X003, historical carry and owner
+
+The S16 carry record at tag `s16` keeps F-X003 in progress with acceptance
+open. Codex owns the remaining work per the operator assignment recorded in
+that sprint's intake. The representative GPU-less incumbent workload and
+coverage acceptance are outstanding. The three benchmark runners remain
+available for the CPU raster that already landed.
