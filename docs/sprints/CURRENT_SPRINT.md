@@ -1,44 +1,37 @@
-# Current sprint, S60
+# Current sprint, S61
 
 **Milestone**: M15, The WebGPU compute subsystem.
-**Branch**: `sprint/s60`
-**Opened**: 2026-12-21
-**Goal**: Full-resolution MPR and oblique resampling on compute.
+**Branch**: `sprint/s61`
+**Opened**: 2026-12-22
+**Goal**: Registration refinement kernels.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-129 | E31.5 | Full-resolution MPR and oblique resampling on compute | Rust | 10w | done |
+| F-130 | E31.6 | Registration refinement kernels | Rust | 10w | pending |
 
 ## What this sprint is
 
-F-129 uses GPU compute to reconstruct full-resolution planes through a
-volume, including oblique planes. Use Compare for MPR layout and
-orientation entry points. Keep controls that act on one plane with its
-viewport.
+F-130 adds compute kernels that refine an existing registration between
+volumes. If refinement gains a viewer action, place it with the
+registration comparison in Compare.
 
 ## What is carried in
 
-S59 closed at tag `s59` with F-128 and F-131 complete. Nothing was carried
-forward.
+S60 closed at tag `s60` with F-129 complete. Nothing was carried forward.
 
 ## Dependency order
 
-F-129 depends on F-125, which is complete.
+F-130 depends on F-127, which is complete.
 
 ## The defect class this sprint is exposed to
 
-A row and column spacing swap or a half-voxel offset can make a plane
-look plausible while shifting the anatomy. An oblique plane can also
-sample the wrong source slice at a volume edge or lose resolution by
-using canvas dimensions as its source sampling grid. A late result from
-a previous plane orientation can overwrite the current view.
+Swapping the fixed and moving volumes can reverse the correction.
+Mixing voxel indices with patient-space distances can shift the result
+on anisotropic volumes even when a unit-spacing fixture looks correct.
 
 ## What done means
 
-Verify full-resolution and oblique sampling against hand-calculated
-voxels in anisotropic and non-square synthetic volumes. Include a
-source larger than the destination, an oblique boundary, an orientation
-change and a late result. Exercise layout and orientation through the
-release viewer on the equipped Mac, check the declared behavior on
-each tier, and update the capability matrix and browser workflow
-coverage.
+Verify refinement on synthetic inputs with a known nonzero displacement.
+Use asymmetric geometry and anisotropic spacing to distinguish a
+correct update from a reversed or mis-scaled update. Verify WebGPU
+execution and the declared behavior on WebGL2 and CPU.
