@@ -179,13 +179,11 @@ impl Volume {
             return Err(VolumeError::ObliquePlane);
         };
         let mut samples = Vec::with_capacity(count);
-        let volume_origin = DVec3::new(self.origin.x, self.origin.y, self.origin.z);
         let mut row = 0_u32;
         while row < plane.rows {
             let mut column = 0_u32;
             while column < plane.columns {
-                let patient = patient_point(&plane, column, row);
-                let [i, j, k] = oblique_index(self, patient - volume_origin);
+                let [i, j, k] = self.oblique_voxel(&plane, column, row);
                 let sample = if nearest {
                     self.sample_nearest(i, j, k)
                 } else {
@@ -227,9 +225,9 @@ impl Volume {
         }
     }
 
-    /// Level-0 trilinear sample. The slab walker calls this. It does not
-    /// grow a second kernel.
-    pub(crate) fn sample_at(&self, x: f64, y: f64, z: f64) -> PlaneSample {
+    /// Read one level-0 trilinear sample at a continuous voxel index.
+    /// A missing corner affects the result only if it has nonzero weight.
+    pub fn sample_at(&self, x: f64, y: f64, z: f64) -> PlaneSample {
         let Some(x0) = u32_from_nonneg_floor(x) else {
             return PlaneSample::Absent;
         };
@@ -411,75 +409,114 @@ pub fn acquired_plane_at(volume: &Volume, index: f64) -> Result<NamedPlane, Volu
 }
 
 fn named_plane_at(volume: &Volume, name: PlaneName, index: f64) -> Result<NamedPlane, VolumeError> {
-    let axes = named_axes(volume, name);
-    let plane = match axes.still {
-        0 => OrthoPlane::Sagittal { column: index },
-        1 => OrthoPlane::Coronal { row: index },
-        _ => OrthoPlane::Axial { slice: index },
-    };
-    let resliced = volume.reslice(plane)?;
-    // The volume axis the reslice image steps along its x direction, per
-    // `voxel_of`. The y axis is the other stepped axis.
-    let image_x_axis = match axes.still {
-        0 => 1_usize,
-        1 => 0_usize,
-        _ => 0_usize,
-    };
-    let width = axes.width;
-    let height = axes.height;
-    let image_width = usize::try_from(resliced.width).unwrap_or(0);
-    let width_usize = usize::try_from(width).unwrap_or(0);
-    let height_usize = usize::try_from(height).unwrap_or(0);
-    let mut samples = Vec::with_capacity(width_usize.saturating_mul(height_usize));
-    let mut row_pixel = 0_u32;
-    while row_pixel < height {
-        let mut column_pixel = 0_u32;
-        while column_pixel < width {
-            let along_row = if axes.flip_along_row {
-                width - 1 - column_pixel
-            } else {
-                column_pixel
-            };
-            let along_column = if axes.flip_along_column {
-                height - 1 - row_pixel
-            } else {
-                row_pixel
-            };
-            // The display axes are the two stepped axes, transposed when the
-            // display row runs along the image's y axis instead of its x.
-            let (image_x, image_y) = if axes.row_axis == image_x_axis {
-                (along_row, along_column)
-            } else {
-                (along_column, along_row)
-            };
-            let index = usize::try_from(image_y)
-                .unwrap_or(0)
-                .saturating_mul(image_width)
-                .saturating_add(usize::try_from(image_x).unwrap_or(0));
-            samples.push(
-                resliced
-                    .samples
-                    .get(index)
-                    .copied()
-                    .unwrap_or(PlaneSample::Absent),
-            );
-            column_pixel = column_pixel.saturating_add(1);
+    let grid = named_grid(volume, name, index)?;
+    let geometry = grid.geometry;
+    let mut samples = Vec::new();
+    for row in 0..geometry.rows {
+        for column in 0..geometry.columns {
+            let [i, j, k] = grid.index_at(column, row);
+            samples.push(volume.sample_at(i, j, k));
         }
-        row_pixel = row_pixel.saturating_add(1);
     }
-    let origin_index = named_origin_index(&axes, index)?;
     Ok(NamedPlane {
         image: OrthoImage {
-            width,
-            height,
-            column_mm: axes.column_mm,
-            row_mm: axes.row_mm,
+            width: geometry.columns,
+            height: geometry.rows,
+            column_mm: geometry.column_mm,
+            row_mm: geometry.row_mm,
             samples,
         },
-        origin: volume.voxel_world(origin_index),
+        origin: geometry.origin,
+        row: geometry.row,
+        column: geometry.column,
+    })
+}
+
+/// Patient geometry and its affine map into the level-0 voxel lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct ResliceGrid {
+    /// Output pixel centres and spacing in patient coordinates.
+    pub geometry: ObliquePlane,
+    /// Continuous index at the first pixel centre.
+    pub first: [f64; 3],
+    /// Index step for one output column.
+    pub across: [f64; 3],
+    /// Index step for one output row.
+    pub down: [f64; 3],
+}
+
+impl ResliceGrid {
+    /// Resolve the index of an output pixel in an axis-aligned grid.
+    pub fn index_at(&self, column: u32, row: u32) -> [f64; 3] {
+        (DVec3::from_array(self.first)
+            + f64::from(column) * DVec3::from_array(self.across)
+            + f64::from(row) * DVec3::from_array(self.down))
+        .to_array()
+    }
+}
+
+/// Resolve the named-plane geometry without reading any samples.
+///
+/// # Errors
+///
+/// Returns the same fixed-axis or extent refusal as [`named_plane`].
+pub fn named_grid(
+    volume: &Volume,
+    name: PlaneName,
+    index: f64,
+) -> Result<ResliceGrid, VolumeError> {
+    let axes = named_axes(volume, name);
+    named_index_in_range_at(volume, axes.still, index)?;
+    let first = named_origin_index(&axes, index)?;
+    let geometry = ObliquePlane {
+        origin: volume.voxel_world(first),
         row: axes.row_direction,
         column: axes.column_direction,
+        columns: axes.width,
+        rows: axes.height,
+        column_mm: axes.column_mm,
+        row_mm: axes.row_mm,
+    };
+    let mut across = [0.0; 3];
+    let mut down = [0.0; 3];
+    *across
+        .get_mut(axes.row_axis)
+        .ok_or(VolumeError::ObliquePlane)? = if axes.flip_along_row { -1.0 } else { 1.0 };
+    *down
+        .get_mut(axes.column_axis)
+        .ok_or(VolumeError::ObliquePlane)? = if axes.flip_along_column { -1.0 } else { 1.0 };
+    Ok(ResliceGrid {
+        geometry,
+        first,
+        across,
+        down,
     })
+}
+
+impl Volume {
+    /// Resolve an arbitrary plane into the level-0 index basis without
+    /// resampling it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VolumeError::ObliquePlane`] for an unusable plane or volume.
+    pub fn oblique_grid(&self, geometry: ObliquePlane) -> Result<ResliceGrid, VolumeError> {
+        oblique_pixel_count(self, &geometry).ok_or(VolumeError::ObliquePlane)?;
+        let origin = DVec3::new(self.origin.x, self.origin.y, self.origin.z);
+        Ok(ResliceGrid {
+            geometry,
+            first: oblique_index(self, patient_point(&geometry, 0, 0) - origin),
+            across: oblique_index(self, geometry.row * geometry.column_mm),
+            down: oblique_index(self, geometry.column * geometry.row_mm),
+        })
+    }
+
+    /// Continuous voxel index with the same patient-space operations as the
+    /// CPU reslice. Used to classify output edges before narrowing the grid.
+    pub fn oblique_voxel(&self, geometry: &ObliquePlane, column: u32, row: u32) -> [f64; 3] {
+        let origin = DVec3::new(self.origin.x, self.origin.y, self.origin.z);
+        oblique_index(self, patient_point(geometry, column, row) - origin)
+    }
 }
 
 /// The resolved axes of one named plane, the resolution `named_plane`
@@ -622,7 +659,10 @@ pub(crate) fn named_index_in_range(
     still: usize,
     index: u32,
 ) -> Result<(), VolumeError> {
-    let value = f64_from_u32(index);
+    named_index_in_range_at(volume, still, f64_from_u32(index))
+}
+
+fn named_index_in_range_at(volume: &Volume, still: usize, value: f64) -> Result<(), VolumeError> {
     match still {
         0 => volume.in_range(value, volume.dims[0], 0),
         1 => volume.in_range(value, volume.dims[1], 1),
@@ -1102,6 +1142,68 @@ mod tests {
     use crate::{Level, SlicePresence, Volume, VoxelKind, VoxelStore};
     use glam::{DMat3, DVec3};
     use ocelli_core::{Pt, World};
+
+    #[test]
+    fn oblique_grid_samples_an_anisotropic_volume_at_pixel_centres()
+    -> Result<(), crate::VolumeError> {
+        let mut volume = Volume {
+            dims: [4, 3, 2],
+            spacing: [0.5, 2.0, 4.0],
+            origin: Pt::<World>::new(10.0, 20.0, 30.0),
+            direction: DMat3::IDENTITY,
+            voxel: VoxelKind::U8,
+            data: VoxelStore::new([4, 3, 2], VoxelKind::U8),
+            levels: vec![Level {
+                dims: [4, 3, 2],
+                spacing: [0.5, 2.0, 4.0],
+                offset: 0,
+            }],
+            present: SlicePresence::new(2),
+            order: Vec::new(),
+        };
+        // PS3.3 C.7.6.2.1.1. Steps in voxel units are (0.5, 0, 0.25)
+        // and (0, 1, 0). The source is 12i + 28j + 64k.
+        let step = DVec3::new(0.25, 0.0, 1.0);
+        let plane = ObliquePlane {
+            origin: volume.origin,
+            row: step.normalize(),
+            column: DVec3::Y,
+            columns: 4,
+            rows: 3,
+            column_mm: step.length(),
+            row_mm: 2.0,
+        };
+        volume.place(0, &[0, 12, 24, 36, 28, 40, 52, 64, 56, 68, 80, 92])?;
+        let partial = volume.reslice_oblique(plane)?;
+        assert_eq!(
+            partial.samples,
+            [
+                PlaneSample::Present(0.0),
+                PlaneSample::Absent,
+                PlaneSample::Absent,
+                PlaneSample::Absent,
+                PlaneSample::Present(28.0),
+                PlaneSample::Absent,
+                PlaneSample::Absent,
+                PlaneSample::Absent,
+                PlaneSample::Present(56.0),
+                PlaneSample::Absent,
+                PlaneSample::Absent,
+                PlaneSample::Absent,
+            ]
+        );
+
+        volume.place(1, &[64, 76, 88, 100, 92, 104, 116, 128, 120, 132, 144, 156])?;
+        let complete = volume.reslice_oblique(plane)?;
+        assert_eq!(
+            complete.samples,
+            [
+                0.0, 22.0, 44.0, 66.0, 28.0, 50.0, 72.0, 94.0, 56.0, 78.0, 100.0, 122.0
+            ]
+            .map(PlaneSample::Present)
+        );
+        Ok(())
+    }
 
     #[test]
     fn pixel_world_is_the_plane_equation_the_readout_probes() {

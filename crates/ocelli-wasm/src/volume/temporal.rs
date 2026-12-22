@@ -343,14 +343,12 @@ impl VolumeWorker {
         }
     }
 
-    pub(super) fn release_temporal_bricks(&self, _member: &Residency, _viewport: u32) {
+    pub(super) fn release_atlas_bricks(&self, _member: &Residency, _viewport: u32) {
         #[cfg(target_arch = "wasm32")]
-        if _member.times > 1 {
-            let _ = crate::canvas::with_volume_graph(_viewport, |graph, _ctx, _adapter, _row| {
-                graph.release_unused_volume_time_bricks(_member.brick_volume(), _member.time);
-                Ok(())
-            });
-        }
+        let _ = crate::canvas::with_volume_graph(_viewport, |graph, _ctx, _adapter, _row| {
+            graph.release_unused_volume_time_bricks(_member.brick_volume(), _member.time);
+            Ok(())
+        });
     }
 
     pub(super) fn trim_temporal_cache(&mut self, series: u32, count: usize, viewport: u32) {
@@ -381,7 +379,7 @@ impl VolumeWorker {
             .map(|(index, _)| index);
         let Some(index) = victim else { return false };
         let removed = self.residencies.remove(index);
-        self.release_temporal_bricks(&removed, viewport);
+        self.release_atlas_bricks(&removed, viewport);
         self.push_evicted(removed.id);
         true
     }

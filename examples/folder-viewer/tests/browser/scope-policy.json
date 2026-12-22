@@ -460,6 +460,16 @@
         "filter-local",
         "filter-dicomweb"
       ]
+    },
+    {
+      "fid": "F-129",
+      "sprint": "S60",
+      "kind": "workflow",
+      "leaves": [
+        "mpr-dicomweb",
+        "mpr-local",
+        "mpr-preset"
+      ]
     }
   ]
 }

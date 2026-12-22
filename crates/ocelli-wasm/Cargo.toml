@@ -192,6 +192,7 @@ volume-worker = [
   "web-sys/WebGl2RenderingContext",
   "web-sys/WebGlSync",
   "dep:ocelli-volume",
+  "dep:ocelli-compute",
   "dep:ocelli-seg",
   "dep:ocelli-dicom",
   "dep:ocelli-pixel",
@@ -289,6 +290,8 @@ ocelli-geom = { path = "../ocelli-geom", optional = true }
 # the volume route adds is only this direct edge from `ocelli-wasm`,
 # which `scripts/decode_graph_check.py` asserts with a depth-1 walk.
 ocelli-volume = { path = "../ocelli-volume", optional = true }
+# F-129. Only the volume worker runs the level-0 GPU reslice.
+ocelli-compute = { path = "../ocelli-compute", optional = true }
 # F-039. The first edge from this crate to the renderer. F-110 makes the edge
 # optional. The default build still takes it. `decode-worker` does not.
 ocelli-render = { path = "../ocelli-render", optional = true }

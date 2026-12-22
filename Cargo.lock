@@ -1441,6 +1441,7 @@ dependencies = [
  "js-sys",
  "ocelli-cache",
  "ocelli-codec",
+ "ocelli-compute",
  "ocelli-core",
  "ocelli-dicom",
  "ocelli-geom",

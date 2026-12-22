@@ -52,12 +52,12 @@ DECODE_FEATURES = {
 # F-203. The volume worker is the render surface beside the decoder, so it
 # implies `render-worker` and names the decode route's exact codec and
 # parser edges plus volume assembly and F-251's categorical labelmap
-# provider. Both workspace providers already ride the render graph.
-# The exact feature set still names the direct worker edges.
+# provider. F-129 also admits the volume worker's direct compute edge.
+# The exact feature set names the direct worker edges.
 VOLUME_FEATURES = {
     "render-worker", "dep:ocelli-volume", "dep:ocelli-seg", "dep:ocelli-dicom",
     "dep:ocelli-codec", "dep:ocelli-pixel", "ocelli-codec/image",
-    "web-sys/WebGl2RenderingContext", "web-sys/WebGlSync",
+    "dep:ocelli-compute", "web-sys/WebGl2RenderingContext", "web-sys/WebGlSync",
 }
 # F-203. The volume graph is the render graph plus the decode route's
 # pinned packages. `DECODE_ALLOWED` bounds the decode half and the render
@@ -67,7 +67,7 @@ VOLUME_FEATURES = {
 # subtraction cannot see the route's edge at all: what the volume-worker
 # feature adds is the direct edge from `ocelli-wasm`, which the depth-1
 # walk beside the graph check asserts.
-VOLUME_ALLOWED = {"ocelli-volume", "ocelli-seg"}
+VOLUME_ALLOWED = {"ocelli-volume", "ocelli-seg", "ocelli-compute"}
 # F-259. The lazy module graphs resolve this parser and boundary set.
 # F-330 adds the document worker, which is the parser plus the JSON and
 # content-tree types and nothing else. Its exact feature set is checked
@@ -209,9 +209,9 @@ def check_features(manifest: dict) -> list[str]:
         problems.append("volume-worker is not a feature")
     elif set(features["volume-worker"] or []) != VOLUME_FEATURES:
         problems.append(
-            "volume-worker must enable exactly the F-203 and F-251 edges "
+            "volume-worker must enable exactly the reviewed volume worker edges "
             "render-worker, ocelli-volume, ocelli-seg, ocelli-dicom, ocelli-codec, "
-            "ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
+            "ocelli-compute, ocelli-pixel, ocelli-codec/image, web-sys/WebGl2RenderingContext "
             "and web-sys/WebGlSync, and nothing else")
     render = features.get("render-worker")
     if not isinstance(render, list):
@@ -581,10 +581,13 @@ def classify_volume_graph(volume_code: int, volume: str,
         return problems
     if direct_code != 0:
         problems.append("the volume build's direct walk did not resolve")
-    elif "ocelli-volume v" not in direct:
-        problems.append(
-            "the volume build does not name ocelli-volume as a direct "
-            "dependency")
+    else:
+        if "ocelli-volume v" not in direct:
+            problems.append(
+                "the volume build does not name ocelli-volume as a direct "
+                "dependency")
+        if "ocelli-compute v" not in direct:
+            problems.append("the volume build does not directly link its reslice compute provider")
     if "wgpu v" not in volume:
         problems.append("the volume graph does not link wgpu")
     if "ocelli-dicom v" not in volume:

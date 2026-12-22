@@ -1,6 +1,6 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129
 **Last updated:** 2026-12-21
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
@@ -276,6 +276,16 @@ Tier B and C bypass compute construction. On Apple the private Folder
 build enables the renderer's Metal feature, and the shipped native
 archive continues to build under D-33.
 
+
+The volume worker prepares `ResliceKernel` on the renderer device.
+Level-0 bricks are pinned during preparation and submission. Power-of-two
+scratch classes have a total 32 MiB ceiling. The shader records its
+sample and mask copies to the stack textures before the render passes.
+The graph submits both command buffers in one call and submits the
+compute buffer only if the addressed viewport draws. Later writes to
+scratch use the same queue, after earlier consumers. Texture bindings and
+the plane stamp are restored when the candidate cannot present. Device
+replacement releases the cached compute resources.
 
 ## The device lifecycle
 

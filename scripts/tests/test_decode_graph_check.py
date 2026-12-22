@@ -228,7 +228,7 @@ class ForeignWorkerNameRefusals(unittest.TestCase):
 class VolumeGraph(unittest.TestCase):
     """F-203's volume graph check, in the classify_video_graph pattern:
     the volume build resolves, links the renderer, the parser and the
-    volume crate, and names nothing outside the reviewed route. Slice C1
+    volume and compute crates, and names only the reviewed route. Slice C1
     review pass 1, S2: because `ocelli-volume` is already in the render
     graph through `ocelli-render` and `ocelli-viewport`, the package-set
     subtraction cannot see the route's edge, so the checker also takes a
@@ -245,10 +245,10 @@ class VolumeGraph(unittest.TestCase):
 
     def direct(self) -> str:
         """The depth-1 walk of the volume build: the root and its own
-        dependency list, with the volume crate among them."""
+        dependency list, including volume assembly and F-129's reslice provider."""
         return self.tree(["ocelli-wasm", "wgpu", "ocelli-cache",
                           "ocelli-core", "ocelli-render", "ocelli-viewport",
-                          "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                          "ocelli-volume", "ocelli-compute", "ocelli-dicom", "ocelli-codec",
                           "ocelli-pixel", "wasm-bindgen", "web-sys"])
 
     def classify(self, volume: str, render: str | None = None,
@@ -261,13 +261,19 @@ class VolumeGraph(unittest.TestCase):
 
     def test_the_clean_volume_graph_is_accepted(self):
         # The render set plus the decode route's pinned packages plus the
-        # volume crate itself, and nothing else, with the volume crate a
-        # direct dependency of the root.
+        # direct volume and reslice providers.
         volume = self.tree(["ocelli-wasm", "wgpu", "naga", "ocelli-render",
                             "ocelli-viewport", "ocelli-cache", "ocelli-core",
-                            "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                            "ocelli-volume", "ocelli-compute", "ocelli-dicom", "ocelli-codec",
                             "ocelli-pixel", "dicom-core", "jpeg-decoder"])
         self.assertEqual(self.classify(volume), [])
+
+    def test_an_indirect_reslice_provider_is_refused(self):
+        volume = self.direct() + self.tree(["naga", "dicom-core", "jpeg-decoder"])
+        direct = self.direct().replace("ocelli-compute v0.1.0\n", "")
+        self.assertEqual(
+            self.classify(volume, direct=direct),
+            ["the volume build does not directly link its reslice compute provider"])
 
     def test_an_unresolved_volume_graph_is_refused(self):
         problems = d.classify_volume_graph(1, "", 0, self.render(), 0, "")

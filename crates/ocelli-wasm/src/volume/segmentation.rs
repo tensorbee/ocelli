@@ -1107,9 +1107,25 @@ impl VolumeWorker {
             space
                 .take(replacement.retained_bytes())
                 .map_err(volume_refusal)?;
-            reserve_gpu_image(&mut space, cell.cpu.is_none(), &plane.image)?;
+            let sampled = if plane.gpu_resliced {
+                let pixels = usize::try_from(plane.image.width)
+                    .ok()
+                    .zip(usize::try_from(plane.image.height).ok())
+                    .and_then(|(width, height)| width.checked_mul(height))
+                    .ok_or(VolumeRefusal::SegBudget)?;
+                space
+                    .items::<ocelli_volume::PlaneSample>(pixels)
+                    .map_err(volume_refusal)?;
+                let request = cell.request.ok_or(VolumeRefusal::SegMode)?;
+                let (_, image, _) = super::resolve_plane(&residency.volume, cell.base, request)?;
+                Some(image)
+            } else {
+                None
+            };
+            let image = sampled.as_ref().unwrap_or(&plane.image);
+            reserve_gpu_image(&mut space, cell.cpu.is_none(), image)?;
             let overlay = replacement
-                .overlay_for(residency, &plane.geometry, &plane.image, space.0)
+                .overlay_for(residency, &plane.geometry, image, space.0)
                 .map_err(volume_refusal)?;
             (Some(replacement), Some(overlay))
         } else {

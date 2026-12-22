@@ -6257,6 +6257,165 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Draw a level-0 plane computed on this device. The producer records
+    /// sample and presence copies but leaves submission to the graph.
+    ///
+    /// Returns `None` when the producer or stored format cannot serve this
+    /// plane. An unpresented candidate leaves the last upload and camera in
+    /// place, including when other viewports draw in the same tick.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an invalid viewport, extent or camera.
+    pub fn draw_resliced_ortho(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        extent: [u32; 2],
+        view: ([f32; 16], f64),
+        stamp: PlaneStamp,
+        produce: impl FnOnce(
+            &Self,
+            &wgpu::Texture,
+            &wgpu::Texture,
+            [f32; 2],
+        ) -> Option<wgpu::CommandBuffer>,
+    ) -> Result<Option<FrameOutcome>, GraphError> {
+        let state = self.slot_state(id)?;
+        if self.tier != Tier::A
+            || !matches!(state.pass, Pass::Stack(_))
+            || state.route != StoredRoute::PreApplied
+            || state.interpolation != Interpolation::Nearest
+            || state.stored_format != Some(wgpu::TextureFormat::R32Float)
+        {
+            return Ok(None);
+        }
+        let [width, height] = extent;
+        let Ok(upload) = Upload::from_extent(
+            width,
+            height,
+            ctx.device().limits().max_texture_dimension_2d,
+        ) else {
+            return Ok(None);
+        };
+        let index = usize::try_from(id.0).map_err(|_| GraphError::UnknownViewport)?;
+        let slot = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let format = wgpu::TextureFormat::R32Float;
+        let fitting = state.stored == Some(upload);
+        let values = if let Some(held) = slot.stored.as_ref().filter(|_| fitting) {
+            held.texture.clone()
+        } else {
+            create_stored_texture(ctx.device(), upload, format)
+        };
+        let presence = if fitting {
+            slot.mask.clone()
+        } else {
+            new_presence_mask(ctx.device(), width, height)
+        };
+        let voi = voi_of(&state.pass);
+        let Some(commands) = produce(self, &values, &presence, [voi.slope, voi.intercept]) else {
+            return Ok(None);
+        };
+        let previous = (
+            state.stored,
+            state.stored_uploaded,
+            state.orthographic,
+            state.held_plane,
+            state.content,
+            state.content_stale,
+            state.camera,
+            state.dpr,
+            state.dirty,
+        );
+        self.set_view(ctx, id, view.0, view.1)?;
+        let next_binding = if fitting {
+            None
+        } else {
+            let slot = self
+                .gpu
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or(GraphError::ViewportNotRebound)?;
+            let source = values.create_view(&wgpu::TextureViewDescriptor::default());
+            let mask = presence.create_view(&wgpu::TextureViewDescriptor::default());
+            let colour = slot
+                .colour_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let bound = self.bind_source_group(ctx.device(), &source, &colour, &mask);
+            Some((source, mask, bound))
+        };
+        let Some(state) = self.registry.state_mut(id) else {
+            return Err(GraphError::UnknownViewport);
+        };
+        let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) else {
+            return Err(GraphError::ViewportNotRebound);
+        };
+        let previous_overlay = slot.ortho_overlay.take();
+        let all_present = slot.mask_all_present;
+        let previous_binding = next_binding.map(|(source, mask, bound)| {
+            (
+                std::mem::replace(&mut slot.source, source),
+                std::mem::replace(&mut slot.mask_view, mask),
+                std::mem::replace(&mut slot.mask, presence),
+                std::mem::replace(&mut slot.bind_source, bound),
+                slot.stored.replace(StoredTexture {
+                    texture: values,
+                    width,
+                    height,
+                    format,
+                }),
+            )
+        });
+        slot.mask_all_present = false;
+        state.stored = Some(upload);
+        state.stored_uploaded = true;
+        state.orthographic = true;
+        state.held_plane = Some(stamp);
+        state.content = ContentKind::PreApplied;
+        state.content_stale = false;
+        state.dirty.data = true;
+
+        let outcome = self.tick_with_reslice(ctx, Some((index, commands)));
+        if matches!(outcome, FrameOutcome::Submitted { .. })
+            && self.frame_passes.get(index) == Some(&true)
+        {
+            return Ok(Some(outcome));
+        }
+
+        self.set_view(ctx, id, previous.6, previous.7)?;
+        if let Some(state) = self.registry.state_mut(id) {
+            (
+                state.stored,
+                state.stored_uploaded,
+                state.orthographic,
+                state.held_plane,
+                state.content,
+                state.content_stale,
+                state.camera,
+                state.dpr,
+                state.dirty,
+            ) = previous;
+        }
+        if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
+            slot.ortho_overlay = previous_overlay;
+            slot.mask_all_present = all_present;
+            if let Some(binding) = previous_binding {
+                (
+                    slot.source,
+                    slot.mask_view,
+                    slot.mask,
+                    slot.bind_source,
+                    slot.stored,
+                ) = binding;
+            }
+        }
+        Ok(Some(outcome))
+    }
+
     /// Redraw the exact held orthographic plane and blend a prepared RGBA mask
     /// through its current fitted camera. Supplying no mask clears the layer.
     ///
@@ -7064,6 +7223,14 @@ impl RenderGraph {
     /// yield a texture keeps its dirt and is not drawn into the caller-supplied
     /// view. A viewport with no surface keeps that view.
     pub fn tick(&mut self, ctx: &GpuContext) -> FrameOutcome {
+        self.tick_with_reslice(ctx, None)
+    }
+
+    fn tick_with_reslice(
+        &mut self,
+        ctx: &GpuContext,
+        reslice: Option<(usize, wgpu::CommandBuffer)>,
+    ) -> FrameOutcome {
         if matches!(ctx.state(), crate::gpu::DeviceState::Lost(_)) {
             self.discard_frame_textures();
             return FrameOutcome::DeviceLost;
@@ -7156,7 +7323,7 @@ impl RenderGraph {
             self.mark_shared_targets();
             self.acquire_dirty_surfaces(fusion_row, fusion_copy);
         }
-        self.encode_frame(ctx, first_unavailable, shared_frame, fusion_copy)
+        self.encode_frame(ctx, first_unavailable, shared_frame, fusion_copy, reslice)
     }
 
     fn discard_frame_textures(&mut self) {
@@ -7270,6 +7437,7 @@ impl RenderGraph {
         first_unavailable: Option<ViewportId>,
         shared_frame: Option<wgpu::SurfaceTexture>,
         fusion_copy: Option<usize>,
+        reslice: Option<(usize, wgpu::CommandBuffer)>,
     ) -> FrameOutcome {
         let tier = self.tier;
         let RenderGraph {
@@ -7518,7 +7686,11 @@ impl RenderGraph {
         } else {
             0
         };
-        ctx.queue().submit(std::iter::once(encoder.finish()));
+        let prepare = reslice
+            .filter(|(index, _)| frame_passes.get(*index) == Some(&true))
+            .map(|(_, command)| command);
+        ctx.queue()
+            .submit(prepare.into_iter().chain(std::iter::once(encoder.finish())));
         if let Some(texture) = shared_frame {
             ctx.queue().present(texture);
         }
@@ -8570,7 +8742,13 @@ fn create_presence_mask(
     width: u32,
     height: u32,
 ) -> Result<wgpu::Texture, UploadError> {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = new_presence_mask(device, width, height);
+    write_presence_mask(queue, &texture, width, height, None)?;
+    Ok(texture)
+}
+
+fn new_presence_mask(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ocelli presence mask"),
         size: wgpu::Extent3d {
             width,
@@ -8583,9 +8761,7 @@ fn create_presence_mask(
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
-    write_presence_mask(queue, &texture, width, height, None)?;
-    Ok(texture)
+    })
 }
 
 /// Write the presence mask beside a stored texture, in the same upload.
