@@ -29,8 +29,13 @@ pub use frequency::{FREQUENCY_SAMPLES, FREQUENCY_VALUES, FrequencyKernel};
 pub use ocelli_render::filter::{Filter, FilterError, FilterKind};
 mod pool;
 mod region;
+mod registration;
 mod reslice;
 pub use region::{GrowError, Region, RegionGrow, classify, grow_cpu};
+pub use registration::{
+    PreparedRegistration, RegistrationError, RegistrationRefinement, RegistrationRequest,
+    RegistrationSource,
+};
 pub use reslice::{ResliceError, ResliceKernel, ReslicePlane, ResliceSource};
 
 pub use pool::{BufferPool, ComputeFrame, SizeClass};
@@ -71,6 +76,9 @@ pub enum ComputeError {
     /// The renderer reported loss of the device that owns these resources.
     #[error("the shared GPU device is lost")]
     DeviceLost,
+    /// Prepared resources belong to a different renderer device.
+    #[error("kernel resources belong to a different renderer device")]
+    DeviceMismatch,
     /// The pool declaration has an empty, duplicate or unsupported size class.
     #[error("invalid compute buffer pool configuration")]
     InvalidPool,

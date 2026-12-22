@@ -110,14 +110,17 @@ The offset is added in moving patient space, in LPS millimetres, after the seed
 map. Callers own the approximation, unit compatibility, region and step.
 
 The Rust API shape is `RegistrationRefinement::new(&GpuContext)`,
-`RegistrationRefinement::prepare(&GpuContext, RegistrationRequest<'_>)`, and
+`RegistrationRefinement::prepare(&GpuContext, RegistrationRequest<'_>)`
+(async), and
 `PreparedRegistration::encode(&mut ComputeCtx<'_>)`, with typed errors.
-`RegistrationRequest` contains fixed and moving `RegistrationSource` values,
-with x-fastest storage buffers of `f32` samples, dimensions, and typed
-index-to-patient affines. The request also holds a named fixed-to-moving
+`RegistrationRequest` borrows each `RegistrationSource`, created on a named
+renderer device before the caller fills its x-fastest `f32` storage. Each
+source owns its dimensions and affine from voxel indices to patient space.
+The explicit affine type `glam::DAffine3` bounds this API to affine maps. The request also holds a named fixed-to-moving
 patient map, a half-open fixed index box and the three positive step lengths.
 Prepared input and output bindings belong to that request. A result buffer
-contains 27 scores and validity for their common fixed sample count. An
+contains 27 scores for the common fixed sample count, with positive infinity
+marking invalid candidates. An
 explicit Rust result-selection API returns a signed correction or a named
 refusal. The caller may compose the correction or discard it. There is no
 new public JavaScript API, DICOM object import or export, cross-modality
@@ -145,7 +148,7 @@ this option.
 
 | Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
 |---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
-| Input buffers | Rust caller | Original buffer resources and renderer device | Caller submits the encoder with the intended immutable inputs | A prepared request binds the original buffer. Caller keeps its contents stable through GPU execution. |
+| Input buffers | Rust caller | Original buffer resources and renderer device | Caller submits the encoder with the intended immutable inputs | A prepared request binds the original source storage. The caller keeps its contents stable and its buffer live through GPU execution. |
 | Parameters and scores | Request preparation, outside frame encoding | Prepared request and original device | Commands execute in submission order. Only completed scores may be selected. | Encoding the same prepared request repeats the same computation. Distinct requests hold distinct buffers. |
 | Incoming affine | Rust caller | Seed captured in the request | Caller explicitly applies a returned correction | Refusal leaves the seed and viewer state intact. |
 
@@ -154,9 +157,9 @@ this option.
 | ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
 |----|-------------------------------|--------------------|------------------------------|------------------------|
 | AC1 | Seed and anisotropic, asymmetric volumes yield a unique nonzero correction in LPS mm | `registration_refines_in_moving_patient_space` reads results from physical Tier A with fixed numeric geometry, samples and expected offsets | Fixed/moving swap, backwards offset, spacing or direction error, incorrect affine composition, nearest-neighbour sampling | Feature GPU gate |
-| AC2 | Candidates use the same fixed voxel centers. A candidate missing any pair is ineligible. Equal minima preserve the seed where it is among them. | Physical fixture checks full support, truncated support and constant intensity. A separate result-selection test covers tied nonzero minima and absent seed support. | Edge clamping, smaller-overlap preference, arbitrary correction of a flat objective | Feature GPU gate and CPU tests |
+| AC2 | Candidates use the same fixed voxel centers. A candidate missing any pair is ineligible. Equal minima preserve the seed where it is among them. | Physical fixtures check full support, a point just outside the last center, constant intensity, and NaN and oversized samples. A separate result-selection test covers ties between improving offsets. | Edge clamping, smaller-overlap preference, arbitrary correction of a flat objective | Feature GPU gate and CPU tests |
 | AC3 | Tier B, Tier C and Tier A with compute disabled refuse before allocation | `registration_route_refuses_without_compute` exercises existing renderer `Caps` and the route used before device setup | Attempting WebGL2 compute or silently changing the metric on an unsupported tier | Feature CPU tests |
-| AC4 | Malformed layout or device mismatch refuses. A valid retry and two prepared requests in one submission return their own scores. | Preparation-validation tests and `registration_requests_keep_distinct_parameters` on a physical adapter | Unchecked indexing, overwriting pending request parameters or publishing stale results | Feature GPU gate |
+| AC4 | Malformed layout or device mismatch refuses. A valid retry and two prepared requests in one submission return their own scores. | `registration_requests_keep_distinct_parameters` checks invalid source dimensions, region and step, a source and encoder from a different device, and retry on a physical adapter | Unchecked indexing, overwriting pending request parameters or publishing stale results | Feature GPU gate |
 | AC5 | Same Rust API compiles in the shared wasm target | Compute crate wasm check with the WebGPU features selected by its manifest | A kernel API compiled only for native builds | Feature target check |
 
 ## Approach
@@ -167,12 +170,18 @@ bindings and score storage before dispatch. Derive the workgroup width from
 actual `Caps` and device limits. Dispatch one invocation per candidate, with an
 explicit 4,096-voxel limit on the fixed sampling box. A candidate sums squared
 residuals against trilinearly interpolated moving samples. Every candidate must
-have the same full support and finite samples with finite arithmetic. With the
+have the same full support. Check the source bits before float arithmetic and
+refuse magnitudes above `2^55`, which bounds the `f32` squared sum for up to
+4,096 samples under WGSL section 15.7.2. With the
 same sample count, total squared residual and mean squared residual give the
 same ranking. Use bounds checks before storage access and checked dimension
-products on the host. Derive the fixed-index to moving-index affine and moving
-index directions for each patient-space step in host `f64`, then validate the
-representable shader coefficients before dispatch. No renderer pixel readback
+products on the host. Compute each candidate origin and its support over the
+whole affine box in host `f64` before narrowing the admitted coordinates.
+The shader clamps rounding at the boundary only for admitted candidates.
+Use the renderer's device identity backed by its per-generation loss slot.
+Device and buffer handles can carry equal native IDs across separate wgpu
+instances, so source allocation captures the identity before publishing
+its buffer. No renderer pixel readback
 or JavaScript transfer is introduced. Native verification copies only the
 score record for inspection.
 

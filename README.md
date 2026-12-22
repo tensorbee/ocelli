@@ -227,6 +227,16 @@ Coming from cornerstone-core 2.x? The
 cornerstone-core 2.6.1 and cornerstoneWADOImageLoader 4.1.5 call to its
 Ocelli replacement and lists the behaviour that differs.
 
+## Use registration refinement from Rust
+
+`ocelli_compute::RegistrationRefinement` searches nearby translations from a
+supplied fixed-to-moving affine on a compute-capable WebGPU device. It takes
+two scalar grids in comparable intensity units and returns scores for a
+bounded region. Rust callers can select a correction in moving patient-space
+millimetres and apply it after the seed affine. WebGL2 and CPU report
+refinement unavailable. See [GPU ownership](docs/lld/gpu-ownership.md#registration-refinement)
+for the input and device contracts.
+
 ## Licence
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

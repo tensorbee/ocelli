@@ -128,8 +128,8 @@ pub use fusion::{
     fusion_module,
 };
 pub use gpu::{
-    DeviceError, DeviceLoss, DeviceState, GpuContext, GraphResources, Recovered, SharedEncoder,
-    SurfaceError,
+    DeviceError, DeviceIdentity, DeviceLoss, DeviceState, GpuContext, GraphResources, Recovered,
+    SharedEncoder, SurfaceError,
 };
 pub use graph::{
     BlendMode, DEFAULT_RAY_RESIDENCY_BYTES, Dirty, FrameOutcome, GraphError, LabelmapDrawError,

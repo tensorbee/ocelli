@@ -720,3 +720,292 @@ fn reslice_samples_the_level_zero_lattice_across_signed_atlas_cells()
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn registration_refines_in_moving_patient_space() -> Result<(), Box<dyn std::error::Error>> {
+    use glam::{DAffine3, DVec3};
+    use ocelli_compute::{RegistrationRefinement, RegistrationRequest, RegistrationSource};
+    let (adapter, gpu) = opened()?;
+    eprintln!(
+        "F-130 renderer adapter: {:?}",
+        adapter.resolution().evidence.candidate
+    );
+    let field = |x, y, z| 7.0 * x + 11.0 * y + 13.0 * z + x * y + 2.0 * y * z + 3.0 * z * x;
+    // PS3.3 C.7.6.2.1.1. Fixed centers are (20-3j, -10+2i, 30+4k).
+    // The seed sends that center to (10+2i, 16+3j, 32+4k) in moving LPS mm.
+    // In the moving grid this is (3+i, 3+3j/4, 3+k/2). The fixed field below
+    // matches the moving field at (+1/2, -1/2, +1/2) more in moving indices.
+    let mut fixed = Vec::new();
+    for k in 0_u16..3 {
+        for j in 0_u16..3 {
+            for i in 0_u16..4 {
+                fixed.push(field(
+                    3.5 + f32::from(i),
+                    2.5 + 0.75 * f32::from(j),
+                    3.5 + 0.5 * f32::from(k),
+                ));
+            }
+        }
+    }
+    let mut moving = Vec::new();
+    for k in 0_u16..10 {
+        for j in 0_u16..9 {
+            for i in 0_u16..8 {
+                moving.push(field(f32::from(i), f32::from(j), f32::from(k)));
+            }
+        }
+    }
+    assert_eq!(
+        fixed.first().map(|v| v.to_bits()),
+        Some(160.5_f32.to_bits())
+    );
+    let fixed_source = RegistrationSource::new(
+        &gpu,
+        [4, 3, 3],
+        DAffine3::from_cols(
+            DVec3::new(0., 2., 0.),
+            DVec3::new(-3., 0., 0.),
+            DVec3::new(0., 0., 4.),
+            DVec3::new(20., -10., 30.),
+        ),
+    )?;
+    let moving_source = RegistrationSource::new(
+        &gpu,
+        [8, 9, 10],
+        DAffine3::from_scale_rotation_translation(
+            DVec3::new(2., 4., 8.),
+            glam::DQuat::IDENTITY,
+            DVec3::new(4., 4., 8.),
+        ),
+    )?;
+    gpu.queue()
+        .write_buffer(fixed_source.samples(), 0, bytemuck::cast_slice(&fixed));
+    gpu.queue()
+        .write_buffer(moving_source.samples(), 0, bytemuck::cast_slice(&moving));
+    let request = RegistrationRequest {
+        fixed: &fixed_source,
+        moving: &moving_source,
+        fixed_to_moving_patient: DAffine3::from_cols(
+            -DVec3::Y,
+            DVec3::X,
+            DVec3::Z,
+            DVec3::new(20., 36., 2.),
+        ),
+        start: [0; 3],
+        end: [3; 3],
+        step_mm: [1., 2., 4.],
+    };
+    let kernel = RegistrationRefinement::new(&gpu)?;
+    let prepared = pollster::block_on(kernel.prepare(&gpu, request))?;
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    prepared.encode(&mut ComputeCtx::new(&gpu, &mut encoder))?;
+    let results = registration_read_scores(&gpu, encoder, &[prepared.scores()])?;
+    let scores = results.first().ok_or("missing registration score record")?;
+    // Rational evaluation of all 27 offsets gives seed 438165/64 and unique
+    // best 0. The next best is 765/64, at (+0, +0, +4) mm.
+    assert_eq!(scores[13].to_bits(), (438_165_f32 / 64.).to_bits());
+    assert_eq!(scores[22].to_bits(), (765_f32 / 64.).to_bits());
+    assert_eq!(scores[20].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(
+        prepared.select(scores)?.map(f64::to_bits),
+        [1.0_f64, -2., 4.].map(f64::to_bits)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn registration_requests_keep_distinct_parameters() -> Result<(), Box<dyn std::error::Error>> {
+    use glam::{DAffine3, DVec3};
+    use ocelli_compute::{
+        RegistrationError, RegistrationRefinement, RegistrationRequest, RegistrationSource,
+    };
+    let (_, gpu) = opened()?;
+    let (_, other_gpu) = opened()?;
+    let upload = |gpu: &GpuContext, samples: &[f32]| -> Result<_, RegistrationError> {
+        let source = RegistrationSource::new(gpu, [2; 3], DAffine3::IDENTITY)?;
+        gpu.queue()
+            .write_buffer(source.samples(), 0, bytemuck::cast_slice(samples));
+        Ok(source)
+    };
+    // PS3.3 C.7.6.2.1.1: each origin is the center of voxel (0,0,0).
+    // This two-voxel-per-axis grid spans exactly 0..=1 mm on each axis.
+    let source = upload(&gpu, &[42.; 8])?;
+    let wrong_device = upload(&other_gpu, &[42.; 8])?;
+    let non_finite = upload(&gpu, &[f32::NAN, 42., 42., 42., 42., 42., 42., 42.])?;
+    let too_large = upload(&gpu, &[2_f32.powi(80), 42., 42., 42., 42., 42., 42., 42.])?;
+    let request = RegistrationRequest {
+        fixed: &source,
+        moving: &source,
+        fixed_to_moving_patient: DAffine3::IDENTITY,
+        start: [0; 3],
+        end: [2; 3],
+        step_mm: [1.; 3],
+    };
+    let kernel = RegistrationRefinement::new(&gpu)?;
+    assert!(matches!(
+        RegistrationSource::new(&gpu, [u32::MAX; 3], DAffine3::IDENTITY),
+        Err(RegistrationError::Layout)
+    ));
+    assert!(matches!(
+        pollster::block_on(kernel.prepare(
+            &gpu,
+            RegistrationRequest {
+                start: [1; 3],
+                end: [1; 3],
+                ..request
+            }
+        )),
+        Err(RegistrationError::Layout)
+    ));
+    assert!(matches!(
+        pollster::block_on(kernel.prepare(
+            &gpu,
+            RegistrationRequest {
+                moving: &wrong_device,
+                ..request
+            }
+        )),
+        Err(RegistrationError::Compute(ComputeError::DeviceMismatch))
+    ));
+    assert!(matches!(
+        pollster::block_on(kernel.prepare(
+            &gpu,
+            RegistrationRequest {
+                step_mm: [1., 0., 2.],
+                ..request
+            }
+        )),
+        Err(RegistrationError::Geometry)
+    ));
+    let full_grid = pollster::block_on(kernel.prepare(&gpu, request))?;
+    let upper_corner = pollster::block_on(kernel.prepare(
+        &gpu,
+        RegistrationRequest {
+            start: [1; 3],
+            ..request
+        },
+    ))?;
+    let shifted_outside = pollster::block_on(kernel.prepare(
+        &gpu,
+        RegistrationRequest {
+            end: [1; 3],
+            fixed_to_moving_patient: DAffine3::from_translation(-DVec3::X),
+            ..request
+        },
+    ))?;
+    let rounded_outside = pollster::block_on(kernel.prepare(
+        &gpu,
+        RegistrationRequest {
+            end: [1; 3],
+            fixed_to_moving_patient: DAffine3::from_translation((1. + 2_f64.powi(-26)) * DVec3::X),
+            ..request
+        },
+    ))?;
+    let missing_value = pollster::block_on(kernel.prepare(
+        &gpu,
+        RegistrationRequest {
+            end: [1; 3],
+            moving: &non_finite,
+            ..request
+        },
+    ))?;
+    let out_of_range = pollster::block_on(kernel.prepare(
+        &gpu,
+        RegistrationRequest {
+            end: [1; 3],
+            moving: &too_large,
+            ..request
+        },
+    ))?;
+    let mut unrelated_encoder = other_gpu
+        .device()
+        .create_command_encoder(&Default::default());
+    assert!(matches!(
+        full_grid.encode(&mut ComputeCtx::new(&other_gpu, &mut unrelated_encoder)),
+        Err(ComputeError::DeviceMismatch)
+    ));
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let requests = [
+        &full_grid,
+        &upper_corner,
+        &shifted_outside,
+        &rounded_outside,
+        &missing_value,
+        &out_of_range,
+    ];
+    {
+        let mut ctx = ComputeCtx::new(&gpu, &mut encoder);
+        for prepared in requests {
+            prepared.encode(&mut ctx)?;
+        }
+        full_grid.encode(&mut ctx)?;
+    }
+    let scores =
+        registration_read_scores(&gpu, encoder, &requests.map(|prepared| prepared.scores()))?;
+    let [full, corner, outside, rounded, missing, overflow] = scores.as_slice() else {
+        return Err("expected six registration score records".into());
+    };
+    assert_eq!(full.iter().filter(|score| score.is_finite()).count(), 1);
+    assert_eq!(corner.iter().filter(|score| score.is_finite()).count(), 8);
+    assert_eq!(corner[0].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(corner[26].to_bits(), f32::INFINITY.to_bits());
+    assert_eq!(full_grid.select(full)?.map(f64::to_bits), [0; 3]);
+    assert_eq!(upper_corner.select(corner)?.map(f64::to_bits), [0; 3]);
+    for (prepared, scores) in [
+        (shifted_outside, outside),
+        (rounded_outside, rounded),
+        (missing_value, missing),
+        (out_of_range, overflow),
+    ] {
+        assert!(scores.iter().any(|score| score.is_finite()));
+        assert!(matches!(
+            prepared.select(scores),
+            Err(RegistrationError::InvalidSeed)
+        ));
+    }
+    Ok(())
+}
+
+fn registration_read_scores(
+    gpu: &GpuContext,
+    mut encoder: wgpu::CommandEncoder,
+    outputs: &[&wgpu::Buffer],
+) -> Result<Vec<[f32; 27]>, Box<dyn std::error::Error>> {
+    let bytes = 108_u64;
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("registration score readback"),
+        size: bytes * u64::try_from(outputs.len())?,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    for (slot, output) in outputs.iter().enumerate() {
+        encoder.copy_buffer_to_buffer(output, 0, &readback, u64::try_from(slot)? * bytes, bytes);
+    }
+    let commands = encoder.finish();
+    let (tx, rx) = mpsc::channel();
+    commands.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    let submission = gpu.queue().submit([commands]);
+    gpu.device().poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    })?;
+    rx.recv_timeout(Duration::from_secs(5))??;
+    let data = readback.get_mapped_range(..)?;
+    let scores = data
+        .chunks_exact(usize::try_from(bytes)?)
+        .map(|chunk| {
+            let mut scores = [0.; 27];
+            for (score, encoded) in scores.iter_mut().zip(chunk.chunks_exact(4)) {
+                *score = f32::from_le_bytes(encoded.try_into()?);
+            }
+            Ok(scores)
+        })
+        .collect::<Result<_, std::array::TryFromSliceError>>()?;
+    drop(data);
+    readback.unmap();
+    Ok(scores)
+}

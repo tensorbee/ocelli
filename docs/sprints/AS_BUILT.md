@@ -10351,3 +10351,41 @@ the release browser. Composite workflows retain their own providers.
 
 **User-facing documentation.** README, Use and More describe supported
 sources, WebGPU reslicing and CPU fallback.
+
+## F-130, registration refinement kernels, completed 2026-12-22
+
+**What was built.** The Rust compute API scores 27 local translations from
+an existing affine between comparable scalar volumes. It selects a
+correction in moving patient-space millimetres. The GPU pass records into
+the caller's shared renderer encoder. Source and request resources carry
+the renderer device generation, and the caller owns application of the
+selected correction.
+
+**HLD sections implemented.** Sections 7, 16, 27 and 31.
+
+**Deviations.** Existing D-07, D-08, D-10 and D-27.
+
+**Crates / packages modified.** `ocelli-compute` and `ocelli-render`.
+
+**Tests added.** An anisotropic affine fixture, physical GPU tests for full
+support, invalid sample magnitudes, independent requests and device mismatch,
+and Rust tests for unavailable tiers and ambiguous corrections.
+
+**Fixture provenance.** Synthetic arrays with independently derived scores
+and voxel-center geometry from PS3.3 C.7.6.2.1.1. The reference step is
+`[1, -2, 4]` mm in the moving patient frame.
+
+**Verification.** The physical fixtures passed on Apple M4 Max. The
+candidate-order and premature-rounding mutations failed their assertions.
+The restored source passed. Feature profile, corpus, Rust wasm target check
+and the repository oracle passed before completion.
+
+**Tier coverage.** Tier A scores candidates on the shared compute device.
+Tier B and Tier C report unavailable through the Rust API. The typed
+routing tests also cover Tier A without compute support.
+
+**LLD updated.** GPU ownership, feature availability and the LLD index.
+
+**User-facing documentation.** README describes the Rust API and its tier
+limits. The viewer guide and capability matrix continue to describe the
+existing common-frame Fusion workflow.

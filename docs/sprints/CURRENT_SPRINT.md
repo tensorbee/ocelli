@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-130 | E31.6 | Registration refinement kernels | Rust | 10w | pending |
+| F-130 | E31.6 | Registration refinement kernels | Rust | 10w | done |
 
 ## What this sprint is
 
