@@ -10394,3 +10394,8 @@ existing common-frame Fusion workflow.
 
 The S46 batch commit `190d47928ef6e2bc15c8a2008f3a73fe4f9694e2` added the original F-215
 completion entry. This cross-reference records its delivery provenance.
+
+### F-228, completion provenance
+
+The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-228
+completion entry. This cross-reference records its delivery provenance.
