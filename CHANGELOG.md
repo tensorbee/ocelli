@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Rust callers can use `RegistrationRefinement` to refine translation from
+  an existing affine between comparable scalar volumes on the shared WebGPU
+  device. WebGL2 and CPU report refinement unavailable.
+
 - The Folder viewer uses a compatible GPU for supported monochrome
   histograms and region statistics. CPU fallback preserves the same
   modality values and padding rules.

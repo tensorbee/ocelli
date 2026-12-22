@@ -1,7 +1,7 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129
-**Last updated:** 2026-12-21
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130
+**Last updated:** 2026-12-22
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
 mechanism. The quote below alters that bullet in one place, splitting its
@@ -30,9 +30,33 @@ here before anything uses it.
 | `GraphResources` | `ocelli-render` | Pipelines restored and the graph cache generation, registered by the graph at creation |
 | `ComputeCtx<'a>` | `ocelli-compute` | A borrow of a `GpuContext` and a command encoder, for one dispatch |
 | `Kernel` | `ocelli-compute` | HLD section 31's trait, signature as given |
-| `ComputeError` | `ocelli-compute` | Tier, device loss, workgroup, pool capacity and scratch refusals |
+| `ComputeError` | `ocelli-compute` | Tier, device loss, device mismatch, workgroup, pool capacity and scratch refusals |
 | `BufferPool` | `ocelli-compute` | Preallocated size classes, with one bank for each permitted outstanding frame |
 | `ComputeFrame` | `ocelli-compute` | An encoder on the shared device and temporary access to one bank |
+
+## Registration refinement
+
+`RegistrationRefinement` prepares a Tier A compute pipeline on the renderer's
+existing device. `RegistrationSource` creates each x-fastest scalar buffer
+on that device with its index-to-patient affine. Rust callers fill both grids
+in comparable units and supply a fixed-to-moving seed and a
+fixed box of at most 4,096 voxel centers. Each search evaluates the seed and
+one step in either direction on each moving LPS axis. The shader compares the
+same fixed samples for every candidate using trilinear moving samples and a
+sum of squared differences. The host checks support across the full affine
+box before narrowing. The shader checks the input bit patterns before float
+arithmetic and refuses magnitudes above `2^55` to bound accumulation. A tied seed stays in place. Tied improvements return an
+ambiguity error.
+
+Preparation owns the parameters, bindings and score buffer for each request.
+The renderer identity is the per-generation loss slot. It distinguishes
+resources from separate instances even when native wgpu handles compare equal.
+`PreparedRegistration::encode` records into `ComputeCtx` with no buffer
+allocation or queue submission. After the caller submits the encoder, the 27
+scores can be consumed on the device or copied as a compact result. Rust
+callers can pass completed scores to `PreparedRegistration::select` to obtain
+a moving-patient translation in LPS millimetres. Add that translation after
+the seed affine. Apply the new affine only on acceptance by the caller.
 
 ## The dependency direction, and why it is not a cycle
 

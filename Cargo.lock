@@ -1252,6 +1252,7 @@ name = "ocelli-compute"
 version = "0.1.1"
 dependencies = [
  "bytemuck",
+ "glam",
  "ocelli-render",
  "pollster",
  "thiserror",

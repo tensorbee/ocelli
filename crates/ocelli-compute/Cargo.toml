@@ -20,6 +20,7 @@ workspace = true
 # ocelli-viewport.
 [dependencies]
 bytemuck = { workspace = true }
+glam = { workspace = true }
 ocelli-render = { path = "../ocelli-render" }
 thiserror = { workspace = true }
 

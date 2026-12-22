@@ -10351,3 +10351,129 @@ the release browser. Composite workflows retain their own providers.
 
 **User-facing documentation.** README, Use and More describe supported
 sources, WebGPU reslicing and CPU fallback.
+
+## F-130, registration refinement kernels, completed 2026-12-22
+
+**What was built.** The Rust compute API scores 27 local translations from
+an existing affine between comparable scalar volumes. It selects a
+correction in moving patient-space millimetres. The GPU pass records into
+the caller's shared renderer encoder. Source and request resources carry
+the renderer device generation, and the caller owns application of the
+selected correction.
+
+**HLD sections implemented.** Sections 7, 16, 27 and 31.
+
+**Deviations.** Existing D-07, D-08, D-10 and D-27.
+
+**Crates / packages modified.** `ocelli-compute` and `ocelli-render`.
+
+**Tests added.** An anisotropic affine fixture, physical GPU tests for full
+support, invalid sample magnitudes, independent requests and device mismatch,
+and Rust tests for unavailable tiers and ambiguous corrections.
+
+**Fixture provenance.** Synthetic arrays with independently derived scores
+and voxel-center geometry from PS3.3 C.7.6.2.1.1. The reference step is
+`[1, -2, 4]` mm in the moving patient frame.
+
+**Verification.** The physical fixtures passed on Apple M4 Max. The
+candidate-order and premature-rounding mutations failed their assertions.
+The restored source passed. Feature profile, corpus, Rust wasm target check
+and the repository oracle passed before completion.
+
+**Tier coverage.** Tier A scores candidates on the shared compute device.
+Tier B and Tier C report unavailable through the Rust API. The typed
+routing tests also cover Tier A without compute support.
+
+**LLD updated.** GPU ownership, feature availability and the LLD index.
+
+**User-facing documentation.** README describes the Rust API and its tier
+limits. The viewer guide and capability matrix continue to describe the
+existing common-frame Fusion workflow.
+
+### F-215, completion provenance
+
+The S46 batch commit `190d47928ef6e2bc15c8a2008f3a73fe4f9694e2` added the original F-215
+completion entry. This cross-reference records its delivery provenance.
+
+### F-228, completion provenance
+
+The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-228
+completion entry. This cross-reference records its delivery provenance.
+
+### F-237, completion provenance
+
+The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-237
+completion entry. This cross-reference records its delivery provenance.
+
+### F-239, completion provenance
+
+The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-239
+completion entry. This cross-reference records its delivery provenance.
+
+### F-240, completion provenance
+
+The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-240
+completion entry. This cross-reference records its delivery provenance.
+
+### F-243, completion provenance
+
+The S46 batch commit `9a4456b6a027d2fb1755a2f8bcccb5d64c8853f2` added the original F-243
+completion entry. This cross-reference records its delivery provenance.
+
+### F-244, completion provenance
+
+The S46 batch commit `9a4456b6a027d2fb1755a2f8bcccb5d64c8853f2` added the original F-244
+completion entry. This cross-reference records its delivery provenance.
+
+### F-249, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-249
+completion entry. This cross-reference records its delivery provenance.
+
+### F-250, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-250
+completion entry. This cross-reference records its delivery provenance.
+
+### F-263, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-263
+completion entry. This cross-reference records its delivery provenance.
+
+### F-265, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-265
+completion entry. This cross-reference records its delivery provenance.
+
+### F-274, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-274
+completion entry. This cross-reference records its delivery provenance.
+
+### F-275, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-275
+completion entry. This cross-reference records its delivery provenance.
+
+### F-279, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-279
+completion entry. This cross-reference records its delivery provenance.
+
+### F-280, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-280
+completion entry. This cross-reference records its delivery provenance.
+
+### F-316, completion provenance
+
+The S52 batch commit `366843265c4614c918c55541c9ad1d8d0a653e33` added the original F-316
+completion entry. This cross-reference records its delivery provenance.
+
+### F-X003, historical carry and owner
+
+The S16 carry record at tag `s16` keeps F-X003 in progress with acceptance
+open. Codex owns the remaining work per the operator assignment recorded in
+that sprint's intake. The representative GPU-less incumbent workload and
+coverage acceptance are outstanding. The three benchmark runners remain
+available for the CPU raster that already landed.

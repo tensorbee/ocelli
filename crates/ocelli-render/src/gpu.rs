@@ -198,6 +198,18 @@ pub struct Recovered {
 /// the pinned wgpu and therefore cannot borrow the `GpuContext` it belongs to.
 type LossSlot = Arc<Mutex<Option<DeviceLoss>>>;
 
+/// Identity of one renderer device generation, including across wgpu instances.
+#[derive(Clone, Debug)]
+pub struct DeviceIdentity(LossSlot);
+
+impl DeviceIdentity {
+    /// Check that a resource still belongs to this renderer device generation.
+    #[must_use]
+    pub fn belongs_to(&self, gpu: &GpuContext) -> bool {
+        Arc::ptr_eq(&self.0, &gpu.lost)
+    }
+}
+
 /// Record a loss into a slot, keeping the FIRST one reported.
 ///
 /// **A function rather than the rule written at each of its two call sites.**
@@ -278,6 +290,12 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    /// Capture this device generation for a resource prepared outside the renderer.
+    #[must_use]
+    pub fn device_identity(&self) -> DeviceIdentity {
+        DeviceIdentity(Arc::clone(&self.lost))
+    }
+
     /// Take ownership of an already-created device and queue, and start
     /// watching it for loss.
     ///
