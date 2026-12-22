@@ -10389,3 +10389,8 @@ routing tests also cover Tier A without compute support.
 **User-facing documentation.** README describes the Rust API and its tier
 limits. The viewer guide and capability matrix continue to describe the
 existing common-frame Fusion workflow.
+
+### F-215, completion provenance
+
+The S46 batch commit `190d47928ef6e2bc15c8a2008f3a73fe4f9694e2` added the original F-215
+completion entry. This cross-reference records its delivery provenance.
