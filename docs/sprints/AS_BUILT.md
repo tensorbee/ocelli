@@ -10404,3 +10404,8 @@ completion entry. This cross-reference records its delivery provenance.
 
 The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-237
 completion entry. This cross-reference records its delivery provenance.
+
+### F-239, completion provenance
+
+The S46 batch commit `c27c2d310dffabf37ba47be7677ac7d06a5d4481` added the original F-239
+completion entry. This cross-reference records its delivery provenance.
