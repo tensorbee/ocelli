@@ -10434,3 +10434,8 @@ completion entry. This cross-reference records its delivery provenance.
 
 The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-250
 completion entry. This cross-reference records its delivery provenance.
+
+### F-263, completion provenance
+
+The S48 batch commit `f912e47f9e204a1c4c5bbbe41ff291698b76c6d0` added the original F-263
+completion entry. This cross-reference records its delivery provenance.
