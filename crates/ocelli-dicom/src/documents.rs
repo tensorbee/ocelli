@@ -1748,7 +1748,7 @@ fn source_time_ok(value: &str) -> bool {
 }
 
 /// The identity's DA grammar with a calendar check, PS3.5 6.2.
-fn date_ok(value: &str) -> bool {
+pub(crate) fn date_ok(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
@@ -1783,7 +1783,7 @@ fn date_ok(value: &str) -> bool {
 
 /// The identity's bounded TM grammar, PS3.5 6.2: hour 00 to 23, minute 00 to
 /// 59, second 00 to 60 and an optional one to six digit fraction.
-fn identity_time_ok(value: &str) -> bool {
+pub(crate) fn identity_time_ok(value: &str) -> bool {
     let (whole, fraction) = match value.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),
         None => (value, None),
@@ -1872,11 +1872,11 @@ fn object(elements: Vec<InMemElement>) -> InMemDicomObject {
     InMemDicomObject::from_element_iter(elements)
 }
 
-fn text(tag: Tag, vr: VR, value: &str) -> InMemElement {
+pub(crate) fn text(tag: Tag, vr: VR, value: &str) -> InMemElement {
     DataElement::new(tag, vr, PrimitiveValue::from(value))
 }
 
-fn seq(tag: Tag, items: Vec<InMemDicomObject>) -> InMemElement {
+pub(crate) fn seq(tag: Tag, items: Vec<InMemDicomObject>) -> InMemElement {
     DataElement::new(
         tag,
         VR::SQ,
@@ -1947,7 +1947,11 @@ fn coded_concept(scheme: &str, value: &str, meaning: &str) -> Concept {
 /// set stays within `DOCUMENT_DATASET_MAX` and the file within
 /// `DOCUMENT_FILE_MAX`. A writer that returned bytes its own reader refuses
 /// is the defect this check exists to prevent.
-fn part10(object: InMemDicomObject, sop_class: &str, sop_instance: &str) -> Option<Vec<u8>> {
+pub(crate) fn part10(
+    object: InMemDicomObject,
+    sop_class: &str,
+    sop_instance: &str,
+) -> Option<Vec<u8>> {
     let file = object
         .with_meta(
             FileMetaTableBuilder::new()
@@ -2061,7 +2065,7 @@ fn count_nodes(item: &ContentItem) -> usize {
     )
 }
 
-fn format_ds(value: f64) -> String {
+pub(crate) fn format_ds(value: f64) -> String {
     if !value.is_finite() {
         // `valid_item` refuses a non-finite NUM before this point. The
         // fallback keeps a malformed tree from writing an invalid DS.
@@ -2211,7 +2215,7 @@ fn encode_item(item: &ContentItem, relationship: Option<&str>) -> InMemDicomObje
 // Shared document modules
 // ---------------------------------------------------------------------------
 
-fn study_identity(identity: &StudyIdentity) -> Option<Vec<InMemElement>> {
+pub(crate) fn study_identity(identity: &StudyIdentity) -> Option<Vec<InMemElement>> {
     let patient_name = identity.patient_name.clone().unwrap_or_default();
     let patient_id = identity.patient_id.clone().unwrap_or_default();
     let patient_birth_date = identity.patient_birth_date.clone().unwrap_or_default();

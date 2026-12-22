@@ -470,6 +470,22 @@
         "mpr-local",
         "mpr-preset"
       ]
+    },
+    {
+      "fid": "F-132",
+      "sprint": "S62",
+      "kind": "foundation",
+      "reason": "model execution and GPU tensor interoperability ahead of prompted segmentation controls",
+      "authority": "S62 approved design",
+      "locator": ".claude/plans/F-132-design.md"
+    },
+    {
+      "fid": "F-139",
+      "sprint": "S62",
+      "kind": "workflow",
+      "leaves": [
+        "gsps-export-scoped"
+      ]
     }
   ]
 }

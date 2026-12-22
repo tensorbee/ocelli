@@ -1222,7 +1222,7 @@
     <tr data-features="F-125 F-126 F-127 F-128 F-129 F-130 F-131" data-workflow="gpu-image-processing"><th scope="row">GPU image-processing and segmentation kernels</th><td>Compute and algorithm coverage varies</td><td>Shared GPU and pooled buffers</td><td><span class="viewer-state part">Partial</span>The Rust library can grow a connected mask on Tier A with WGSL. The local acquired editor uses the CPU implementation on all display tiers. The viewer uses compute for eligible full-resolution MPR, with CPU reslicing available on all display tiers.</td><td class="delivery">S56: F-125<br>S57: F-126<br>S58: F-127<br>S59: F-128, F-131<br>S60: F-129<br>S61: F-130</td></tr>
     <tr data-features="F-132 F-133 F-134 F-135" data-workflow="prompted-segmentation"><th scope="row">Prompted browser AI segmentation</th><td>Browser ONNX/SAM exists in @cornerstonejs/ai</td><td>Planned</td><td><span class="viewer-state none">Planned</span>GPU-resident model integration, prompts and provenance</td><td class="delivery">S62: F-132<br>S63: F-133<br>S64: F-134<br>S66: F-135</td></tr>
     <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Foundations only</td><td><span class="viewer-state none">Planned</span>Display placement, state sync and calibration reporting</td><td class="delivery">S67: F-136<br>S68: F-137, F-138</td></tr>
-    <tr data-features="F-258 F-139 F-140 F-141 F-142" data-workflow="presentation-state-provenance"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read/apply</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame. GSPS writing, coded concepts and annotation provenance remain planned
+    <tr data-features="F-258 F-139 F-140 F-141 F-142" data-workflow="presentation-state-provenance"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read and write</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame or export the window, polarity and aspect from a fitted local grayscale frame. Coded concepts and annotation provenance remain planned
       <details data-workflow-details>
         <summary>Presentation state route</summary>
         <ul>
@@ -1235,6 +1235,16 @@
               <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The applied presentation, captured pixels and cleared image were observed on the CPU canvas.</span></li>
             </ul>
             <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Single-target grayscale presentation state</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="gsps-export-scoped" data-delivery="partial">
+            <strong data-workflow-name>Export a grayscale presentation state</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Export the settled window, polarity and pixel aspect of one fitted grayscale DICOM frame from Annotations.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="unmeasured">Tier A <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGPU result is qualified for this route.</span></li>
+              <li data-workflow-tier="B" data-state="unmeasured">Tier B <span data-tier-label>Unmeasured</span>. <span data-tier-reason>No WebGL2 result is qualified for this route.</span></li>
+              <li data-workflow-tier="C" data-state="available">Tier C <span data-tier-label>Available</span>. <span data-tier-reason>The export was decoded independently and reapplied to the selected CPU grayscale canvas.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Single-target grayscale presentation state export</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
           </li>
         </ul>
       </details>

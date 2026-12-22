@@ -1290,19 +1290,10 @@ pub(crate) struct PresentationPreview {
     pub(crate) source: [u32; 2],
 }
 
-pub(crate) fn render_grayscale_presentation(
-    bytes: &[u8],
-    frame: u32,
-    state: &GrayscalePresentationState,
-) -> Result<PresentationPreview, &'static str> {
-    const SOURCE: &str = "presentation-state-source";
+const PRESENTATION_SOURCE: &str = "presentation-state-source";
+
+fn presentation_source_uids(object: &DefaultDicomObject) -> Result<[String; 4], &'static str> {
     const REFERENCE: &str = "presentation-state-reference";
-    const PADDING: &str = "presentation-state-padding";
-    const LIMIT: &str = "presentation-state-size";
-    let _in_flight = DecodeInFlight::enter();
-    note_decode();
-    let (parsed, borrowed) = parse_preview_source(bytes).map_err(|_| SOURCE)?;
-    let object = parsed.object();
     let reference_uid = |tag| {
         let element = object.element(tag).map_err(|_| REFERENCE)?;
         if element.vr() != VR::UI || element.value().multiplicity() != 1 {
@@ -1318,23 +1309,205 @@ pub(crate) fn render_grayscale_presentation(
         != object
             .meta()
             .media_storage_sop_class_uid()
-            .trim_end_matches(char::from(0))
+            .trim_end_matches('\0')
         || instance
             != object
                 .meta()
                 .media_storage_sop_instance_uid()
-                .trim_end_matches(char::from(0))
+                .trim_end_matches('\0')
     {
         return Err(REFERENCE);
     }
-    // N.2 covers the grayscale values only. This preview cannot preserve a
-    // Supplemental Palette Color LUT while applying the state to that subset.
-    if object.element(Tag(0x0028, 0x140b)).is_ok()
-        || object.element(Tag(0x0028, 0x1101)).is_ok()
-        || object.element(Tag(0x0028, 0x1201)).is_ok()
+    if [0x140b, 0x1101, 0x1201]
+        .into_iter()
+        .any(|tag| object.element(Tag(0x0028, tag)).is_ok())
     {
-        return Err(SOURCE);
+        return Err(PRESENTATION_SOURCE);
     }
+    Ok([study, series, class, instance])
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PresentationExport {
+    series: String,
+    instance: String,
+    date: String,
+    time: String,
+    window: [f32; 2],
+    function: String,
+    invert: bool,
+}
+
+pub(crate) fn export_grayscale_presentation(
+    bytes: &[u8],
+    frame: u32,
+    export: &PresentationExport,
+) -> Result<Vec<u8>, &'static str> {
+    use ocelli_dicom::{
+        GspsWriteRequest, StudyIdentity, presentation_pixel_aspect_ratio,
+        write_grayscale_presentation_state,
+    };
+    use ocelli_pixel::PresentationTransform;
+    const SOURCE: &str = PRESENTATION_SOURCE;
+    const UNSUPPORTED: &str = "presentation-state-unsupported";
+    let (parsed, borrowed) = parse_preview_source(bytes).map_err(|_| SOURCE)?;
+    let object = parsed.object();
+    let [study, series, class, instance] = presentation_source_uids(object)?;
+    let columns = required_u16(object, COLUMNS).map_err(|_| SOURCE)?;
+    let rows = required_u16(object, ROWS).map_err(|_| SOURCE)?;
+    let frames = frame_count(object).map_err(|_| SOURCE)?;
+    let photometric = photometric(object).map_err(|_| SOURCE)?;
+    if frame >= frames
+        || [0x0120, 0x0121]
+            .into_iter()
+            .any(|tag| object.element(Tag(0x0028, tag)).is_ok())
+    {
+        return Err(UNSUPPORTED);
+    }
+    let metadata = project_metadata(object).map_err(|_| SOURCE)?;
+    let multi = MultiframeMetadata::new(&metadata).map_err(|_| SOURCE)?;
+    let index = usize::try_from(frame).map_err(|_| SOURCE)?;
+    modality_blocked(&multi, index).map_err(|_| UNSUPPORTED)?;
+    let (slope, intercept) = frame_rescale(&multi, index).map_err(|_| UNSUPPORTED)?;
+    let evidence = presentation(object).map_err(|_| UNSUPPORTED)?;
+    let transform =
+        PresentationTransform::new(evidence, photometric, 0.0, 255.0).map_err(|_| UNSUPPORTED)?;
+    let polarity = if transform.inverts() ^ export.invert {
+        PresentationLutShape::Inverse
+    } else {
+        PresentationLutShape::Identity
+    };
+    let function = window_function_from_token(&export.function).map_err(|_| UNSUPPORTED)?;
+    if export.invert {
+        let [center, width] = export.window;
+        let modality =
+            ModalityTransform::new(None, Some(slope), Some(intercept)).map_err(|_| UNSUPPORTED)?;
+        let voi = VoiTransform::new(None, &[center], &[width], 0, function, 0.0, 255.0)
+            .map_err(|_| UNSUPPORTED)?;
+        let exported = PresentationTransform::new(
+            PresentationLutEvidence::Shape(polarity),
+            photometric,
+            0.0,
+            255.0,
+        )
+        .map_err(|_| UNSUPPORTED)?;
+        let held = decode_presentation_source(&parsed, borrowed, frame)?;
+        let samples = presentation_samples(&held)?;
+        // The preview's manual invert reflects quantised bytes. GSPS reflects
+        // P-values before quantisation. A half-bin can distinguish these.
+        for sample in samples {
+            let windowed = voi.apply(modality.apply(sample));
+            let live = 255 - display_byte(transform.apply(windowed).0).map_err(|_| UNSUPPORTED)?;
+            let replay = display_byte(exported.apply(windowed).0).map_err(|_| UNSUPPORTED)?;
+            if live != replay {
+                return Err("presentation-state-invert");
+            }
+        }
+    }
+    let facts = frame_facts(&metadata, &multi, index).map_err(|_| SOURCE)?;
+    let ratio = match (
+        facts.pixel_aspect_ratio,
+        facts.row_spacing,
+        facts.column_spacing,
+    ) {
+        (Some(ratio), _, _) => ratio,
+        (None, Some(row), Some(column)) if row != column => {
+            presentation_pixel_aspect_ratio([&row, &column])
+                .ok_or("presentation-state-display-area")?
+        }
+        _ => [1, 1],
+    };
+    let attribute = |tag| optional_text(object, tag).map_err(|_| SOURCE);
+    let identity = StudyIdentity {
+        patient_name: attribute(PATIENT_NAME)?,
+        patient_id: attribute(PATIENT_ID)?,
+        patient_birth_date: attribute(PATIENT_BIRTH_DATE)?,
+        patient_sex: attribute(PATIENT_SEX)?,
+        study_date: attribute(STUDY_DATE)?,
+        study_time: attribute(STUDY_TIME)?,
+        referring_physician_name: attribute(Tag(0x0008, 0x0090))?,
+        study_id: attribute(Tag(0x0020, 0x0010))?,
+        accession: attribute(ACCESSION)?,
+    };
+    write_grayscale_presentation_state(&GspsWriteRequest {
+        source: PresentationTarget {
+            study: &study,
+            series: &series,
+            class: &class,
+            instance: &instance,
+            frame,
+            frames,
+            columns,
+            rows,
+            photometric,
+        },
+        study_identity: &identity,
+        output_series: &export.series,
+        output_instance: &export.instance,
+        date: &export.date,
+        time: &export.time,
+        area: PresentationArea {
+            column: 0,
+            row: 0,
+            columns,
+            rows,
+            spacing: ratio.map(f64::from),
+        },
+        pixel_aspect_ratio: ratio,
+        rescale: [slope, intercept],
+        window: export.window,
+        function,
+        polarity,
+        graphics: &[],
+    })
+    .map_err(|reason| reason.code())
+}
+
+fn decode_presentation_source(
+    parsed: &ParsedDicom,
+    borrowed: Option<&[u8]>,
+    frame: u32,
+) -> Result<HeldFrame, &'static str> {
+    finish_decode(
+        parsed,
+        borrowed,
+        frame,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut |_| {},
+        &mut |_, _| Vec::new(),
+    )
+    .map_err(|_| PRESENTATION_SOURCE)
+}
+
+fn presentation_samples(held: &HeldFrame) -> Result<Vec<Stored>, &'static str> {
+    const SIZE: &str = "presentation-state-size";
+    let packed = held.packed().map_err(|_| PRESENTATION_SOURCE)?;
+    let count = packed.description.sample_count().map_err(|_| SIZE)?;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count).map_err(|_| SIZE)?;
+    samples.resize(count, Stored(0.0));
+    packed
+        .description
+        .unpack(&packed.samples, packed.byte_order, &mut samples)
+        .map_err(|_| PRESENTATION_SOURCE)?;
+    Ok(samples)
+}
+
+pub(crate) fn render_grayscale_presentation(
+    bytes: &[u8],
+    frame: u32,
+    state: &GrayscalePresentationState,
+) -> Result<PresentationPreview, &'static str> {
+    const SOURCE: &str = PRESENTATION_SOURCE;
+    const PADDING: &str = "presentation-state-padding";
+    const LIMIT: &str = "presentation-state-size";
+    let _in_flight = DecodeInFlight::enter();
+    note_decode();
+    let (parsed, borrowed) = parse_preview_source(bytes).map_err(|_| SOURCE)?;
+    let object = parsed.object();
+    let [study, series, class, instance] = presentation_source_uids(object)?;
     let columns = required_u16(object, COLUMNS).map_err(|_| SOURCE)?;
     let rows = required_u16(object, ROWS).map_err(|_| SOURCE)?;
     let area = state
@@ -1350,25 +1523,9 @@ pub(crate) fn render_grayscale_presentation(
             photometric: photometric(object).map_err(|_| SOURCE)?,
         })
         .map_err(|reason| reason.code())?;
-    let held = finish_decode(
-        &parsed,
-        borrowed,
-        frame,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut |_| {},
-        &mut |_, _| Vec::new(),
-    )
-    .map_err(|_| SOURCE)?;
+    let held = decode_presentation_source(&parsed, borrowed, frame)?;
     let packed = held.packed().map_err(|_| SOURCE)?;
-    let count = packed.description.sample_count().map_err(|_| LIMIT)?;
-    let mut samples = Vec::new();
-    samples.try_reserve_exact(count).map_err(|_| LIMIT)?;
-    samples.resize(count, Stored(0.0));
-    packed
-        .description
-        .unpack(&packed.samples, packed.byte_order, &mut samples)
-        .map_err(|_| SOURCE)?;
+    let samples = presentation_samples(&held)?;
     let padding = if object.element(Tag(0x0028, 0x0120)).is_ok()
         || object.element(Tag(0x0028, 0x0121)).is_ok()
     {

@@ -10477,3 +10477,41 @@ open. Codex owns the remaining work per the operator assignment recorded in
 that sprint's intake. The representative GPU-less incumbent workload and
 coverage acceptance are outstanding. The three benchmark runners remain
 available for the CPU raster that already landed.
+
+## F-139, grayscale presentation state write and export, completed 2026-12-22
+
+**What was built.** The Rust DICOM writer emits one supported image or frame
+reference, its scale-to-fit displayed area and aspect, the rescale and VOI
+window, an explicit presentation LUT shape and bounded graphics. The
+Folder viewer exports the window, polarity and aspect of a settled fitted
+local grayscale frame from Annotations. The source and display revision
+must still match when the download publishes.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom` and `ocelli-folder-viewer`.
+
+**Tests added.** Rust round-trip and refusal fixtures, independent pydicom
+readback and browser acceptance for a changed window, stale source,
+unsupported geometry and a half-bin manual inversion refusal.
+
+**Fixture provenance.** Synthetic image identity, geometry, pixel values and
+LUT values derived from DICOM PS3.3 C.10.4, C.10.5, C.11.1, C.11.2, C.11.6
+and C.11.11. No patient study was used in the new checks.
+
+**Verification.** The Rust GSPS fixture detected a zero-based frame
+ordinal mutation. The restored multiframe output passed independent
+pydicom checks. The release browser downloaded the selected window and
+reapplied identical grayscale pixels. The second independent review
+found zero defects, smells and nitpicks.
+
+**Tier coverage.** Rust serialization is CPU metadata work. The standing
+viewer case qualifies the local CPU grayscale canvas. Tiers A and B
+have no qualified viewer case for this route.
+
+**LLD updated.** DICOM ingest, feature availability and index.
+
+**User-facing documentation.** README, Use, More and the changelog describe
+the supported export.

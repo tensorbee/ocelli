@@ -100,7 +100,7 @@ function numbers(values, floats = false) {
   return bytes;
 }
 
-function presentationSource() {
+function presentationSource(alternateWindow = false) {
   return part10(CT, GSPS_SOURCE, [
     shortEl(8, 0x16, "UI", ui(CT)),
     shortEl(8, 0x18, "UI", ui(GSPS_SOURCE)),
@@ -117,8 +117,8 @@ function presentationSource() {
     shortEl(0x28, 0x101, "US", word(8)),
     shortEl(0x28, 0x102, "US", word(7)),
     shortEl(0x28, 0x103, "US", word(0)),
-    shortEl(0x28, 0x1050, "DS", padded("103")),
-    shortEl(0x28, 0x1051, "DS", padded("16")),
+    shortEl(0x28, 0x1050, "DS", padded(alternateWindow ? "103\\104\\103.5" : "103")),
+    shortEl(0x28, 0x1051, "DS", padded(alternateWindow ? "16\\16\\16" : "16")),
     shortEl(0x28, 0x1052, "DS", padded("100")),
     shortEl(0x28, 0x1053, "DS", padded("3")),
     longEl(0x7fe0, 0x10, "OB", Buffer.from([9, 0, 1, 9, 9, 2, 3, 9, 9, 9, 9, 9])),
@@ -695,6 +695,124 @@ async function appliedPresentation(browser, page, url, input, output, receipts) 
   await page.getByText("Applied the presentation state.", { exact: true }).waitFor();
   assert.deepEqual(await canvasRaster(fit.locator("canvas")), { extent: [2, 2], pixels: [255, 170, 85, 0] });
   receipts?.settle("gsps-local-apply-capture-clear", { route: "local-gsps-canvas-2d" });
+}
+
+const READ_EXPORTED_GSPS = `
+import json
+import pydicom
+import sys
+
+ds = pydicom.dcmread(sys.argv[1])
+series, = ds.ReferencedSeriesSequence
+image, = series.ReferencedImageSequence
+area, = ds.DisplayedAreaSelectionSequence
+voi, = ds.SoftcopyVOILUTSequence
+assert ds.file_meta.MediaStorageSOPInstanceUID == ds.SOPInstanceUID
+assert ds.file_meta.MediaStorageSOPClassUID == ds.SOPClassUID
+assert ds.file_meta.TransferSyntaxUID == "1.2.840.10008.1.2.1"
+assert ds.SeriesInstanceUID != series.SeriesInstanceUID
+assert ds.SOPInstanceUID != image.ReferencedSOPInstanceUID
+assert ds.Modality == "PR" and ds.PresentationCreationDate and ds.PresentationCreationTime
+assert "PixelData" not in ds and "ReferencedFrameNumber" not in image
+assert area["DisplayedAreaTopLeftHandCorner"].VR == "SL"
+assert area["PresentationPixelAspectRatio"].VR == "IS"
+print(json.dumps({
+    "sop": ds.SOPClassUID, "study": ds.StudyInstanceUID,
+    "source": [series.SeriesInstanceUID, image.ReferencedSOPClassUID, image.ReferencedSOPInstanceUID],
+    "corners": [list(area.DisplayedAreaTopLeftHandCorner), list(area.DisplayedAreaBottomRightHandCorner)],
+    "mode": area.PresentationSizeMode,
+    "aspect": [int(n) for n in area.PresentationPixelAspectRatio],
+    "window": [float(voi.WindowCenter), float(voi.WindowWidth), voi.VOILUTFunction],
+    "rescale": [float(ds.RescaleSlope), float(ds.RescaleIntercept)], "polarity": ds.PresentationLUTShape,
+}))
+`;
+
+async function exportedPresentation(browser, url, input, output, receipts) {
+  const page = await browser.newPage({ acceptDownloads: true });
+  try {
+    await page.goto(url);
+    writeFileSync(join(input, "source.dcm"), presentationSource(true));
+    writeFileSync(join(input, "replacement.dcm"), sourceImage(9, false));
+    await page.locator("#folder").setInputFiles(input);
+    await settledPixels(page, 7, 0, false);
+    await viewerAction(page.locator("#invert"), "click");
+    const expected = await settledPixels(page, 7, 0, false);
+    await viewerAction(page.locator("#documents summary"), "click");
+    const exportButton = page.getByRole("button", { name: "Export GSPS", exact: true });
+    const observed = [];
+    page.on("download", download => observed.push(download));
+
+    await viewerAction(page.locator("#rotate"), "click");
+    await viewerTool(page.locator("#documents summary"));
+    await exportButton.click();
+    await page.getByText(/Export GSPS requires a fitted/u).waitFor();
+    assert.equal(observed.length, 0);
+    for (let i = 0; i < 3; i++) await viewerAction(page.locator("#rotate"), "click");
+    await settledPixels(page, 7, 0, false);
+    await viewerTool(page.locator("#documents summary"));
+
+    const routePattern = "**/presentation-state/export";
+    let received, release;
+    const requestArrived = new Promise(resolve => { received = resolve; });
+    const continueRequest = new Promise(resolve => { release = resolve; });
+    await page.route(routePattern, async route => {
+      const response = await route.fetch();
+      received(response.ok());
+      await continueRequest;
+      await route.fulfill({ response });
+    });
+    await exportButton.click();
+    assert.equal(await requestArrived, true);
+    const series = page.locator("#series-list button");
+    await series.nth(1).click();
+    await settledPixels(page, 9, 0, false);
+    release();
+    await page.waitForFunction(() => !activeViewport().pendingGspsExport);
+    assert.equal(observed.length, 0, "a late reply cannot publish for a replacement source");
+    await page.unroute(routePattern);
+    await series.nth(0).click();
+    await settledPixels(page, 7, 0, false);
+    const halfBin = page.locator("#window-list button").filter({ hasText: /WL 103\.5/u });
+    await viewerAction(halfBin, "click");
+    await settledPixels(page, 7, 0, false);
+    await viewerTool(page.locator("#documents summary"));
+    await exportButton.click();
+    await page.getByText(/Turn off Invert before exporting this GSPS/u).waitFor();
+    assert.equal(observed.length, 0, "a half-bin mismatch requires an explicit refusal");
+    const window = page.locator("#window-list button").filter({ hasText: /WL 104/u });
+    await viewerAction(window, "click");
+    await page.waitForFunction(() => activeViewport().shownWindow?.center === "104");
+    const expectedExport = await settledPixels(page, 7, 0, false);
+    assert.notDeepEqual(expectedExport.pixels, expected.pixels);
+    await viewerTool(page.locator("#documents summary"));
+
+    await receipts?.reach(page, "gsps-local-export-reapply");
+    const downloaded = page.waitForEvent("download");
+    await exportButton.click();
+    const file = await downloaded;
+    assert.equal(file.suggestedFilename(), "presentation-state.dcm");
+    const path = join(output, file.suggestedFilename());
+    await file.saveAs(path);
+    const result = JSON.parse(execFileSync(process.env.OCELLI_PYTHON || "python3",
+      ["-c", READ_EXPORTED_GSPS, path], { encoding: "utf8" }));
+    assert.deepEqual(result, {
+      sop: GSPS, study: STUDY, source: [GSPS_SERIES, CT, GSPS_SOURCE],
+      corners: [[1, 1], [4, 3]], mode: "SCALE TO FIT", aspect: [1, 1],
+      window: [104, 16, "LINEAR"], rescale: [3, 100], polarity: "IDENTITY",
+    });
+    await chooseDocument(page, readFileSync(path));
+    const canvas = page.locator(".presentation-fit canvas");
+    await canvas.waitFor();
+    assert.deepEqual(await canvasRaster(canvas), { extent: expectedExport.size, pixels: expectedExport.pixels });
+    receipts?.settle("gsps-local-export-reapply", {
+      route: "local-gsps-export-reapply", sopClass: result.sop,
+      corners: result.corners, window: result.window, polarity: result.polarity,
+      matchingRaster: true, refusedGeometry: true, ignoredStaleReply: true, refusedInexactInvert: true,
+    });
+    console.log("F-139 exported the settled GSPS, confirmed its independent readback and reapplied identical grayscale pixels.");
+  } finally {
+    await page.close();
+  }
 }
 
 function freePort() {
@@ -1423,6 +1541,7 @@ async function main() {
           const page = await browser.newPage({ acceptDownloads: true });
           try { await appliedPresentation(browser, page, server.url, input, output, receipts); }
           finally { await page.close(); }
+          await exportedPresentation(browser, server.url, input, output, receipts);
           console.log("F-258 applied, captured and cleared the GSPS view while preserving base pixels and refusing stale or mismatched state.");
         } else {
           await primary(browser, server.url, input, output, receipts);

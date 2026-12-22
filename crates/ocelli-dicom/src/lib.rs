@@ -93,8 +93,9 @@ pub use frame_presentation::{
     group_has, resolved_decimals, resolved_slots, resolved_text,
 };
 pub use grayscale_presentation_state::{
-    GrayscalePresentationState, PresentationArea, PresentationGraphic, PresentationStateError,
-    PresentationTarget, read_grayscale_presentation_state,
+    GrayscalePresentationState, GspsWriteRequest, PresentationArea, PresentationGraphic,
+    PresentationStateError, PresentationTarget, presentation_pixel_aspect_ratio,
+    read_grayscale_presentation_state, write_grayscale_presentation_state,
 };
 pub use metadata::{
     BulkDataUri, InlineBinary, MetadataElement, MetadataError, MetadataSet, MetadataValue,

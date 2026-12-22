@@ -1330,6 +1330,7 @@ dependencies = [
  "pkg-config",
  "pollster",
  "safer-ffi",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror",

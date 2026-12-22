@@ -50,7 +50,7 @@ column 1, row 0 with extent 2 columns by 2 rows, the serialized corners are
 
 ## Scope, API and compatibility
 
-Proposed Rust scope is `write_grayscale_presentation_state(request: &GspsWriteRequest<'_>) -> Result<Vec<u8>, PresentationStateWriteError>`
+The Rust API is `write_grayscale_presentation_state(request: &GspsWriteRequest<'_>) -> Result<Vec<u8>, PresentationStateError>`
 in `ocelli-dicom`. The request holds a `PresentationTarget`, output document
 identity, a bounded `PresentationArea`, exact positive vertical/horizontal
 ratio, linear modality parameters, supported window and explicit Presentation
@@ -69,6 +69,9 @@ can export fitted whole-frame display within this subset. Refuse an active
 state the product cannot describe faithfully, including unsupported crop or
 orientation, source replacement before export and an incompatible image.
 Use the folder viewer's local Rust export path and existing download handling.
+If the preview's manual invert after byte quantisation differs on an
+actual source sample from the DICOM presentation LUT before quantisation,
+refuse the export and tell the operator how to clear that inversion.
 
 ## Consumer and provider map
 
@@ -158,7 +161,8 @@ No new deviation proposed.
 
 ## LLD impact
 
-DICOM ingest and presentation-state availability. Also update the showcase workflow catalogue and document export notes.
+`docs/lld/dicom-ingest.md` and `docs/lld/feature-availability.md`. Also
+update the showcase workflow catalogue and document export notes.
 
 ## User-facing documentation impact
 

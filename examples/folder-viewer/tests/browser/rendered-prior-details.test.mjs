@@ -65,6 +65,7 @@ test("document and segmentation routes preserve their separate admitted source a
     ["capture-volume", "rendered-capture-documents", ["local", "dicomweb"], ["A", "C"]],
     ["documents-workflow", "rendered-capture-documents", ["local"], []],
     ["gsps-apply-scoped", "presentation-state-provenance", ["local"], ["C"]],
+    ["gsps-export-scoped", "presentation-state-provenance", ["local"], ["C"]],
   ];
   assert.deepEqual([...rows.keys()], cases.map(([key]) => key));
   for (const [key, moreRow, sources, available] of cases) {
