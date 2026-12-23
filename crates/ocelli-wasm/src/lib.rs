@@ -100,6 +100,9 @@ mod video;
 #[cfg(all(feature = "volume-worker", any(test, target_arch = "wasm32")))]
 mod volume;
 
+#[cfg(all(feature = "volume-worker", any(test, target_arch = "wasm32")))]
+mod volume_inference;
+
 pub mod panic;
 
 // F-300. The decode module's facts record layout. Every build compiles it,

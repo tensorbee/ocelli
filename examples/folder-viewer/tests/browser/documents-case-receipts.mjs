@@ -21,7 +21,10 @@ const cases = {
     ["local-mono-and-rgb-exact-capture", "capture-local-stack", "#capture-rendered", "local"],
     ["local-sr-kos-save-reopen", "documents-workflow", "#load-marks", "local"],
   ],
-  "documents/gsps-browser": [["gsps-local-apply-capture-clear", "gsps-apply-scoped", "#load-marks", "local"]],
+  "documents/gsps-browser": [
+    ["gsps-local-apply-capture-clear", "gsps-apply-scoped", "#load-marks", "local"],
+    ["gsps-local-export-reapply", "gsps-export-scoped", "#export-gsps", "local"],
+  ],
   "documents/remote-capture": [["remote-stack-exact-capture", "capture-remote-stack", "#capture-rendered", "dicomweb"]],
   "documents/volume-capture": [["local-volume-exact-capture", "capture-volume", "#capture-rendered", "local"]],
   [remoteVolumeInvocation]: [[remoteVolumeName, "capture-volume", "#capture-rendered", "dicomweb"]],
@@ -174,6 +177,14 @@ function qualifyProvider(workflow, witness, requestedTier) {
     assert(Number.isInteger(witness?.renderers) && witness.renderers > 0 && witness.adapterAttempts === 0 &&
       witness.webglAttempts === 0 && Number.isSafeInteger(witness.revision) && witness.revision > 0,
     "remote capture lacks matching physical CPU publication");
+    return "C";
+  }
+  if (workflow === "gsps-export-scoped") {
+    assert.deepEqual(witness, {
+      route: "local-gsps-export-reapply", sopClass: "1.2.840.10008.5.1.4.1.1.11.1",
+      corners: [[1, 1], [4, 3]], window: [104, 16, "LINEAR"], polarity: "IDENTITY",
+      matchingRaster: true, refusedGeometry: true, ignoredStaleReply: true, refusedInexactInvert: true,
+    });
     return "C";
   }
   const route = workflow === "gsps-apply-scoped" ? "local-gsps-canvas-2d" : "local-stack-canvas-2d";

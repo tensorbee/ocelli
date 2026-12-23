@@ -1582,6 +1582,7 @@
         <summary>Documents</summary>
         <div class="row">
           <button type="button" id="load-marks">Load document</button>
+          <button type="button" id="export-gsps">Export GSPS</button>
           <button type="button" id="capture-rendered">Capture rendered image</button>
           <button type="button" id="clear-presentation">Clear presentation state</button>
         </div>
@@ -6143,6 +6144,7 @@ document.getElementById("redo-button").addEventListener("click", () => {
   redoAnnotations();
 });
 document.getElementById("save-marks").addEventListener("click", saveMarks);
+document.getElementById("export-gsps").addEventListener("click", exportGsps);
 document.getElementById("capture-rendered").addEventListener("click", captureRenderedImage);
 document.getElementById("clear-presentation").addEventListener("click", () => {
   const vp = activeViewport();
@@ -16553,6 +16555,80 @@ function settledLocalCaptureImage(vp) {
     !remoteOwns(vp) && !mprCell(vp) && !vp.signalDisplayed && !vp.signalRequest && !vp.tileMode &&
     !videoImage(image) && !vp.dom.stage.hidden && vp.paintedFile === image.file &&
     !changedFiles.has(image.file) && vp.paintedKey === cacheKey(image, vp) ? image : null;
+}
+
+function canExportGsps(vp, image) {
+  return vp.zoomMode === "fit" && !turnedOrFlipped(vp) && !vp.panX && !vp.panY &&
+    !vp.presentationState && !vp.displayFilter && !vp.grey?.filterCode &&
+    vp.grey?.channels === 1 && !vp.interpolation && !vp.interpTrial &&
+    !vp.overlayBits && vp.shutterState === "none" &&
+    !segEditRevision(image, vp) && !(acquiredSeg && acquiredSegRevision(image, vp));
+}
+
+async function exportGsps() {
+  const vp = activeViewport();
+  const image = vp && settledLocalCaptureImage(vp);
+  if (!image?.info.monochrome) {
+    status.textContent = "Select a settled local grayscale image to export GSPS.";
+    return;
+  }
+  if (!canExportGsps(vp, image)) {
+    status.textContent = "Export GSPS requires a fitted, untransformed grayscale image without active overlays or filters.";
+    return;
+  }
+  const shown = vp.shownWindow;
+  const window = [Number(shown?.center), Number(shown?.width)];
+  if (!shown?.center || !shown.width || !window.every(Number.isFinite) || window[1] <= 0) {
+    status.textContent = "The displayed window could not be exported.";
+    return;
+  }
+  const now = new Date();
+  const settings = new TextEncoder().encode(JSON.stringify({
+    series: newUid(), instance: newUid(),
+    date: String(now.getFullYear()).padStart(4, "0") + twoDigits(now.getMonth() + 1) + twoDigits(now.getDate()),
+    time: twoDigits(now.getHours()) + twoDigits(now.getMinutes()) + twoDigits(now.getSeconds()),
+    window, function: shown.fn, invert: vp.invert
+  }));
+  const header = new DataView(new ArrayBuffer(12));
+  if (!image.file.size || image.file.size + settings.length + header.byteLength > 1024 * 1024 * 1024) {
+    status.textContent = "The source exceeds the viewer limit.";
+    return;
+  }
+  header.setUint32(0, image.file.size, true);
+  header.setUint32(4, settings.length, true);
+  header.setUint32(8, image.frame, true);
+  const request = { generation: currentGeneration, revision: vp.paintedRevision, abort: new AbortController() };
+  vp.pendingGspsExport?.abort.abort();
+  vp.pendingGspsExport = request;
+  const current = () => vp.pendingGspsExport === request && activeViewport() === vp &&
+    request.generation === currentGeneration && request.revision === vp.paintedRevision &&
+    settledLocalCaptureImage(vp) === image && canExportGsps(vp, image);
+  try {
+    const response = await fetch("/presentation-state/export", {
+      method: "POST",
+      body: new Blob([header, image.file, settings], { type: "application/octet-stream" }),
+      signal: request.abort.signal
+    });
+    if (!current() || !response.ok || response.headers.get("Content-Type") !== "application/dicom") {
+      void response.body?.cancel().catch(() => {});
+      if (current()) {
+        const name = response.headers.get("X-Ocelli-Error");
+        status.textContent = name === "presentation-state-invert"
+          ? "Turn off Invert before exporting this GSPS. The current inversion changes how some pixels round."
+          : name && /^presentation-state-[a-z0-9-]+$/u.test(name)
+            ? "GSPS export refused (" + name + ")." : "The GSPS could not be exported.";
+      }
+      return;
+    }
+    const bytes = await response.arrayBuffer();
+    if (!current()) return;
+    downloadDocument({ bytes, name: "presentation-state.dcm" });
+    status.textContent = "Downloaded the GSPS.";
+  } catch {
+    if (current()) status.textContent = "The GSPS could not be exported.";
+  } finally {
+    if (vp.pendingGspsExport === request) vp.pendingGspsExport = null;
+  }
 }
 
 function downloadCapture(capture) {

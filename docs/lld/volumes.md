@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129
-**Last updated:** 2026-12-21
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132
+**Last updated:** 2026-12-22
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -736,3 +736,16 @@ texels under `Background::Mask`. `RenderGraph::show_slab` uploads one thick slab
 `slab_samples`. `RenderGraph::show_fusion` samples both volumes through
 `sample_world` and does not publish a fused CPU image. Pixels stay in the
 store and do not cross the worker boundary.
+
+## Worker-local model input and output
+
+A worker caller supplies one fixed-shape float32 model input, output and
+their ONNX names. The volume worker checks the live cell generation
+before binding and again after runtime work and cleanup. It rejects
+expired generations, incompatible tensor metadata and an occupied
+destination. The provider and its matching Asyncify runtime are fetched
+from the viewer's own origin as needed. The volume worker's page messages
+carry no GPU tensor handles or inference result buffers.
+
+This provider accepts prepared storage buffers. Volume extraction and
+image prompts are separate callers.

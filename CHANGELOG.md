@@ -8,6 +8,11 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- In the Folder viewer, use **Annotations**, then **Documents** and
+  **Export GSPS** to save the window, polarity and pixel aspect of a
+  fitted local grayscale frame. Rust callers can also write supported
+  cropped displays and bounded graphics.
+
 - Rust callers can use `RegistrationRefinement` to refine translation from
   an existing affine between comparable scalar volumes on the shared WebGPU
   device. WebGL2 and CPU report refinement unavailable.

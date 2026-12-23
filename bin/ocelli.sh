@@ -536,6 +536,8 @@ run_gate() {
       for temporal_tier in $temporal_tiers; do
         OCELLI_F255_TIER="$temporal_tier" node \
           "$ROOT/examples/folder-viewer/tests/browser/volume-ray-4d.mjs" || return 1
+        node "$ROOT/examples/folder-viewer/tests/browser/gpu-tensor-provider.mjs" \
+          "$temporal_tier" || return 1
       done
       local frame_rail_tree
       frame_rail_tree="$(git write-tree)" || return 1

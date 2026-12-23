@@ -24,9 +24,15 @@ test("local capture, GSPS and non-rendering document reopen preserve distinct sc
   assert.equal(result.scopedObservations[0].tier, undefined);
   const gsps = normalizeDocuments(...input("gsps-browser", [
     ["gsps-local-apply-capture-clear", "#load-marks", { route: "local-gsps-canvas-2d" }],
+    ["gsps-local-export-reapply", "#export-gsps", {
+      route: "local-gsps-export-reapply", sopClass: "1.2.840.10008.5.1.4.1.1.11.1",
+      corners: [[1, 1], [4, 3]], window: [104, 16, "LINEAR"], polarity: "IDENTITY",
+      matchingRaster: true, refusedGeometry: true, ignoredStaleReply: true, refusedInexactInvert: true,
+    }],
   ]));
   assert.equal(gsps.viewerEvidence[0].source, "local");
   assert.equal(gsps.viewerEvidence[0].provider, "cpu");
+  assert.equal(gsps.viewerEvidence[1].workflow, "gsps-export-scoped");
 });
 test("remote render witness and local held volume provider survive normalized case typing", () => {
   const remote = normalizeDocuments(...input("remote-capture", [

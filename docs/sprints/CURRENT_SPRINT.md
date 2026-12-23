@@ -1,37 +1,42 @@
-# Current sprint, S61
+# Current sprint, S62
 
-**Milestone**: M15, The WebGPU compute subsystem.
-**Branch**: `sprint/s61`
+**Milestone**: M16, Prompted segmentation and standards-native annotations.
+**Branch**: `sprint/s62`
 **Opened**: 2026-12-22
-**Goal**: Registration refinement kernels.
+**Goal**: ONNX Runtime Web on WebGPU with GPU-resident tensors, GSPS write.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-130 | E31.6 | Registration refinement kernels | Rust | 10w | done |
+| F-132 | E32.1 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w | done |
+| F-139 | E34.1 | GSPS write | Rust | 6w | done |
 
 ## What this sprint is
 
-F-130 adds compute kernels that refine an existing registration between
-volumes. If refinement gains a viewer action, place it with the
-registration comparison in Compare.
+F-132 establishes the ONNX Runtime Web WebGPU path for prompted segmentation
+with a GPU-resident model input. F-139 adds Grayscale Softcopy Presentation
+State writing. Place any viewer GSPS export in Annotations alongside the
+related document actions.
 
 ## What is carried in
 
-S60 closed at tag `s60` with F-129 complete. Nothing was carried forward.
+S61 closed at tag `s61` with F-130 complete.
 
 ## Dependency order
 
-F-130 depends on F-127, which is complete.
+F-132 depends on F-125, which is complete. F-139 depends on F-094, which is
+complete. Both stories can start design independently.
 
 ## The defect class this sprint is exposed to
 
-Swapping the fixed and moving volumes can reverse the correction.
-Mixing voxel indices with patient-space distances can shift the result
-on anisotropic volumes even when a unit-spacing fixture looks correct.
+A tensor can have the expected byte size while swapping axes or referring to
+an obsolete GPU buffer. A GSPS export can parse successfully while referencing
+the wrong source instance or applying display transforms in the wrong order.
 
 ## What done means
 
-Verify refinement on synthetic inputs with a known nonzero displacement.
-Use asymmetric geometry and anisotropic spacing to distinguish a
-correct update from a reversed or mis-scaled update. Verify WebGPU
-execution and the declared behavior on WebGL2 and CPU.
+Exercise the WebGPU execution provider with a GPU-resident input and
+independently known values that distinguish tensor axes. Verify the declared
+behavior on the other tiers. Read back a written GSPS document with an
+independent reader and verify source references and the represented presentation
+state. If a viewer export is delivered, exercise it through Annotations and
+update the capability matrix and browser workflow coverage.

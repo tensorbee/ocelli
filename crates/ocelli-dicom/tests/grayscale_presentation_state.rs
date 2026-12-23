@@ -6,10 +6,11 @@ use dicom_object::mem::InMemElement;
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 use ocelli_core::Stored;
 use ocelli_dicom::{
-    GrayscalePresentationState, PresentationArea, PresentationGraphic, PresentationStateError,
-    PresentationTarget, parse_part10, read_grayscale_presentation_state,
+    GrayscalePresentationState, GspsWriteRequest, PresentationArea, PresentationGraphic,
+    PresentationStateError, PresentationTarget, StudyIdentity, parse_part10,
+    read_grayscale_presentation_state, write_grayscale_presentation_state,
 };
-use ocelli_pixel::PhotometricInterpretation;
+use ocelli_pixel::{PhotometricInterpretation, PresentationLutShape, VoiFunction};
 
 const GSPS: &str = "1.2.840.10008.5.1.4.1.1.11.1";
 const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -383,5 +384,223 @@ fn accepts_plain_pixel_polyline_and_text_in_declared_layer_order()
             PresentationGraphic::Polyline(vec![[0.5, 0.5], [2.5, 1.5]]),
         ]
     );
+    Ok(())
+}
+
+fn write_request<'a>(
+    identity: &'a StudyIdentity,
+    graphics: &'a [PresentationGraphic],
+) -> GspsWriteRequest<'a> {
+    let source = PresentationTarget {
+        frame: 1,
+        frames: 2,
+        columns: 3,
+        rows: 2,
+        ..target()
+    };
+    GspsWriteRequest {
+        source,
+        study_identity: identity,
+        output_series: "2.25.2585",
+        output_instance: STATE,
+        date: "20261222",
+        time: "121314",
+        area: PresentationArea {
+            column: 1,
+            row: 0,
+            columns: 2,
+            rows: 2,
+            spacing: [2., 3.],
+        },
+        pixel_aspect_ratio: [2, 3],
+        rescale: [2., 0.],
+        window: [3., 6.],
+        function: VoiFunction::LinearExact,
+        polarity: PresentationLutShape::Inverse,
+        graphics,
+    }
+}
+
+#[test]
+fn gsps_writes_reference_and_area() -> Result<(), Box<dyn std::error::Error>> {
+    let identity = StudyIdentity::default();
+    let request = write_request(&identity, &[PresentationGraphic::Point([1.5, 0.5])]);
+    let bytes = write_grayscale_presentation_state(&request)?;
+    let parsed = parse_part10(&bytes)?;
+    let state = read_grayscale_presentation_state(&parsed)?;
+    assert_eq!(state.select(request.source)?, request.area);
+    assert_eq!(state.pixel_aspect_ratio(), Some([2, 3]));
+    assert_eq!(state.graphics(), request.graphics);
+    // PS3.3 C.11.1 and C.11.2.1.3.2: stored 1 maps to 2, then
+    // (2 - 3) / 6 + 1/2 is 1/3. INVERSE makes its display byte 170.
+    assert_eq!(
+        state.chain().apply(Stored(1.)).0.round().to_bits(),
+        170_f32.to_bits()
+    );
+    let object = parsed.object();
+    assert_eq!(object.meta().media_storage_sop_class_uid(), GSPS);
+    assert_eq!(object.element(Tag(0x0020, 0x000e))?.to_str()?, "2.25.2585");
+    assert!(matches!(
+        state.select(PresentationTarget {
+            frame: 0,
+            ..request.source
+        }),
+        Err(PresentationStateError::Reference)
+    ));
+    Ok(())
+}
+
+#[test]
+fn gsps_write_round_trips_supported_state() -> Result<(), Box<dyn std::error::Error>> {
+    let identity = StudyIdentity::default();
+    let graphics = [
+        PresentationGraphic::Polyline(vec![[1.5, 0.5], [2.5, 1.5], [1.5, 0.5]]),
+        PresentationGraphic::Text {
+            anchor: [2., 1.],
+            anchor_visible: true,
+            text: "Synthetic µ\r\nSecond line".to_owned(),
+        },
+    ];
+    let request = write_request(&identity, &graphics);
+    let request = GspsWriteRequest {
+        source: PresentationTarget {
+            frame: 0,
+            frames: 1,
+            photometric: PhotometricInterpretation::Monochrome1,
+            ..request.source
+        },
+        polarity: PresentationLutShape::Identity,
+        rescale: [2., -0.],
+        ..request
+    };
+    let parsed = parse_part10(&write_grayscale_presentation_state(&request)?)?;
+    let state = read_grayscale_presentation_state(&parsed)?;
+    assert_eq!(state.select(request.source)?, request.area);
+    assert_eq!(state.graphics(), graphics);
+    assert!(!state.chain().inverts());
+    assert_eq!(
+        state.chain().apply(Stored(1.)).0.round().to_bits(),
+        85_f32.to_bits()
+    );
+    Ok(())
+}
+
+#[test]
+fn gsps_writer_refuses_before_output() -> Result<(), Box<dyn std::error::Error>> {
+    use PresentationStateError::{Annotation, DisplayArea, Reference, Transform, Voi};
+    let identity = StudyIdentity::default();
+    let request = write_request(&identity, &[]);
+    let unsupported_graphic = [PresentationGraphic::Point([4., 1.])];
+    let bad_text = [PresentationGraphic::Text {
+        anchor: [1.5, 0.5],
+        anchor_visible: true,
+        text: "Synthetic\nSecond line".to_owned(),
+    }];
+    let failures = [
+        (
+            GspsWriteRequest {
+                output_series: SERIES,
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                output_series: SOURCE,
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                output_instance: STUDY,
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                output_instance: "1.2.840.10008.99",
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                date: "20260229",
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                source: PresentationTarget {
+                    frame: 2,
+                    ..request.source
+                },
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                source: PresentationTarget {
+                    photometric: PhotometricInterpretation::Rgb,
+                    ..request.source
+                },
+                ..request
+            },
+            Reference,
+        ),
+        (
+            GspsWriteRequest {
+                area: PresentationArea {
+                    columns: 0,
+                    ..request.area
+                },
+                ..request
+            },
+            DisplayArea,
+        ),
+        (
+            GspsWriteRequest {
+                pixel_aspect_ratio: [3, 2],
+                ..request
+            },
+            DisplayArea,
+        ),
+        (
+            GspsWriteRequest {
+                rescale: [f32::NAN, 0.],
+                ..request
+            },
+            Transform,
+        ),
+        (
+            GspsWriteRequest {
+                window: [3., 0.],
+                ..request
+            },
+            Voi,
+        ),
+        (
+            GspsWriteRequest {
+                graphics: &unsupported_graphic,
+                ..request
+            },
+            Annotation,
+        ),
+        (
+            GspsWriteRequest {
+                graphics: &bad_text,
+                ..request
+            },
+            Annotation,
+        ),
+    ];
+    for (input, expected) in failures {
+        assert_eq!(write_grayscale_presentation_state(&input), Err(expected));
+    }
+    assert!(!write_grayscale_presentation_state(&request)?.is_empty());
     Ok(())
 }

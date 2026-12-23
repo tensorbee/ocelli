@@ -10477,3 +10477,82 @@ open. Codex owns the remaining work per the operator assignment recorded in
 that sprint's intake. The representative GPU-less incumbent workload and
 coverage acceptance are outstanding. The three benchmark runners remain
 available for the CPU raster that already landed.
+
+## F-139, grayscale presentation state write and export, completed 2026-12-22
+
+**What was built.** The Rust DICOM writer emits one supported image or frame
+reference, its scale-to-fit displayed area and aspect, the rescale and VOI
+window, an explicit presentation LUT shape and bounded graphics. The
+Folder viewer exports the window, polarity and aspect of a settled fitted
+local grayscale frame from Annotations. The source and display revision
+must still match when the download publishes.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom` and `ocelli-folder-viewer`.
+
+**Tests added.** Rust round-trip and refusal fixtures, independent pydicom
+readback and browser acceptance for a changed window, stale source,
+unsupported geometry and a half-bin manual inversion refusal.
+
+**Fixture provenance.** Synthetic image identity, geometry, pixel values and
+LUT values derived from DICOM PS3.3 C.10.4, C.10.5, C.11.1, C.11.2, C.11.6
+and C.11.11. No patient study was used in the new checks.
+
+**Verification.** The Rust GSPS fixture detected a zero-based frame
+ordinal mutation. The restored multiframe output passed independent
+pydicom checks. The release browser downloaded the selected window and
+reapplied identical grayscale pixels. The second independent review
+found zero defects, smells and nitpicks.
+
+**Tier coverage.** Rust serialization is CPU metadata work. The standing
+viewer case qualifies the local CPU grayscale canvas. Tiers A and B
+have no qualified viewer case for this route.
+
+**LLD updated.** DICOM ingest, feature availability and index.
+
+**User-facing documentation.** README, Use, More and the changelog describe
+the supported export.
+
+## F-132, GPU-resident ONNX inference, completed 2026-12-22
+
+**What was built.** The private volume worker binds ONNX Runtime Web to
+the active renderer's WebGPU device. Rust retains input and output
+storage buffers and validates their layout, viewport generation and
+device identity. The worker binds the preallocated GPU tensors, serializes
+access to the runtime and rejects duplicate destinations and stale results.
+The viewer serves the pinned runtime and its matching Asyncify module on
+its own origin.
+
+**HLD sections implemented.** Sections 31 and 32.
+
+**Deviations.** Existing D-07 and D-27.
+
+**Crates / packages modified.** `ocelli-wasm` and the Folder viewer.
+
+**Tests added.** Checked tensor extents, a Chrome volume-worker proof on all
+three tiers, a stale cell generation, a recovered physical WebGPU device,
+a duplicate destination, wrong shape and foreign buffer refusals, and an
+observer negative control for unexpected worker messages.
+
+**Fixture provenance.** A synthetic ONNX IR 8, opset 13 Transpose and Add
+graph with two literal input and expected score vectors. The scores are
+derived by hand from the two-dimensional transpose and six constant biases.
+
+**Verification.** The Rust extent fixture and 87 existing volume-worker
+tests passed. Chrome 159.0.8154.113 observed six model dispatches and zero
+new inference devices during the initial Tier A proof. The same provider
+rejected old leases after renderer recovery and ran on the new physical
+device. WebGL2 and CPU refused before loading ONNX Runtime Web. The final
+independent review found zero defects, smells and nitpicks.
+
+**Tier coverage.** Tier A binds resident tensors on the renderer's device.
+Tiers B and C report inference unavailable.
+
+**LLD updated.** GPU ownership, volumes, feature availability and index.
+
+**User-facing documentation.** README describes the worker capability
+and its tier limits. The Images controls for prompted segmentation
+belong to the later interaction story.

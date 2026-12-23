@@ -1,5 +1,8 @@
 //! The single-image Grayscale Softcopy Presentation State subset, PS3.3 A.33.1.
 
+mod write;
+pub use write::{GspsWriteRequest, write_grayscale_presentation_state};
+
 use std::borrow::Cow;
 
 use dicom_core::VR;
@@ -80,6 +83,7 @@ pub struct GrayscalePresentationState {
 }
 
 /// The actual selected source for a presentation-state application.
+#[derive(Clone, Copy)]
 pub struct PresentationTarget<'a> {
     pub study: &'a str,
     pub series: &'a str,
@@ -337,6 +341,12 @@ fn capture_ratio(value: &InMemElement) -> Option<[i32; 2]> {
     let [row, column] = terms.as_ref() else {
         return None;
     };
+    presentation_pixel_aspect_ratio([row, column])
+}
+
+/// Reduce two positive DICOM decimal spacings to an exact vertical and
+/// horizontal pixel aspect ratio within the signed 32-bit IS bounds.
+pub fn presentation_pixel_aspect_ratio([row, column]: [&str; 2]) -> Option<[i32; 2]> {
     let (mut row, row_scale) = decimal_term(row)?;
     let (mut column, column_scale) = decimal_term(column)?;
     let exponent = row_scale.abs_diff(column_scale);

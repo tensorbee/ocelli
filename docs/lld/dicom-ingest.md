@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124
-**Last updated:** 2026-12-20
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139
+**Last updated:** 2026-12-22
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -830,3 +830,13 @@ returns the crop, graphic coordinates and exact pixel aspect when it fits
 DICOM integer storage. A refused presentation state leaves the accepted
 raster in place. Successful DICOMweb stack activation clears the applied
 local state and cancels an unfinished local preview.
+
+`write_grayscale_presentation_state` accepts a `GspsWriteRequest` for the
+same single-image subset and returns a complete Explicit VR Little Endian
+Part 10 object. It retains study identity and the reference to the
+original series, SOP instance and selected frame. The caller supplies
+separate output identifiers and creation date and time. The writer
+converts zero-based displayed-area coordinates and frame indices to
+DICOM numbering, writes a relative vertical and horizontal aspect, and
+checks the rescale, window, polarity and bounded graphics through the
+reader's validation rules before returning bytes.

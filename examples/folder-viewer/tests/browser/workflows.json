@@ -3622,6 +3622,53 @@
       ]
     },
     {
+      "workflow": "gsps-export-scoped",
+      "moreRow": "presentation-state-provenance",
+      "features": [
+        "F-139"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "No WebGPU result is qualified for this route."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "No WebGL2 result is qualified for this route."
+        },
+        "C": {
+          "state": "available",
+          "reason": "The export was decoded independently and reapplied to the selected CPU grayscale canvas.",
+          "evidence": {
+            "invocation": "documents/gsps-browser",
+            "case": "gsps-local-export-reapply",
+            "source": "local"
+          }
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Single-target grayscale presentation state export",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#export-gsps",
+      "cases": [
+        {
+          "invocation": "documents/gsps-browser",
+          "case": "gsps-local-export-reapply",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/documents.mjs",
+          "tier": "C"
+        }
+      ]
+    },
+    {
       "workflow": "filter-local",
       "moreRow": "display-filters",
       "features": [

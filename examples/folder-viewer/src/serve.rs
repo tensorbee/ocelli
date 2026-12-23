@@ -29,10 +29,11 @@ use crate::measure::{
     parse_spline_body, region_extent, region_json, spline_json_with_scratch,
 };
 use crate::preview::{
-    CornerTokens, PreviewDecodeRefusal, ShutterState, decode_held, decode_held_with_status,
-    decode_ticks, headers_json_with_recorded_order, inspect_post, merge_worker_phases, note_lookup,
-    note_write, phases, preview_frame_with_status, profiling, render_grayscale_presentation,
-    render_held, reset_phases, validate_frame_request,
+    CornerTokens, PresentationExport, PreviewDecodeRefusal, ShutterState, decode_held,
+    decode_held_with_status, decode_ticks, export_grayscale_presentation,
+    headers_json_with_recorded_order, inspect_post, merge_worker_phases, note_lookup, note_write,
+    phases, preview_frame_with_status, profiling, render_grayscale_presentation, render_held,
+    reset_phases, validate_frame_request,
 };
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
 use crate::segmentation::{self, AcquiredSegFrame, BasePreview, NativeSegError};
@@ -664,7 +665,7 @@ fn route(
             retire_request_body(charge, request.body);
             (reply, None)
         }
-        ("POST", "/presentation-state") => {
+        ("POST", "/presentation-state" | "/presentation-state/export") => {
             (presentation_route(viewer, request, stream, charge), None)
         }
         ("POST", "/waveform") => (waveform_route(viewer, request, stream, charge), None),
@@ -1262,6 +1263,34 @@ fn library_reply_through(
             "library",
             "rendered capture is not built. Run npm run build -w @ocelli/folder-viewer in the repository",
         ),
+        "/lib/gpu-inference.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/gpu-inference.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "GPU inference is not built. Run npm run build -w @ocelli/folder-viewer",
+        ),
+        "/lib/onnxruntime-web/ort.webgpu.min.mjs"
+        | "/lib/onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs"
+        | "/lib/onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm"
+        | "/lib/onnxruntime-web/LICENSE" => {
+            let name = path.rsplit_once('/').map_or("", |(_, name)| name);
+            let content_type = match name {
+                "ort-wasm-simd-threaded.asyncify.wasm" => "application/wasm",
+                "LICENSE" => "text/plain; charset=utf-8",
+                _ => "text/javascript; charset=utf-8",
+            };
+            (
+                Some(LibraryPayload::File(
+                    root.join("examples/folder-viewer/dist/onnxruntime-web")
+                        .join(name),
+                )),
+                content_type,
+                "library",
+                "ONNX Runtime Web is not built. Run npm run build -w @ocelli/folder-viewer",
+            )
+        }
         // The compiled-in marks script, served from the same shared cache
         // as the `/lib/` files instead of copied per request. There is no
         // file behind the static entry, so the error code and message are
@@ -4050,8 +4079,9 @@ fn presentation_error(code: &'static str) -> Reply {
     text_reply(400, Some(code), "the presentation state was refused")
 }
 
-/// Three little-endian u32 fields plus the exact two Part 10 objects.
-fn presentation_inputs(body: &[u8]) -> Result<(&[u8], &[u8], u32), &'static str> {
+/// Three little-endian u32 fields, the source Part 10 object and either a
+/// presentation state object or the parameters for a new one.
+fn presentation_inputs(body: &[u8], state_cap: usize) -> Result<(&[u8], &[u8], u32), &'static str> {
     const HEADER: usize = 12;
     const BAD: &str = "presentation-state-envelope";
     let word = |at: usize| {
@@ -4066,7 +4096,7 @@ fn presentation_inputs(body: &[u8]) -> Result<(&[u8], &[u8], u32), &'static str>
         .and_then(|len| usize::try_from(len).ok())
         .ok_or(BAD)?;
     let frame = word(8).ok_or(BAD)?;
-    if state_len > PRESENTATION_STATE_CAP {
+    if state_len > state_cap {
         return Err("presentation-state-size");
     }
     let total = HEADER
@@ -4089,7 +4119,9 @@ fn presentation_route(
     stream: Option<&TcpStream>,
     charge: &BodyCharge<'_>,
 ) -> Reply {
-    if let Err(reason) = presentation_inputs(&request.body) {
+    let export = request.path == "/presentation-state/export";
+    let cap = if export { 1024 } else { PRESENTATION_STATE_CAP };
+    if let Err(reason) = presentation_inputs(&request.body, cap) {
         retire_request_body(charge, request.body);
         return presentation_error(reason);
     }
@@ -4100,7 +4132,11 @@ fn presentation_route(
     };
     let inflight = viewer.inflight_counter();
     let Some((reply, body)) = permit.call(move || {
-        let result = presentation_reply(&request.body, inflight);
+        let result = if export {
+            presentation_export_reply(&request.body, cap)
+        } else {
+            presentation_reply(&request.body, inflight)
+        };
         (result, request.body)
     }) else {
         return busy_reply();
@@ -4112,6 +4148,14 @@ fn presentation_route(
     }
 }
 
+fn presentation_export_reply(body: &[u8], cap: usize) -> Result<Reply, &'static str> {
+    let (source, settings, frame) = presentation_inputs(body, cap)?;
+    let settings: PresentationExport =
+        serde_json::from_slice(settings).map_err(|_| "presentation-state-envelope")?;
+    let output = export_grayscale_presentation(source, frame, &settings)?;
+    Ok(bare(200, "application/dicom", output))
+}
+
 fn presentation_reply(
     body: &[u8],
     inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -4121,7 +4165,7 @@ fn presentation_reply(
         read_grayscale_presentation_state,
     };
     const SIZE: &str = "presentation-state-size";
-    let (source, document, frame) = presentation_inputs(body)?;
+    let (source, document, frame) = presentation_inputs(body, PRESENTATION_STATE_CAP)?;
     let parsed = parse_part10_with_limits(
         document,
         &ParseLimits {

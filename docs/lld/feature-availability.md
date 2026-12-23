@@ -1,6 +1,6 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333, F-126, F-127, F-128, F-131, F-129, F-130
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284, F-241, F-283, F-253, F-255, F-260, F-254, F-256, F-251, F-264, F-259, F-261, F-257, F-258, F-262, F-300, F-301, F-313, F-314, F-310, F-325, F-121, F-122, F-331, F-332, F-123, F-124, F-333, F-126, F-127, F-128, F-131, F-129, F-130, F-139, F-132
 **Last updated:** 2026-12-22
 
 The contract every tier-gated feature declares, and the distinction between a
@@ -41,6 +41,7 @@ of any of them.
 | `RenderGraph::show_fusion` | F-056 in `ocelli-render` | Two volumes that share a frame of reference. Tier A and tier B draw them when a preserving float sample format and the `Rgba16Float` window target can be bound. Otherwise the bind returns `FusionError::Unavailable` and writes no CPU image. Tier C returns `FusionError::TierCUnavailable` before a sample is read and writes no CPU image |
 | Full-resolution MPR reslice | F-129 in `ocelli-compute` and the volume worker | Tier A admits standalone named and oblique planes from complete integer Folder and DICOMweb series within the device budget and the selected window's precision bound. Tiers B and C and ineligible Tier A requests use the established CPU reslice where applicable. The worker reports the provider of the committed plane. |
 | Registration refinement | F-130 in `ocelli-compute` | Tier A supports a bounded local translation step about a caller-supplied affine for comparable scalar grids. Tier B, Tier C and Tier A without compute return `ComputeError::Unavailable`. The entry point is a Rust library API. |
+| GPU-resident ONNX inference | F-132 in the private volume worker | Tier A binds fixed-shape float32 input and output buffers on the renderer's WebGPU device. Tier B and Tier C refuse inference. The provider has no Images control. |
 | Volume ray `VOLUME_3D` | F-X005 in `ocelli-render` | Tier A and tier B run the existing fragment ray. Tier C returns `TierCUnavailable` from `volume_ray_admission` before a sample is read and writes no colour buffer. There is no CPU ray |
 | Orthographic volume camera | F-255 in `ocelli-render` and the volume worker | Tier A uses a WebGPU cell surface. Tier B uses the WebGL2 worker surface with its own atlas and target limits. Both tiers select a level, account for atlas residency under the graph budget and prefetch along the Depth control's axis. The worker checks the complete ready set before staging a ray row. Tier C reports `tier-c-unavailable` before allocating any ray bricks and keeps the previous display. |
 | 3D appearance | F-256 in the folder viewer and volume worker | A committed 3D cell on tier A or B offers Flat or Ramp opacity, Grayscale or RGB Stops, ambient and diffuse shade, and up to six patient-space clips. A refused change keeps the last accepted appearance. Tier C keeps its previous view and leaves these controls unavailable. |
@@ -492,6 +493,13 @@ capture its applied crop, display values and pixel aspect when the exact
 ratio fits DICOM integer storage. Pixel-coordinate graphic ink remains in
 its separate display layer. Reopening a local single-frame grayscale
 Secondary Capture uses its pixel aspect for display fit.
+
+Export GSPS in Annotations writes the admitted window, polarity and
+pixel aspect of one settled, fitted local grayscale frame through the
+native writer. The browser checks the selected frame and display revision
+again before publishing a download. The native path refuses padding and
+manual inversion when reflecting quantised bytes would differ from
+the GSPS presentation LUT for a stored sample.
 
 The standing viewer browser gate runs these document controls with
 independent pydicom readback. It exercises CPU volume capture by

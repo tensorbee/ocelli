@@ -1,6 +1,6 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130, F-132
 **Last updated:** 2026-12-22
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
@@ -497,3 +497,20 @@ does not contain that substring. `web-sys` is a dependency of `ocelli-wasm` only
 `ocelli-render` does not name `web_sys`. The size budget is re-baselined from
 the measurement in `ci/wasm-size-budget.json`. `docs/lld/build-targets.md`
 records that number. Gate A4 stays open.
+
+## ONNX Runtime Web tensor ownership
+
+The private volume worker prepares dense float32 tensor buffers on its
+existing Tier A device. The Rust lease holds the storage and the
+`DeviceIdentity` of the renderer generation. Admission checks the logical
+extent and padded allocation against device limits. Rust checks both
+leases against the active viewport and device before their opaque
+JavaScript handles are borrowed. The worker uses the renderer's existing
+WebGPU queue for inference submissions outside the render frame.
+
+ONNX Runtime Web binds the supplied GPU device and preallocated GPU buffers.
+The worker holds the input and output leases until submitted work and
+session cleanup settle. One runtime operation enters the Asyncify instance
+at a time. Destination writes are exclusive. Shared input reads may wait
+with separate outputs. There is no CPU fallback or inference readback in
+the product path.

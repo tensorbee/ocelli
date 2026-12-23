@@ -54,7 +54,14 @@ configured DICOMweb service.
   fallback preserves the same source-value rules. Region growing and
   display filters also have CPU implementations for use without compute
   shaders. Save supported marks, key
-  images and rendered views as DICOM documents.
+  images and rendered views as DICOM documents. Export the current fitted
+  local grayscale frame's window, polarity and aspect as a DICOM GSPS from
+  Annotations. The Rust GSPS writer also supports a bounded displayed area
+  and point, polyline and anchored text graphics.
+- The private volume worker can run a fixed-shape ONNX model with
+  GPU-resident input and output on the renderer's WebGPU device. WebGL2
+  and CPU report inference unavailable. The Folder viewer has no prompt
+  controls for inference.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

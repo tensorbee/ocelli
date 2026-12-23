@@ -338,3 +338,5 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-131 | Tier-B fallback path for every kernel | S59 | 8w | not measured | 2026-12-21 |
 | F-129 | Full-resolution MPR and oblique resampling on compute | S60 | 10w | not measured | 2026-12-21 |
 | F-130 | Registration refinement kernels | S61 | 10w | not measured | 2026-12-22 |
+| F-139 | GSPS write | S62 | 6w | not measured | 2026-12-22 |
+| F-132 | ONNX Runtime Web on WebGPU with GPU-resident tensors | S62 | 10w | not measured | 2026-12-22 |
