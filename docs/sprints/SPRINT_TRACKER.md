@@ -340,3 +340,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-130 | Registration refinement kernels | S61 | 10w | not measured | 2026-12-22 |
 | F-139 | GSPS write | S62 | 6w | not measured | 2026-12-22 |
 | F-132 | ONNX Runtime Web on WebGPU with GPU-resident tensors | S62 | 10w | not measured | 2026-12-22 |
+| F-140 | SNOMED CT and UCUM coded concept library | S63 | 6w | not measured | 2026-12-23 |

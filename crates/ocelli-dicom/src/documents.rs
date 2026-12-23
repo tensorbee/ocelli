@@ -2127,7 +2127,7 @@ fn encode_item(item: &ContentItem, relationship: Option<&str>) -> InMemDicomObje
             let meaning = item.unit_meaning.as_deref().unwrap_or(unit);
             let mut units = vec![
                 text(TAG_CODE_VALUE, VR::SH, unit),
-                text(TAG_CODING_SCHEME, VR::SH, "UCUM"),
+                text(TAG_CODING_SCHEME, VR::SH, crate::measurement_codes::UCUM),
                 text(TAG_CODE_MEANING, VR::LO, meaning),
             ];
             if let Some(version) = item.unit_version.as_deref() {
@@ -2398,7 +2398,7 @@ fn measurement_num(num: &ContentItem) -> InMemDicomObject {
                     TAG_UNITS,
                     vec![object(vec![
                         text(TAG_CODE_VALUE, VR::SH, unit),
-                        text(TAG_CODING_SCHEME, VR::SH, "UCUM"),
+                        text(TAG_CODING_SCHEME, VR::SH, crate::measurement_codes::UCUM),
                         text(TAG_CODE_MEANING, VR::LO, unit),
                     ])],
                 ),
@@ -3264,6 +3264,50 @@ mod tests {
             loaded.first().and_then(|item| item.unit.as_deref()),
             Some("mm")
         );
+    }
+
+    #[test]
+    fn typed_measurements_reach_the_tid1500_writer() -> TestResult {
+        use crate::{MeasurementConcept, MeasurementUnit, measurement_item};
+
+        for (concept, unit, expected_concept, expected_unit) in [
+            (
+                MeasurementConcept::Length,
+                MeasurementUnit::Millimeter,
+                "410668003",
+                "mm",
+            ),
+            (
+                MeasurementConcept::Area,
+                MeasurementUnit::SquareCentimeter,
+                "42798000",
+                "cm2",
+            ),
+            (
+                MeasurementConcept::Volume,
+                MeasurementUnit::CubicMicrometer,
+                "118565006",
+                "um3",
+            ),
+        ] {
+            let item = measurement_item(concept, unit, 12.5).ok_or("typed measurement")?;
+            let bytes = write_tid1500(&[item], &tid_source(), "2.25.10", "2.25.11")
+                .ok_or("typed report write")?;
+            let decoded = read_tid1500(&bytes).ok_or("typed report read")?;
+            let item = decoded.first().ok_or("typed NUM read")?;
+            assert_eq!(item.concept.scheme, "SCT");
+            assert_eq!(item.concept.value, expected_concept);
+            assert_eq!(item.unit.as_deref(), Some(expected_unit));
+            assert_eq!(item.number, Some(12.5));
+            assert!(bytes.windows(4).any(|window| window == b"UCUM"));
+        }
+        let mut supplied = num(7.5);
+        supplied.concept = code("99TEST", "OTHER", "External measurement");
+        supplied.unit = Some("s".to_owned());
+        let bytes = write_tid1500(&[supplied.clone()], &tid_source(), "2.25.10", "2.25.11")
+            .ok_or("free-form report write")?;
+        assert_eq!(read_tid1500(&bytes), Some(vec![supplied]));
+        Ok(())
     }
 
     fn tid_source() -> TidSource {

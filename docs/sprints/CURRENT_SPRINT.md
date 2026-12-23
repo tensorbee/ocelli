@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-133 | E32.2 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w | pending |
-| F-140 | E34.2 | SNOMED CT and UCUM coded concept library | Rust | 6w | pending |
+| F-140 | E34.2 | SNOMED CT and UCUM coded concept library | Rust | 6w | done |
 
 ## What this sprint is
 

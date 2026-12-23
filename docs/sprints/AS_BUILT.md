@@ -10556,3 +10556,38 @@ Tiers B and C report inference unavailable.
 **User-facing documentation.** README describes the worker capability
 and its tier limits. The Images controls for prompted segmentation
 belong to the later interaction story.
+
+## F-140, SNOMED CT and UCUM coded concept library, completed 2026-12-23
+
+**What was built.** Rust authors can create SR NUM content items for length,
+area and volume with typed SNOMED CT names and compatible UCUM units. The
+constructor refuses incompatible dimensions and nonfinite values. Both
+existing TID 1500 writers accept the same tree representation. The grouped
+writer preserves descriptive code meaning and the basic writer retains its
+compact label. Existing general-purpose SR codes remain supported.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`.
+
+**Tests added.** Literal catalog entries, every unit against all three
+concepts, nonfinite refusal, typed TID 1500 serialization and free-form
+compatibility.
+
+**Fixture provenance.** DICOM PS3.16 CIDs 7460 to 7462 and 7470 to 7472.
+Numeric values and report identities are synthetic.
+
+**Verification.** Native Rust tests and Folder viewer measurement
+regressions passed. Independent review passed with zero defects and
+smells. A square-to-cubic unit mutation failed. Independent pydicom
+readback confirmed the code sequences of a grouped report containing
+both a typed volume and a caller-supplied measurement.
+
+**Tier coverage.** No GPU dependency. No pixel arithmetic.
+
+**LLD updated.** DICOM ingest.
+
+**User-facing documentation.** README and changelog describe the Rust
+authoring API. Existing Folder viewer use and documentation still apply.

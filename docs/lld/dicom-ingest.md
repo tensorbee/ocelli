@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139
-**Last updated:** 2026-12-22
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140
+**Last updated:** 2026-12-23
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -57,6 +57,17 @@ The order is fixed by DICOM PS3.10 sections 7 and 7.1.
 
 There is no retry with Explicit VR Little Endian and no alternate-syntax
 fallback.
+
+## Coded SR measurements
+
+Rust authors use `measurement_item` to build an SR NUM with a
+`MeasurementConcept`, a compatible `MeasurementUnit` and a finite numeric
+value. The catalog uses SNOMED CT concepts from PS3.16 CIDs 7470 to 7472 and
+UCUM units from CIDs 7460 to 7462. The value arrives in the requested unit.
+The grouped writer preserves the unit meaning, while the basic TID 1500
+writer retains its established compact form with the unit code as its meaning.
+Both serialize the code value and scheme. General SR import and authoring
+remain open to codes outside the catalog.
 
 ## Sequence depth bound
 

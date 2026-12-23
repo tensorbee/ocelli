@@ -23,6 +23,7 @@ mod frame_index;
 mod frame_open;
 mod frame_presentation;
 mod grayscale_presentation_state;
+mod measurement_codes;
 mod metadata;
 mod metadata_rows;
 mod multiframe;
@@ -97,6 +98,7 @@ pub use grayscale_presentation_state::{
     PresentationStateError, PresentationTarget, presentation_pixel_aspect_ratio,
     read_grayscale_presentation_state, write_grayscale_presentation_state,
 };
+pub use measurement_codes::{MeasurementConcept, MeasurementUnit, measurement_item};
 pub use metadata::{
     BulkDataUri, InlineBinary, MetadataElement, MetadataError, MetadataSet, MetadataValue,
     NullSlots, PersonName,
