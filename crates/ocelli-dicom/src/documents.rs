@@ -37,7 +37,7 @@ const TEMPLATE_TID1500: &str = "1500";
 const TEMPLATE_TID2010: &str = "2010";
 const CODE_REPORT_TITLE: &str = "126000";
 const CODE_MEASUREMENTS: &str = "126010";
-const CODE_GROUP: &str = "125007";
+pub(crate) const CODE_GROUP: &str = "125007";
 const CODE_KEY_TITLE: &str = "113000";
 const CODE_KEY_DESCRIPTION: &str = "113012";
 const CODE_DEVICE_TYPE: &str = "121005";
@@ -1313,6 +1313,8 @@ fn collect_nums(dataset: &Dataset, found: &mut Vec<ContentItem>, codec: SimpleCo
 // Public readers
 // ---------------------------------------------------------------------------
 
+/// Read the legacy measurement-only projection of a TID 1500 report. Use
+/// [`read_tid1500_groups`] to retain per-annotation context.
 pub fn read_tid1500(bytes: &[u8]) -> Option<Vec<ContentItem>> {
     let parsed = parse(bytes)?;
     let codec = simple_codec(&parsed);
@@ -2596,6 +2598,8 @@ fn basic_needs_utf8(nums: &[ContentItem], operator: Option<&str>) -> bool {
         })
 }
 
+/// Write the legacy one-measurement-per-group projection. Use
+/// [`write_tid1500_groups`] to persist per-annotation context.
 pub fn write_tid1500(
     items: &[ContentItem],
     source: &TidSource,

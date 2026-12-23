@@ -344,3 +344,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-133 | Zero-copy bridge from volume textures to model input | S63 | 8w | not measured | 2026-12-23 |
 | F-141 | Bulk annotations tier for very large object counts | S64 | 8w | not measured | 2026-12-23 |
 | F-134 | Prompt surface: point, box, and 3D propagation | S64 | 8w | not measured | 2026-12-23 |
+| F-142 | Annotation provenance: tool, version, algorithm, operator | S65 | 5w | not measured | 2026-12-23 |

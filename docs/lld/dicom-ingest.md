@@ -1,6 +1,6 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142
 **Last updated:** 2026-12-23
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
@@ -68,6 +68,17 @@ The grouped writer preserves the unit meaning, while the basic TID 1500
 writer retains its established compact form with the unit code as its meaning.
 Both serialize the code value and scheme. General SR import and authoring
 remain open to codes outside the catalog.
+
+## Annotation provenance
+
+F-142 writes Ocelli per-annotation provenance as direct HAS OBS CONTEXT
+TEXT children of the measurement group. The local 99OCELLI codes are
+`tool`, `engine`, `algorithm`, `algorithmVersion` and `operator`. Readback also recognizes the historical
+OCELLI scheme.
+Grouped Part 10 and Ocelli bulk codecs retain those children with the
+group's tracking identity, measurements and source references. The legacy
+basic TID 1500 API provides a measurement-only projection. Its report-level
+observer follows the existing first-operator rule.
 
 ## Bulk annotation storage
 

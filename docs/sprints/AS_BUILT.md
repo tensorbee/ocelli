@@ -10712,3 +10712,38 @@ Tier C refuse through the same action before reading the model.
 
 **User-facing documentation.** README, Use, More and changelog describe
 the local model route and supported tiers.
+
+## F-142, annotation provenance, completed 2026-12-23
+
+**What was built.** Rust callers can set and read the tool, engine version,
+operator and optional algorithm name and version on one SR Measurement
+Group. The fields follow that group through the grouped TID 1500 and bulk
+paths. New fields use the private 99OCELLI coding scheme. Existing OCELLI
+fields and their permitted UT formatting remain readable. A group without
+local fields reads as absent.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`.
+
+**Tests added.** Local code identity, grouped Part 10 save and edit with
+distinct tracking identities, legacy JSON and the 4,000-node boundary,
+and atomic refusal and repeated replacement.
+
+**Fixture provenance.** Synthetic measurement groups use PS3.3
+A.35.13.3.1.2, PS3.5 6.2 and PS3.16 TID 1501. Text, measurements and
+instance identifiers are synthetic.
+
+**Verification.** Focused Rust tests and the reviewed feature profile
+pass. Omitting the algorithm version made the authoring test fail.
+Independent review checked the private scheme on the wire and replayed
+a legacy text round trip.
+
+**Tier coverage.** No GPU dependency. No pixel arithmetic.
+
+**LLD updated.** DICOM ingest and public API.
+
+**User-facing documentation.** README, Use, More and changelog describe
+the Rust capability. A Folder viewer properties display remains planned.

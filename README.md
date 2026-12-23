@@ -61,7 +61,10 @@ configured DICOMweb service.
 - Rust callers can author DICOM SR length, area and volume measurements with
   `ocelli_dicom::measurement_item` and compatible SNOMED CT and UCUM codes.
   Use `write_bulk_annotations` and `read_bulk_annotations` for Ocelli binary
-  storage of collections from 4,000 content nodes.
+  storage of collections from 4,000 content nodes. Rust callers can also
+  set and read a measurement group's tool, engine version, operator and
+  optional algorithm name and version. Use grouped TID 1500 or bulk
+  storage to preserve those values with their measurement group.
 - On Tier A WebGPU, choose a compatible local ONNX file in Segmentation and
   place a point or box in Acquired MPR. Apply the model's mask to the current
   slice or across acquired slices. The viewer reads the file on the first

@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-142 | E34.4 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | pending |
+| F-142 | E34.4 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | done |
 
 ## What this sprint is
 

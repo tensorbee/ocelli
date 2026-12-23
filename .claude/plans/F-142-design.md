@@ -14,8 +14,9 @@
 ## What the specification does not cover
 
 F-094 defines the existing Ocelli observation-context convention. Use its
-local OCELLI concept values tool, engine, algorithm and operator, and add
-algorithmVersion. Use direct TEXT children with HAS OBS CONTEXT on the
+local concept values tool, engine, algorithm and operator, and add
+algorithmVersion. Read historical OCELLI codes and write 99OCELLI, following
+the private designator rule in [DICOM PS3.16 chapter 8](https://dicom.nema.org/medical/dicom/current/output/chtml/part16/chapter_8.html). Use direct TEXT children with HAS OBS CONTEXT on the
 measurement group. This is an extension of the extensible measurement
 group, using local code semantics. Document-level observers and the DICOM
 algorithm template retain their separate meanings. See
@@ -36,12 +37,14 @@ Expose borrowed Rust types AnnotationProvenance and AnnotationAlgorithm,
 and read_annotation_provenance and set_annotation_provenance for DCM
 125007 Measurement Group content items. A manual annotation needs the
 tool, engine version and operator. An algorithm-assisted annotation also
-needs an algorithm name and version. Text must be nonempty, free of control
+needs an algorithm name and version. New text must be nonempty, free of control
 characters and have no outer whitespace so it survives DICOM padding.
 Return a typed error for a wrong target, invalid proposed values or
 malformed existing fields. An unannotated legacy group reads as absent.
 A valid legacy algorithm name without a version reads with an absent
-version. New writes require the version when an algorithm is supplied.
+version. Read existing significant leading spaces and UT formatting per
+[PS3.5 section 6.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_6.2.html).
+New writes require the version when an algorithm is supplied.
 
 Use the grouped TID 1500 API for SR round trips and the existing bulk API
 for large collections. Preserve byte-layout compatibility with existing
@@ -64,7 +67,7 @@ Validate the new input and existing fields before mutation. An update
 replaces recognized direct fields as a set. Their canonical order is
 tool, engine, algorithm, algorithmVersion, operator, appended after
 unrelated children. A manual update removes the previous algorithm pair.
-Match scheme and value, and require the expected relationship, leaf value
+Treat current and legacy scheme identifiers as aliases for these values, and require the expected relationship, leaf value
 type and payload. Duplicate or malformed local fields refuse without
 changing the group. Unrelated codes and nested content retain order.
 An identical repeated set yields the same tree.
