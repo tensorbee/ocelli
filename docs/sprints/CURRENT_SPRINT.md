@@ -1,43 +1,38 @@
-# Current sprint, S64
+# Current sprint, S65
 
 **Milestone**: M16, Prompted segmentation and standards-native annotations.
-**Branch**: `sprint/s64`
+**Branch**: `sprint/s65`
 **Opened**: 2026-12-23
-**Goal**: Prompt surface: point, box, and 3D propagation, Bulk annotations tier for very large object counts.
+**Goal**: Annotation provenance: tool, version, algorithm, operator.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-134 | E32.3 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w | done |
-| F-141 | E34.3 | Bulk annotations tier for very large object counts | Rust | 8w | done |
+| F-142 | E34.4 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | done |
 
 ## What this sprint is
 
-F-134 connects point, box and through-volume propagation prompts to the browser
-model path. Place prompt controls in Segmentation and keep the selected
-annotation and its editing controls in Annotations. F-141 adds a bulk binary
-representation for large annotation collections alongside the SR content tree.
+Record the tool, version, algorithm and operator associated with an
+annotation. If the Folder viewer exposes provenance, show it with the
+selected annotation's properties.
 
 ## What is carried in
 
-S63 closed at tag `s63` with F-133 and F-140 complete.
+S64 closed at tag `s64` with F-134 and F-141 complete.
 
 ## Dependency order
 
-F-134 depends on F-133, which is complete. F-141 depends on F-140, which is
-complete. Both stories can start design independently.
+F-142 depends on F-094, which is complete.
 
 ## The defect class this sprint is exposed to
 
-A prompt can look correct on screen while targeting the wrong voxel axis,
-plane or volume revision. A bulk round trip can retain the object count
-while swapping tracking identities, coordinate frames or the codes and
-units attached to measurements.
+A valid annotation can retain its geometry and measurements while losing
+its provenance or associating it with a different annotation during
+editing or persistence.
 
 ## What done means
 
-Exercise point and box input through Segmentation, including a 3D propagation
-case with an independently known spatial result. Refuse stale prompt work after
-the source changes. Exercise the bulk representation with a synthetic collection
-large enough to use that tier and verify that identity, geometry and coded
-meaning survive round trips. Cover any user-facing capability through the
-showcase viewer and update its capability matrix and browser acceptance.
+Verify that the provenance fields stay attached to the intended
+annotation through the supported authoring and persistence paths.
+Exercise existing annotations that lack provenance. Any viewer
+integration needs acceptance through the selected annotation and an
+accurate capability entry.

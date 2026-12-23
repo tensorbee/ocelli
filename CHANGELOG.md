@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Rust callers can set and read per-annotation tool, engine version, operator,
+  and optional algorithm name and version in grouped DICOM SR and Ocelli
+  bulk annotation storage.
+
 - The Folder viewer can apply point and box prompts to a local Acquired MPR
   volume with a compatible user-supplied ONNX model on Tier A WebGPU.
 

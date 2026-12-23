@@ -14,6 +14,7 @@
 
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod annotation_provenance;
 mod bulk_annotations;
 mod conformance;
 mod dicomweb;
@@ -45,6 +46,10 @@ mod surface_segmentation;
 mod temporal;
 mod waveform;
 
+pub use annotation_provenance::{
+    AnnotationAlgorithm, AnnotationProvenance, AnnotationProvenanceError,
+    read_annotation_provenance, set_annotation_provenance,
+};
 pub use bulk_annotations::{BulkAnnotationError, read_bulk_annotations, write_bulk_annotations};
 pub use conformance::{
     CONFORMANCE_EDITION, CONFORMANCE_SCOPE, CharacterClass, ConformanceFinding,
