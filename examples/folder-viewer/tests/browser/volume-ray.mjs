@@ -341,7 +341,7 @@ function u16(value) {
   return bytes;
 }
 
-export function signedSlice(series, index, width, height, value = null, temporal = null) {
+export function signedSlice(series, index, width, height, value = null, temporal = null, rescale = [1, 0]) {
   const enhanced = temporal?.frames;
   const sopClass = enhanced ? "1.2.840.10008.5.1.4.1.1.4.1" : temporal ? "1.2.840.10008.5.1.4.1.1.4" : CT;
   const uid = `2.25.2550${series}.${index + 1}`;
@@ -397,7 +397,7 @@ export function signedSlice(series, index, width, height, value = null, temporal
     ...(enhanced ? [is(0x0028, 0x0008, enhanced.length)] : []), us(0x0010, height), us(0x0011, width),
     ds(0x0028, 0x0030, "0.8\\1.2"), us(0x0100, 16), us(0x0101, 16), us(0x0102, 15), us(0x0103, 1),
     ds(0x0028, 0x1050, "80"), ds(0x0028, 0x1051, "320"), cs(0x0028, 0x1056, "LINEAR_EXACT"),
-    ds(0x0028, 0x1052, "0"), ds(0x0028, 0x1053, "1"),
+    ds(0x0028, 0x1052, String(rescale[1])), ds(0x0028, 0x1053, String(rescale[0])),
     ...(temporalGroups ? [longEl(0x5200, 0x9230, "SQ", Buffer.concat(temporalGroups))] : []),
     longEl(0x7fe0, 0x0010, "OW", pixels),
   ]);

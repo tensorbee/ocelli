@@ -60,10 +60,10 @@ configured DICOMweb service.
   and point, polyline and anchored text graphics.
 - Rust callers can author DICOM SR length, area and volume measurements with
   `ocelli_dicom::measurement_item` and compatible SNOMED CT and UCUM codes.
-- The private volume worker can run a fixed-shape ONNX model with
-  GPU-resident input and output on the renderer's WebGPU device. WebGL2
-  and CPU report inference unavailable. The Folder viewer has no prompt
-  controls for inference.
+- The private volume worker can prepare a resident volume region and run a
+  fixed-shape ONNX model on the renderer's WebGPU device. Model input and output
+  stay GPU-resident. WebGL2 and CPU report inference unavailable. Interactive
+  prompts remain on the Folder viewer roadmap.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

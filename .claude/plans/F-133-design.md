@@ -126,13 +126,13 @@ outside this story.
 
 ## LLD impact
 
-`docs/lld/volumes.md` and `docs/lld/gpu-ownership.md` describe the atlas, ownership and bindings.
+`docs/lld/volumes.md`, `docs/lld/gpu-ownership.md` and `docs/lld/feature-availability.md` describe the atlas, ownership, bindings and tier support.
 
 ## User-facing documentation impact
 
 Update renderer volume and GPU ownership LLD plus the README description of
-prompted segmentation prerequisites. The Folder viewer books retain the
-existing workflow and disclose the applicable engine capability where listed.
+prompted segmentation prerequisites. The More capability matrix distinguishes the completed engine capability
+from the pending viewer workflow. The Use book has no prompt instructions.
 
 ## Open questions
 

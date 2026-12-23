@@ -724,6 +724,15 @@ export function prepareVolumeInferenceTensor(viewport, generation, shape) {
   return requireExport("prepareVolumeGpuTensor")(viewport, generation, shape);
 }
 
+export function packVolumeInferenceTensor(viewport, generation, residency, origin, extent) {
+  checkInferenceGeneration(viewport, generation);
+  if (!Number.isSafeInteger(residency) || residency < 1 || residency > 0xffff_ffff ||
+      !(origin instanceof Uint32Array) || !(extent instanceof Uint32Array)) {
+    throw new Error("gpu-inference-invalid-tensor");
+  }
+  return requireExport("packVolumeGpuTensor")(viewport, generation, residency, origin, extent);
+}
+
 export async function runVolumeGpuInference(request) {
   const { viewport, generation, input, output, model, inputName, outputName } = request;
   checkInferenceGeneration(viewport, generation);

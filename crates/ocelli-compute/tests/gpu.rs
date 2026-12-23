@@ -1009,3 +1009,115 @@ fn registration_read_scores(
     readback.unmap();
     Ok(scores)
 }
+
+#[test]
+#[ignore = "needs a physical Tier A adapter"]
+fn volume_tensor_packs_split_float_bricks_in_voxel_order() -> Result<(), Box<dyn std::error::Error>>
+{
+    use ocelli_compute::{VolumeTensorError, VolumeTensorPacker, VolumeTensorRegion};
+
+    let (_, gpu) = opened()?;
+    let device = gpu.device();
+    let size = wgpu::Extent3d {
+        width: 4,
+        height: 2,
+        depth_or_array_layers: 2,
+    };
+    let atlas = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("F-133 test atlas"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    // Atlas x, y and z contribute independently. Logical left and right
+    // cells are stored in reverse order. The box takes one voxel from each.
+    let samples = [
+        -8.5_f32, -7.5, -6.5, -5.5, 1.5, 2.5, 3.5, 4.5, 91.5, 92.5, 93.5, 94.5, 101.5, 102.5,
+        103.5, 104.5,
+    ];
+    gpu.queue().write_texture(
+        atlas.as_image_copy(),
+        bytemuck::cast_slice(&samples),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(2),
+        },
+        size,
+    );
+
+    let tensor = |size| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("F-133 test output"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    };
+    // Only the logical prefix is bound. The first allocation has a tail
+    // whose length would be invalid as a whole storage binding.
+    let first = tensor(33);
+    let second = tensor(32);
+    let mut packer = VolumeTensorPacker::new(&gpu);
+    let pack = |packer: &mut VolumeTensorPacker, output, x, atlas_origins| {
+        packer.pack(
+            &gpu,
+            &atlas,
+            VolumeTensorRegion {
+                origin: [x, 0, 0],
+                extent: [2, 2, 2],
+                brick_edge: 2,
+                atlas_origins,
+                rescale: [2.0, -3.0],
+            },
+            output,
+        )
+    };
+    let first_origin = [2, 0, 0, 0];
+    let one = [first_origin];
+    let origins = [first_origin, [0, 0, 0, 0]];
+    assert_eq!(
+        pack(&mut packer, &first, 1, &one),
+        Err(VolumeTensorError::Layout)
+    );
+    assert_eq!(
+        pack(&mut packer, &first, 1, &[[2, 0, 0, 0], [4, 0, 0, 0]]),
+        Err(VolumeTensorError::Layout)
+    );
+    pack(&mut packer, &first, 1, &origins)?;
+    pack(&mut packer, &second, 0, &one)?;
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("F-133 test readback"),
+        size: 64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut copy = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    copy.copy_buffer_to_buffer(&first, 0, &readback, 0, 32);
+    copy.copy_buffer_to_buffer(&second, 0, &readback, 32, 32);
+    let commands = copy.finish();
+    let (tx, rx) = mpsc::channel();
+    commands.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    let submission = gpu.queue().submit([commands]);
+    device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(10)),
+    })?;
+    rx.recv_timeout(Duration::from_secs(5))??;
+    let actual = readback.get_mapped_range(..)?;
+    let expected = [
+        -14.0_f32, -20.0, 6.0, 0.0, 186.0, 180.0, 206.0, 200.0, -16.0, -14.0, 4.0, 6.0, 184.0,
+        186.0, 204.0, 206.0,
+    ]
+    .map(f32::to_le_bytes)
+    .concat();
+    assert_eq!(&*actual, expected.as_slice());
+    Ok(())
+}

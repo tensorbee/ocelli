@@ -89,6 +89,8 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::OffscreenCanvas;
 
 // F-120. The ray glue in `ray.rs` is its only caller outside the tests.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod inference;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod lod;
 #[cfg(target_arch = "wasm32")]
