@@ -31,12 +31,14 @@ mod pool;
 mod region;
 mod registration;
 mod reslice;
+mod volume_tensor;
 pub use region::{GrowError, Region, RegionGrow, classify, grow_cpu};
 pub use registration::{
     PreparedRegistration, RegistrationError, RegistrationRefinement, RegistrationRequest,
     RegistrationSource,
 };
 pub use reslice::{ResliceError, ResliceKernel, ReslicePlane, ResliceSource};
+pub use volume_tensor::{VolumeTensorError, VolumeTensorPacker, VolumeTensorRegion};
 
 pub use pool::{BufferPool, ComputeFrame, SizeClass};
 

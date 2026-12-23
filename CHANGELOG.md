@@ -8,6 +8,12 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Rust callers can use `VolumeTensorPacker` to prepare float32 input tensors
+  from resident volume textures on the renderer's WebGPU device.
+
+- Rust callers can use `ocelli_dicom::measurement_item` to author SR length,
+  area and volume measurements with compatible SNOMED CT and UCUM codes.
+
 - In the Folder viewer, use **Annotations**, then **Documents** and
   **Export GSPS** to save the window, polarity and pixel aspect of a
   fitted local grayscale frame. Rust callers can also write supported

@@ -19,7 +19,7 @@ fn tensor_extent(shape: &[u32], binding_limit: u64) -> Option<(u64, u64)> {
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
-    use ocelli_render::{DeviceIdentity, DeviceState, GpuContext};
+    use ocelli_render::{DeviceIdentity, DeviceState, GpuContext, RenderGraph};
     use wasm_bindgen::prelude::*;
 
     const UNAVAILABLE: &str = "gpu-inference-unavailable";
@@ -35,6 +35,7 @@ mod browser {
         owner: DeviceIdentity,
         viewport: u32,
         generation: u32,
+        source: Option<u32>,
         shape: Box<[u32]>,
         logical_bytes: u64,
     }
@@ -64,20 +65,52 @@ mod browser {
 
     fn on_device<T>(
         viewport: u32,
-        use_context: impl FnOnce(&GpuContext) -> Result<T, &'static str>,
+        use_context: impl FnOnce(&RenderGraph, &GpuContext) -> Result<T, &'static str>,
     ) -> Result<T, JsValue> {
-        crate::canvas::with_volume_graph(viewport, |_, context, _, _| {
+        crate::canvas::with_volume_graph(viewport, |graph, context, _, _| {
             let result = if !context.supports_compute() || context.device().as_webgpu().is_none() {
                 Err(UNAVAILABLE)
             } else if context.state() != DeviceState::Live {
                 Err(STALE)
             } else {
-                use_context(context)
+                use_context(graph, context)
             };
             Ok(result)
         })
         .unwrap_or(Err(UNAVAILABLE))
         .map_err(JsValue::from_str)
+    }
+
+    fn create_tensor(
+        context: &GpuContext,
+        viewport: u32,
+        generation: u32,
+        source: Option<u32>,
+        shape: &[u32],
+    ) -> Result<VolumeGpuTensor, &'static str> {
+        let limits = context.device().limits();
+        let (logical_bytes, size) = super::tensor_extent(
+            shape,
+            limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size),
+        )
+        .ok_or(INVALID_TENSOR)?;
+        let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Ocelli volume inference tensor"),
+            size,
+            usage: TENSOR_USAGE,
+            mapped_at_creation: false,
+        });
+        Ok(VolumeGpuTensor {
+            buffer,
+            owner: context.device_identity(),
+            viewport,
+            generation,
+            source,
+            shape: shape.into(),
+            logical_bytes,
+        })
     }
 
     #[wasm_bindgen(js_name = prepareVolumeGpuTensor)]
@@ -86,29 +119,40 @@ mod browser {
         generation: u32,
         shape: &[u32],
     ) -> Result<VolumeGpuTensor, JsValue> {
-        on_device(viewport, |context| {
-            let limits = context.device().limits();
-            let (logical_bytes, size) = super::tensor_extent(
-                shape,
-                limits
-                    .max_storage_buffer_binding_size
-                    .min(limits.max_buffer_size),
-            )
-            .ok_or(INVALID_TENSOR)?;
-            let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Ocelli volume inference tensor"),
-                size,
-                usage: TENSOR_USAGE,
-                mapped_at_creation: false,
-            });
-            Ok(VolumeGpuTensor {
-                buffer,
-                owner: context.device_identity(),
+        on_device(viewport, |_, context| {
+            create_tensor(context, viewport, generation, None, shape)
+        })
+    }
+
+    #[wasm_bindgen(js_name = packVolumeGpuTensor)]
+    pub fn pack_volume_gpu_tensor(
+        viewport: u32,
+        generation: u32,
+        source: u32,
+        origin: &[u32],
+        extent: &[u32],
+    ) -> Result<VolumeGpuTensor, JsValue> {
+        on_device(viewport, |graph, context| {
+            let origin = origin.try_into().map_err(|_| INVALID_TENSOR)?;
+            let extent: [u32; 3] = extent.try_into().map_err(|_| INVALID_TENSOR)?;
+            let [width, height, depth] = extent;
+            let lease = create_tensor(
+                context,
                 viewport,
                 generation,
-                shape: shape.into(),
-                logical_bytes,
-            })
+                Some(source),
+                &[1, 1, depth, height, width],
+            )?;
+            crate::volume::inference::pack(
+                graph,
+                context,
+                viewport,
+                source,
+                origin,
+                extent,
+                &lease.buffer,
+            )?;
+            Ok(lease)
         })
     }
 
@@ -119,11 +163,14 @@ mod browser {
         input: &VolumeGpuTensor,
         output: &VolumeGpuTensor,
     ) -> Result<JsValue, JsValue> {
-        on_device(viewport, |context| {
+        on_device(viewport, |_, context| {
             for lease in [input, output] {
                 if lease.viewport != viewport
                     || lease.generation != generation
                     || !lease.owner.belongs_to(context)
+                    || lease
+                        .source
+                        .is_some_and(|source| !crate::volume::inference::is_held(viewport, source))
                 {
                     return Err(STALE);
                 }
@@ -135,7 +182,7 @@ mod browser {
                     return Err(INVALID_TENSOR);
                 }
             }
-            if input.buffer == output.buffer {
+            if input.buffer == output.buffer || output.source.is_some() {
                 return Err(INVALID_TENSOR);
             }
             context

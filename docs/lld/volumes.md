@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132
-**Last updated:** 2026-12-22
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132, F-133
+**Last updated:** 2026-12-23
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -747,5 +747,11 @@ destination. The provider and its matching Asyncify runtime are fetched
 from the viewer's own origin as needed. The volume worker's page messages
 carry no GPU tensor handles or inference result buffers.
 
-This provider accepts prepared storage buffers. Volume extraction and
-image prompts are separate callers.
+The worker can prepare an input from a fully resident level-zero voxel box.
+The explicit XYZ origin and extent address the held volume and its timepoint.
+All intersecting atlas cells must exist at their true extents. Missing cells
+return a refusal before submission. The compute pass loads the atlas texels
+and applies the volume's agreed modality rescale once, before any VOI or
+display transform would apply. It writes dense float32 in
+`[1, 1, depth, height, width]` order with x contiguous. The cell must hold the addressed source
+whenever it submits the prepared lease for inference.

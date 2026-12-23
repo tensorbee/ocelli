@@ -1,7 +1,7 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130, F-132
-**Last updated:** 2026-12-22
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130, F-132, F-133
+**Last updated:** 2026-12-23
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
 mechanism. The quote below alters that bullet in one place, splitting its
@@ -507,6 +507,10 @@ extent and padded allocation against device limits. Rust checks both
 leases against the active viewport and device before their opaque
 JavaScript handles are borrowed. The worker uses the renderer's existing
 WebGPU queue for inference submissions outside the render frame.
+The volume tensor packer reads renderer-owned atlas cells and queues one
+dispatch to write the input lease. The worker passes that lease to ONNX on
+the same queue. The packer reuses metadata storage by size class on the live
+device. Pixel data stays on the device during preparation and inference.
 
 ONNX Runtime Web binds the supplied GPU device and preallocated GPU buffers.
 The worker holds the input and output leases until submitted work and

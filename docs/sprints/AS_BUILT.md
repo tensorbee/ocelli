@@ -10556,3 +10556,81 @@ Tiers B and C report inference unavailable.
 **User-facing documentation.** README describes the worker capability
 and its tier limits. The Images controls for prompted segmentation
 belong to the later interaction story.
+
+## F-140, SNOMED CT and UCUM coded concept library, completed 2026-12-23
+
+**What was built.** Rust authors can create SR NUM content items for length,
+area and volume with typed SNOMED CT names and compatible UCUM units. The
+constructor refuses incompatible dimensions and nonfinite values. Both
+existing TID 1500 writers accept the same tree representation. The grouped
+writer preserves descriptive code meaning and the basic writer retains its
+compact label. Existing general-purpose SR codes remain supported.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`.
+
+**Tests added.** Literal catalog entries, every unit against all three
+concepts, nonfinite refusal, typed TID 1500 serialization and free-form
+compatibility.
+
+**Fixture provenance.** DICOM PS3.16 CIDs 7460 to 7462 and 7470 to 7472.
+Numeric values and report identities are synthetic.
+
+**Verification.** Native Rust tests and Folder viewer measurement
+regressions passed. Independent review passed with zero defects and
+smells. A square-to-cubic unit mutation failed. Independent pydicom
+readback confirmed the code sequences of a grouped report containing
+both a typed volume and a caller-supplied measurement.
+
+**Tier coverage.** No GPU dependency. No pixel arithmetic.
+
+**LLD updated.** DICOM ingest.
+
+**User-facing documentation.** README and changelog describe the Rust
+authoring API. Existing Folder viewer use and documentation still apply.
+
+## F-133, zero-copy bridge from volume textures to model input, completed 2026-12-23
+
+**What was built.** A private worker request turns a resident level-zero
+volume box into a float32 tensor on the renderer's WebGPU device. It reads
+only the addressed atlas cells, preserves the level-zero lattice, applies
+the volume's modality rescale once, and gives the existing ONNX provider
+an x-contiguous lease. An absent cell refuses the request. A viewport
+must hold the addressed source to prepare or submit its tensor.
+
+**HLD sections implemented.** Sections 31 and 32.
+
+**Deviations.** Existing D-07 and D-27.
+
+**Crates / packages modified.** `ocelli-compute`, `ocelli-wasm` and
+`ocelli-folder-viewer`.
+
+**Tests added.** Native packing with reordered float atlas cells, two
+queue-ordered snapshots, an unaligned output allocation tail and atlas
+layout refusals. The approved Chrome provider case uses signed CT voxels
+across two level-zero cells and checks all 12 known ONNX output values.
+It also checks missing atlas coverage, stale generation, released and
+retained peer holds, and the WebGL2 and CPU refusals.
+
+**Fixture provenance.** Synthetic signed Explicit VR Little Endian CT
+slices and an ONNX Add model. Expected values use DICOM PS3.3 C.11.1 and
+independent x, y and z terms. Independent pydicom readback verified the
+signed samples and their modality values.
+
+**Verification.** Native GPU and built-worker Chrome checks pass. The
+pre-fix browser proof accepted a released viewport whose peer still held
+the volume, and the pre-fix native proof bound the unaligned whole buffer.
+Their permanent regressions pass on the corrected code. An isolated
+shader with the rescale slope removed fails the native numeric test.
+
+**Tier coverage.** Tier A uses the existing renderer device and ONNX
+WebGPU provider. Tier B and Tier C report unavailable through the same
+worker entry point.
+
+**LLD updated.** Volumes, GPU ownership and feature availability.
+
+**User-facing documentation.** README, More and changelog describe the
+engine and Rust capability. Interactive viewer prompts remain planned.

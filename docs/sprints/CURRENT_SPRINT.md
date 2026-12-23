@@ -1,42 +1,45 @@
-# Current sprint, S62
+# Current sprint, S63
 
 **Milestone**: M16, Prompted segmentation and standards-native annotations.
-**Branch**: `sprint/s62`
-**Opened**: 2026-12-22
-**Goal**: ONNX Runtime Web on WebGPU with GPU-resident tensors, GSPS write.
+**Branch**: `sprint/s63`
+**Opened**: 2026-12-23
+**Goal**: Zero-copy bridge from volume textures to model input, SNOMED CT and UCUM coded concept library.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-132 | E32.1 | ONNX Runtime Web on WebGPU with GPU-resident tensors | Rust+TS | 10w | done |
-| F-139 | E34.1 | GSPS write | Rust | 6w | done |
+| F-133 | E32.2 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w | done |
+| F-140 | E34.2 | SNOMED CT and UCUM coded concept library | Rust | 6w | done |
 
 ## What this sprint is
 
-F-132 establishes the ONNX Runtime Web WebGPU path for prompted segmentation
-with a GPU-resident model input. F-139 adds Grayscale Softcopy Presentation
-State writing. Place any viewer GSPS export in Annotations alongside the
-related document actions.
+F-133 connects renderer volume textures to the WebGPU model input introduced
+in S62. F-140 adds a shared library for SNOMED CT concepts and UCUM units used
+by standards-native annotations.
 
 ## What is carried in
 
-S61 closed at tag `s61` with F-130 complete.
+S62 closed at tag `s62` with F-132 and F-139 complete.
 
 ## Dependency order
 
-F-132 depends on F-125, which is complete. F-139 depends on F-094, which is
+F-133 depends on F-132, which is complete. F-140 depends on F-095, which is
 complete. Both stories can start design independently.
 
 ## The defect class this sprint is exposed to
 
-A tensor can have the expected byte size while swapping axes or referring to
-an obsolete GPU buffer. A GSPS export can parse successfully while referencing
-the wrong source instance or applying display transforms in the wrong order.
+A tensor can have the expected shape and byte count while its axes are
+transposed, its scalar values are transformed incorrectly, or its buffer
+belongs to a previous renderer device. A coded measurement can serialize
+successfully while carrying the wrong concept identifier, coding scheme, or
+case-sensitive UCUM unit.
 
 ## What done means
 
-Exercise the WebGPU execution provider with a GPU-resident input and
-independently known values that distinguish tensor axes. Verify the declared
-behavior on the other tiers. Read back a written GSPS document with an
-independent reader and verify source references and the represented presentation
-state. If a viewer export is delivered, exercise it through Annotations and
-update the capability matrix and browser workflow coverage.
+Exercise the texture-to-tensor path on the renderer's WebGPU device. Check
+independently known values from a volume that distinguishes its axes and
+verify that preparation does not route voxels through CPU memory. For the
+coded concept library, check the concept identifiers, scheme designators,
+and UCUM spellings against the standards and verify that a measurement
+consumer preserves them when it serializes a coded entry. Cover any
+user-facing capability through the showcase viewer and update its
+capability matrix and browser acceptance.
