@@ -5,7 +5,7 @@ import {
   ensureViewerBinary, reportedBuild, startViewer, stopViewer,
 } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
-import { GPU_ARGS, TIER_C_ARGS } from "./gpu_env.mjs";
+import { browserWindowOptions, GPU_ARGS, TIER_C_ARGS } from "./gpu_env.mjs";
 import { LIFECYCLE_WRAP, signedSlice } from "./volume-ray.mjs";
 
 // ONNX IR 8, opset 13. Transpose [2,3] over the default reversed axes,
@@ -334,7 +334,7 @@ async function checkTier(chromium, url, tier) {
   const approved = process.env.OCELLI_F262_CHROME_VERSION;
   const cpuArgs = approved ? ["--disable-3d-apis", "--disable-gpu", "--disable-webgl"] : TIER_C_ARGS;
   const browser = await chromium.launch({
-    ...(approved ? { channel: "chrome", headless: false } : {}),
+    ...browserWindowOptions(Boolean(approved)),
     args: tier === "C" ? cpuArgs : GPU_ARGS,
   });
   try {

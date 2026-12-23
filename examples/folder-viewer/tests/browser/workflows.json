@@ -3761,6 +3761,81 @@
           "tier": "C"
         }
       ]
+    },
+    {
+      "workflow": "prompted-volume-segmentation",
+      "moreRow": "prompted-segmentation",
+      "features": [
+        "F-134"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "available",
+          "reason": "A compatible local ONNX model applied point and box masks to acquired slices on the renderer WebGPU device.",
+          "evidence": {
+            "invocation": "prompted-segmentation/device",
+            "case": "local-onnx-point-box-propagation",
+            "source": "local"
+          }
+        },
+        "B": {
+          "state": "unavailable",
+          "reason": "Prompted segmentation requires Tier A WebGPU. The WebGL2 action refused before reading the model.",
+          "refusal": "gpu-inference-unavailable",
+          "evidence": {
+            "invocation": "prompted-segmentation/device",
+            "case": "local-onnx-webgl2-refusal",
+            "source": "local"
+          },
+          "evidenceMode": "forced-refusal"
+        },
+        "C": {
+          "state": "unavailable",
+          "reason": "Prompted segmentation requires Tier A WebGPU. The CPU action refused before reading the model.",
+          "refusal": "gpu-inference-unavailable",
+          "evidence": {
+            "invocation": "prompted-segmentation/cpu",
+            "case": "local-onnx-cpu-refusal",
+            "source": "local"
+          },
+          "evidenceMode": "forced-refusal"
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Point and box prompts on local Acquired MPR",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#seg-prompt-point",
+      "cases": [
+        {
+          "invocation": "prompted-segmentation/device",
+          "case": "local-onnx-point-box-propagation",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/prompted-segmentation.mjs",
+          "tier": "A"
+        },
+        {
+          "invocation": "prompted-segmentation/device",
+          "case": "local-onnx-webgl2-refusal",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/prompted-segmentation.mjs",
+          "tier": "B"
+        },
+        {
+          "invocation": "prompted-segmentation/cpu",
+          "case": "local-onnx-cpu-refusal",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/prompted-segmentation.mjs",
+          "tier": "C"
+        }
+      ]
     }
   ],
   "referenceProfiles": []

@@ -2967,9 +2967,12 @@ impl VolumeWorker {
             && cell.residency == id
         {
             #[cfg(target_arch = "wasm32")]
-            if cell.cpu.is_none() && cell.seg_selection.is_some() {
+            if cell.cpu.is_none() {
                 let _ = crate::canvas::with_volume_graph(viewport, |graph, _, _, id| {
-                    graph.release_ortho_overlay(id);
+                    if cell.seg_selection.is_some() {
+                        graph.release_ortho_overlay(id);
+                    }
+                    graph.release_ortho_volume_overlay(id);
                     Ok(())
                 });
             }
@@ -3608,9 +3611,12 @@ impl VolumeWorker {
             let _ = crate::canvas::volume_release_solid_row(viewport);
         }
         #[cfg(target_arch = "wasm32")]
-        if cell.cpu.is_none() && cell.seg_selection.is_some() {
+        if cell.cpu.is_none() {
             let _ = crate::canvas::with_volume_graph(viewport, |graph, _, _, id| {
-                graph.release_ortho_overlay(id);
+                if cell.seg_selection.is_some() {
+                    graph.release_ortho_overlay(id);
+                }
+                graph.release_ortho_volume_overlay(id);
                 Ok(())
             });
         }

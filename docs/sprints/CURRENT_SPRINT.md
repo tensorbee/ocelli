@@ -1,45 +1,43 @@
-# Current sprint, S63
+# Current sprint, S64
 
 **Milestone**: M16, Prompted segmentation and standards-native annotations.
-**Branch**: `sprint/s63`
+**Branch**: `sprint/s64`
 **Opened**: 2026-12-23
-**Goal**: Zero-copy bridge from volume textures to model input, SNOMED CT and UCUM coded concept library.
+**Goal**: Prompt surface: point, box, and 3D propagation, Bulk annotations tier for very large object counts.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-133 | E32.2 | Zero-copy bridge from volume textures to model input | Rust+TS | 8w | done |
-| F-140 | E34.2 | SNOMED CT and UCUM coded concept library | Rust | 6w | done |
+| F-134 | E32.3 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w | done |
+| F-141 | E34.3 | Bulk annotations tier for very large object counts | Rust | 8w | done |
 
 ## What this sprint is
 
-F-133 connects renderer volume textures to the WebGPU model input introduced
-in S62. F-140 adds a shared library for SNOMED CT concepts and UCUM units used
-by standards-native annotations.
+F-134 connects point, box and through-volume propagation prompts to the browser
+model path. Place prompt controls in Segmentation and keep the selected
+annotation and its editing controls in Annotations. F-141 adds a bulk binary
+representation for large annotation collections alongside the SR content tree.
 
 ## What is carried in
 
-S62 closed at tag `s62` with F-132 and F-139 complete.
+S63 closed at tag `s63` with F-133 and F-140 complete.
 
 ## Dependency order
 
-F-133 depends on F-132, which is complete. F-140 depends on F-095, which is
+F-134 depends on F-133, which is complete. F-141 depends on F-140, which is
 complete. Both stories can start design independently.
 
 ## The defect class this sprint is exposed to
 
-A tensor can have the expected shape and byte count while its axes are
-transposed, its scalar values are transformed incorrectly, or its buffer
-belongs to a previous renderer device. A coded measurement can serialize
-successfully while carrying the wrong concept identifier, coding scheme, or
-case-sensitive UCUM unit.
+A prompt can look correct on screen while targeting the wrong voxel axis,
+plane or volume revision. A bulk round trip can retain the object count
+while swapping tracking identities, coordinate frames or the codes and
+units attached to measurements.
 
 ## What done means
 
-Exercise the texture-to-tensor path on the renderer's WebGPU device. Check
-independently known values from a volume that distinguishes its axes and
-verify that preparation does not route voxels through CPU memory. For the
-coded concept library, check the concept identifiers, scheme designators,
-and UCUM spellings against the standards and verify that a measurement
-consumer preserves them when it serializes a coded entry. Cover any
-user-facing capability through the showcase viewer and update its
-capability matrix and browser acceptance.
+Exercise point and box input through Segmentation, including a 3D propagation
+case with an independently known spatial result. Refuse stale prompt work after
+the source changes. Exercise the bulk representation with a synthetic collection
+large enough to use that tier and verify that identity, geometry and coded
+meaning survive round trips. Cover any user-facing capability through the
+showcase viewer and update its capability matrix and browser acceptance.

@@ -27,6 +27,7 @@ DEVICE_CASES = {
     "slab/remote-four-blends",
     "segmentation/surface3d-tier-a",
     "segmentation/remote-segmentation",
+    "prompted-segmentation/device",
     "fusion/direct-remote",
 }
 EQUIPPED_GUARD = 'if [ "${OCELLI_F262_PROFILE:-portable}" = equipped-native ]; then'

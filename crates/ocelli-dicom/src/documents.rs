@@ -1984,19 +1984,34 @@ fn valid_concept(concept: &Concept) -> bool {
     !concept.scheme.is_empty() && !concept.value.is_empty() && !concept.meaning.is_empty()
 }
 
-fn valid_points(points: &[Vec<f64>], width: usize, graphic: &str) -> bool {
+fn valid_points(
+    points: &[Vec<f64>],
+    width: usize,
+    graphic: &str,
+    coordinate_is_valid: fn(f64) -> bool,
+) -> bool {
     if points.is_empty() || !graphic_count(graphic, points.len()) {
         return false;
     }
-    points.iter().all(|point| {
-        point.len() == width
-            && point
-                .iter()
-                .all(|value| value.is_finite() && narrow(*value).is_finite())
-    })
+    points
+        .iter()
+        .all(|point| point.len() == width && point.iter().copied().all(coordinate_is_valid))
+}
+
+fn finite_fl(value: f64) -> bool {
+    narrow(value).is_finite()
 }
 
 fn valid_item(item: &ContentItem, root: bool) -> bool {
+    valid_item_fields(item, root, finite_fl)
+        && item.children.iter().all(|child| valid_item(child, false))
+}
+
+pub(crate) fn valid_item_fields(
+    item: &ContentItem,
+    root: bool,
+    coordinate_is_valid: fn(f64) -> bool,
+) -> bool {
     let relationship_ok = if root {
         item.relationship.is_none()
     } else {
@@ -2005,9 +2020,6 @@ fn valid_item(item: &ContentItem, root: bool) -> bool {
             .is_some_and(|name| RELATIONSHIPS.contains(&name))
     };
     if !relationship_ok || !valid_concept(&item.concept) {
-        return false;
-    }
-    if !item.children.iter().all(|child| valid_item(child, false)) {
         return false;
     }
     match item.value_type.as_str() {
@@ -2040,7 +2052,7 @@ fn valid_item(item: &ContentItem, root: bool) -> bool {
         "SCOORD" => item.graphic.as_deref().is_some_and(|graphic| {
             item.points
                 .as_deref()
-                .is_some_and(|points| valid_points(points, 2, graphic))
+                .is_some_and(|points| valid_points(points, 2, graphic, coordinate_is_valid))
         }),
         "SCOORD3D" => {
             item.frame_of_reference
@@ -2049,7 +2061,7 @@ fn valid_item(item: &ContentItem, root: bool) -> bool {
                 && item.graphic.as_deref().is_some_and(|graphic| {
                     item.points
                         .as_deref()
-                        .is_some_and(|points| valid_points(points, 3, graphic))
+                        .is_some_and(|points| valid_points(points, 3, graphic, coordinate_is_valid))
                 })
         }
         _ => false,
@@ -3609,10 +3621,20 @@ mod tests {
 
     #[test]
     fn fl_coordinates_beyond_f32_are_refused() {
-        assert!(valid_points(&[vec![1.0e38, -1.0e38]], 2, "POINT"));
-        assert!(!valid_points(&[vec![1.0e39, 0.0]], 2, "POINT"));
-        assert!(!valid_points(&[vec![f64::MAX, 0.0]], 2, "POINT"));
-        assert!(!valid_points(&[vec![f64::INFINITY, 0.0]], 2, "POINT"));
+        assert!(valid_points(
+            &[vec![1.0e38, -1.0e38]],
+            2,
+            "POINT",
+            finite_fl
+        ));
+        assert!(!valid_points(&[vec![1.0e39, 0.0]], 2, "POINT", finite_fl));
+        assert!(!valid_points(&[vec![f64::MAX, 0.0]], 2, "POINT", finite_fl));
+        assert!(!valid_points(
+            &[vec![f64::INFINITY, 0.0]],
+            2,
+            "POINT",
+            finite_fl
+        ));
     }
 
     #[test]

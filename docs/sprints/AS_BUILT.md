@@ -10634,3 +10634,81 @@ worker entry point.
 
 **User-facing documentation.** README, More and changelog describe the
 engine and Rust capability. Interactive viewer prompts remain planned.
+
+## F-141, bulk annotations for very large collections, completed 2026-12-23
+
+**What was built.** Rust callers can encode and read ordered SR content
+trees using Ocelli's versioned binary bulk annotation format. It covers
+4,000 to 1,000,000 nodes and keeps code tuples, references, tracking
+identities, geometry, child order and the bits of finite numeric values.
+The binary tier is a separate Rust API. F-096's viewer JSON and the Part 10
+SR transport keep their existing formats and limits.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`.
+
+**Tests added.** The 3,999 and 4,000-node admission boundary, mixed nested
+trees, literal version 1 bytes, malformed counts and framing, finite
+coordinates, the 64-level depth boundary and legacy Part 10 admission.
+
+**Fixture provenance.** Synthetic ordered trees carry code identities
+from DICOM PS3.3 section 8.8 and PS3.16 CIDs 7460 to 7462 and 7470 to
+7472. Numeric values and instance identities are synthetic.
+
+**Verification.** The DICOM crate and legacy JSON regression suites pass.
+Changing the bulk threshold to 4,001 caused the literal fixture to fail
+in an isolated copy. Independent review cleared the final implementation.
+
+**Tier coverage.** No GPU dependency. No pixel arithmetic.
+
+**LLD updated.** DICOM ingest and public API.
+
+**User-facing documentation.** README, More and changelog describe the
+Rust storage capability. The Use book's existing viewer actions apply.
+
+## F-134, point and box prompts with 3D propagation, completed 2026-12-23
+
+**What was built.** In Segmentation, a compatible local ONNX file supplies
+a model for a point or box on an Acquired MPR plane. The model is opened
+when the gesture runs. The source tensor, scores and mask stay on the
+renderer device. A point or box can apply the seed slice or the model's
+result across acquired slices. Stack positions map to spatial z through
+the held volume. The worker retires late results and preserves a prior
+mask after a refused attempt.
+
+**HLD sections implemented.** Sections 31 and 32.
+
+**Deviations.** Existing D-07 and D-27.
+
+**Crates / packages modified.** `ocelli-render`, `ocelli-wasm` and the
+Folder viewer.
+
+**Tests added.** Exact point and reverse-drag box masks on a signed voxel
+lattice, reordered stack mapping, current-slice restriction, neighboring
+slice propagation, fixed and symbolic model signatures, lazy loading,
+lost capture, failure preservation, queued revision, supersession,
+release, replacement and retry. The standing catalogue records the
+supported WebGPU case and the WebGL2 and CPU refusals.
+
+**Fixture provenance.** Synthetic signed DICOM acquired slices with
+asymmetric spacings and slice positions use PS3.3 C.7.6.2.1.1 and C.11.1.
+A literal synthetic ONNX model applies a known dot product and addition to
+each voxel. Expectations enumerate each rendered mask pixel.
+
+**Verification.** The approved Chrome build exercised the release
+viewer's worker, GPU inference and mask in headless macOS Chrome on
+physical Apple Metal. The isolated coordinate-shift
+control failed a known foreground row. The prior one-input provider
+suite and the explicit Wasm boundary suite passed. Independent microscope
+review cleared the feature.
+
+**Tier coverage.** Tier A uses the renderer's WebGPU device. Tier B and
+Tier C refuse through the same action before reading the model.
+
+**LLD updated.** Volumes, GPU ownership and feature availability.
+
+**User-facing documentation.** README, Use, More and changelog describe
+the local model route and supported tiers.

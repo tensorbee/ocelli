@@ -249,6 +249,9 @@ const GLUE_URL = "/lib/ocelli-volume/ocelli_wasm.js";
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
   stage: ["kind", "id", "canvas", "viewport", "width", "height", "dpr", "generation", "testTrap"],
+  "prompt-run": ["kind", "id", "viewport", "generation", "series", "residencyId",
+    "revision", "index", "promptKind", "coordinates", "propagate", "model"],
+  "prompt-cancel": ["kind", "id", "viewport", "generation", "attempt"],
   bytes: [
     "kind", "id", "generation", "series", "viewport",
     "index", "responseKind", "boundary", "buffer",
@@ -734,21 +737,25 @@ export function packVolumeInferenceTensor(viewport, generation, residency, origi
 }
 
 export async function runVolumeGpuInference(request) {
-  const { viewport, generation, input, output, model, inputName, outputName } = request;
+  const { viewport, generation, input, output, model, inputName, outputName, prompt, checkCurrent } = request;
   checkInferenceGeneration(viewport, generation);
-  if (!(input instanceof glue.VolumeGpuTensor) || !(output instanceof glue.VolumeGpuTensor)) {
+  if (!(input instanceof glue.VolumeGpuTensor) || !(output instanceof glue.VolumeGpuTensor) ||
+      (prompt && !(prompt.tensor instanceof glue.VolumeGpuTensor))) {
     throw new Error("gpu-inference-invalid-tensor");
   }
   const device = () => {
     checkInferenceGeneration(viewport, generation);
-    return requireExport("volumeGpuInferenceDevice")(viewport, generation, input, output);
+    checkCurrent?.();
+    const validate = requireExport("volumeGpuInferenceDevice");
+    if (prompt) validate(viewport, generation, prompt.tensor, output);
+    return validate(viewport, generation, input, output);
   };
   inferenceProvider ??= import("/lib/gpu-inference.js").catch(() => {
     inferenceProvider = undefined;
     throw new Error("gpu-inference-runtime");
   });
   const { runGpuInference } = await inferenceProvider;
-  return runGpuInference({ input, output, model, inputName, outputName }, device);
+  return runGpuInference({ input, output, model, inputName, outputName, prompt }, device);
 }
 
 /** The volume exports the landed `writeVolumeInstance` drives, in the
@@ -1482,6 +1489,32 @@ function validateRequest(data) {
       request.series = u32Field(data.series, "series");
       request.residencyId = u32Field(data.residencyId, "residencyId");
       request.expectedRevision = u32Field(data.expectedRevision, "expectedRevision");
+    }
+  } else if (data.kind === "prompt-run" || data.kind === "prompt-cancel") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    if (data.kind === "prompt-cancel") {
+      if (!Number.isSafeInteger(data.attempt) || data.attempt < 0) {
+        throw invalid("InvalidValue", "prompt attempt is not a correlation id");
+      }
+      request.attempt = data.attempt;
+    } else {
+      request.series = u32Field(data.series, "series");
+      request.residencyId = u32Field(data.residencyId, "residencyId");
+      if (!Number.isSafeInteger(data.revision) || data.revision < 0) {
+        throw invalid("InvalidValue", "prompt display revision is not a correlation id");
+      }
+      request.revision = data.revision;
+      request.index = u32Field(data.index, "index");
+      request.promptKind = u32Field(data.promptKind, "promptKind");
+      if (request.promptKind > 1 || !Array.isArray(data.coordinates) ||
+          data.coordinates.length !== 4 || typeof data.propagate !== "boolean" ||
+          !(data.model instanceof File)) {
+        throw invalid("InvalidValue", "the prompted segmentation request is incomplete");
+      }
+      request.coordinates = Array.from(data.coordinates, value => u32Field(value, "prompt coordinate"));
+      request.propagate = data.propagate;
+      request.model = data.model;
     }
   } else if (data.kind === "capture") {
     request.generation = u32Field(data.generation, "generation");
@@ -2950,6 +2983,120 @@ function runCapture(request) {
   });
 }
 
+const MAX_PROMPT_MODEL = 128 * 1024 * 1024;
+const promptPending = new Map();
+let promptRunning = false;
+
+function replyPrompt(request, result) {
+  if (!poisoned) post({ kind: "prompt", id: request.id, viewport: request.viewport,
+    generation: request.generation, residencyId: request.residencyId, ...result });
+}
+
+function enqueuePrompt(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const cell = cells.get(request.viewport);
+  const previous = promptPending.get(request.viewport);
+  if (previous) replyPrompt(previous, { ok: false, name: "gpu-inference-stale" });
+  const queued = { ...request, epoch: captureDeviceEpoch };
+  cell.promptRequest = queued;
+  promptPending.set(request.viewport, queued);
+  if (!promptRunning) void drainPrompts();
+}
+
+function cancelPrompt({ viewport, generation, attempt }) {
+  const cell = cells.get(viewport);
+  if (cell?.generation !== generation || cell.promptRequest?.id !== attempt) return;
+  const waiting = promptPending.get(viewport);
+  if (waiting === cell.promptRequest) {
+    promptPending.delete(viewport);
+    replyPrompt(waiting, { ok: false, name: "gpu-inference-stale" });
+  }
+  cell.promptRequest = null;
+}
+
+// At most one model read and one tensor set are active in this worker.
+// Later prompts can invalidate active work while its GPU leases settle.
+async function drainPrompts() {
+  promptRunning = true;
+  try {
+    for (const request of promptPending.values()) {
+      promptPending.delete(request.viewport);
+      await runPrompt(request);
+    }
+  } finally {
+    promptRunning = false;
+  }
+}
+
+async function runPrompt(request) {
+  const { viewport, generation, residencyId, index, promptKind, coordinates, propagate, model,
+    epoch, revision } = request;
+  const cell = cells.get(viewport);
+  const current = () => !poisoned && captureDeviceEpoch === epoch &&
+    cell?.promptRequest === request && cell.generation === generation &&
+    cell.captureRevision === revision && !cell.solid && !cell.fractionalResizeUnpresented &&
+    residencyHandleOf(request.series) === residencyId && cell.captureResidency === residencyId;
+  const checked = () => {
+    if (!current()) throw new Error("gpu-inference-stale");
+  };
+  let leases = [];
+  let candidate;
+  try {
+    checked();
+    const tier = await guardedAsync("resolvedTier");
+    checked();
+    if (tier !== "A") {
+      replyPrompt(request, { ok: false, name: "gpu-inference-unavailable", tier });
+      return;
+    }
+    if (model.size === 0 || model.size > MAX_PROMPT_MODEL) {
+      replyPrompt(request, { ok: false, name: "prompt-model-size", tier });
+      return;
+    }
+    const bytes = new Uint8Array(await model.arrayBuffer().catch(() => {
+      throw new Error("prompt-model-read");
+    }));
+    checked();
+    leases = await guardedAsync("preparePromptVolume", viewport, generation, residencyId, index,
+      promptKind, Uint32Array.from(coordinates), propagate);
+    checked();
+    const [input, prompt, output] = leases;
+    const requestDevice = () => {
+      checked();
+      return requireExport("volumeGpuInferenceDevice")(viewport, generation, input, output);
+    };
+    const device = requestDevice();
+    await runVolumeGpuInference({ viewport, generation, input, output, model: bytes,
+      inputName: "samples", outputName: "scores", prompt: { name: "prompt", tensor: prompt },
+      checkCurrent: checked });
+    checked();
+    candidate = await guardedAsync("preparePromptLabelmap", viewport, generation, residencyId, index, propagate, output);
+    await device.queue.onSubmittedWorkDone();
+    checked();
+    requireExport("publishPromptLabelmap")(viewport, generation, candidate);
+    cell.captureRevision = request.id;
+    cell.capturePublication = ++capturePublication;
+    replyPrompt(request, { ok: true, tier });
+  } catch (error) {
+    const code = typeof error === "string" ? error : error?.message;
+    const known = [
+      "gpu-inference-stale", "gpu-inference-unavailable", "gpu-inference-invalid-tensor",
+      "gpu-inference-volume-not-resident", "gpu-inference-runtime", "gpu-inference-model-refused",
+      "gpu-inference-execution", "gpu-inference-output", "prompt-model-read",
+    ];
+    const name = !current() ? "gpu-inference-stale" :
+      known.includes(code) ? code : "gpu-inference-execution";
+    replyPrompt(request, { ok: false, name });
+  } finally {
+    if (cell?.promptRequest === request) cell.promptRequest = null;
+    if (!poisoned) {
+      candidate?.free();
+      for (const lease of leases) lease.free();
+    }
+  }
+}
+
 async function dispatch(data) {
   if (poisoned) {
     post({ kind: "trap", code: lastTrapCode });
@@ -3006,6 +3153,10 @@ async function dispatch(data) {
       runWindow(request);
     } else if (request.kind === "resize") {
       await runResize(request);
+    } else if (request.kind === "prompt-run") {
+      enqueuePrompt(request);
+    } else if (request.kind === "prompt-cancel") {
+      cancelPrompt(request);
     } else if (request.kind === "capture") {
       runCapture(request);
     } else if (request.kind === "cancel-capture") {

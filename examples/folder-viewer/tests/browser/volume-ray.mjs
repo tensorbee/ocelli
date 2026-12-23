@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureViewerBinary, longEl, median, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
-import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
+import { browserWindowOptions, GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
 import { choosePicker } from "./select-picker.mjs";
 import { isEntryPoint } from "../../../../tools/bench/src/paths.mjs";
 
@@ -19,15 +19,13 @@ const STACK = `${CELL} .stage canvas.view`;
 const CT = "1.2.840.10008.5.1.4.1.1.2";
 
 // F-121. Equipped evidence runs the approved Chrome stable build named by
-// the common equipped variables. On Linux that build exposes no WebGPU
-// adapter in headless mode, so it also opens a headed window. The gate's
-// default stays the bundled headless Chromium it already installs.
+// the common equipped variables. Launch options keep the Mac desktop clear
+// and retain the physical adapter route on Linux.
 const EQUIPPED = process.env.OCELLI_F262_EQUIPPED === "1";
 const APPROVED_CHROME = process.env.OCELLI_F262_CHROME_VERSION ?? "";
 const launchChromium = async (chromium, args) => {
   const browser = await chromium.launch({
-    ...(EQUIPPED ? { channel: "chrome" } : {}),
-    headless: !EQUIPPED,
+    ...browserWindowOptions(EQUIPPED),
     args,
   });
   if (EQUIPPED) {

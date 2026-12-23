@@ -176,13 +176,13 @@ def registered_commands(repo, checker, profile, hosted_cpu=False):
                 "the equipped profile must register exactly the portable commands")
         return rows
     rows = checker.inventory(repo, profile)
-    native = rows[-1]
-    require(len(rows) == 60 and len({row["invocation"] for row in rows}) == 60 and
-            rows[:-1] == checker.inventory(repo) and native == {
+    portable = checker.inventory(repo)
+    require(len(rows) == len(portable) + 1 and len({row["invocation"] for row in rows}) == len(rows) and
+            rows[:-1] == portable and rows[-1] == {
         "invocation": NATIVE, "script": NODE_PREFIX + "video.mjs", "args": ["--native-scrubber"],
         "env": {"OCELLI_VIEWER_BINARY": "$viewer_browser_binary", "OCELLI_VIDEO_MANIFEST": "$ROOT/corpus/manifest.tsv"},
         "kind": "browser-candidate", "observation": "unverified",
-    }, "equipped profile must append the exact native command to all 59 portable commands")
+    }, "equipped profile must append the exact native command to the portable commands")
     return rows
 
 
@@ -784,20 +784,21 @@ def seal(args):
     if hosted:
         extra.update({"executionScope": "hosted-cpu", "deviceCasesPending": plan["deviceCasesPending"]})
     if profile == EQUIPPED:
-        require(aggregate["direct"] == {"status": 0, "signal": None} and len(rows) == 60 and
+        require(aggregate["direct"] == {"status": 0, "signal": None} and len(rows) == len(plan["commands"]) and
                 all(row["status"] == "completed" and row["direct"] == {"status": 0, "signal": None} for row in rows) and rows[-1]["invocation"] == NATIVE,
-                "equipped standing seal requires all 60 direct commands green")
+                "equipped standing seal requires every registered direct command green")
         last = rows[-1]
-        binding = get_json(out / "60.native.json")
-        event = get_json(check_sidecar(out, binding["startedReceipt"], "60.started.json"))
+        ordinal = f"{len(rows):02d}"
+        binding = get_json(out / f"{ordinal}.native.json")
+        event = get_json(check_sidecar(out, binding["startedReceipt"], f"{ordinal}.started.json"))
         require(event["nativeBindings"] == equipped_environment(out, plan["nativeCapture"]) and
                 event["environment"]["OCELLI_VIEWER_BINARY"] == event["resolved"]["binary"],
                 "sealed native command used another execution environment")
-        for key, name in {"directReceipt": "60.direct.json", "report": NATIVE_REPORT, "assetManifest": ASSETS_FILE}.items():
+        for key, name in {"directReceipt": f"{ordinal}.direct.json", "report": NATIVE_REPORT, "assetManifest": ASSETS_FILE}.items():
             check_sidecar(out, binding[key], name)
         preflight_before = get_json(check_sidecar(out, binding["preflightBefore"], "native-preflight-before.json"))
         preflight_after = get_json(check_sidecar(out, binding["preflightAfter"], "native-preflight-after.json"))
-        require(binding == bind_native_completion(out, plan, preflight_before, preflight_after, "60"),
+        require(binding == bind_native_completion(out, plan, preflight_before, preflight_after, ordinal),
                 "native completion no longer matches the observed direct command")
         last["nativeVideo"] = binding
         extra["profile"] = EQUIPPED

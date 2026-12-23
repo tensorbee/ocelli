@@ -14,7 +14,7 @@ import { isEntryPoint } from "../../../../tools/bench/src/paths.mjs";
 import { ensureViewerBinary, longEl, reportedBuild, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
-import { GPU_ARGS, TIER_C_ARGS } from "./gpu_env.mjs";
+import { browserWindowOptions, GPU_ARGS, TIER_C_ARGS } from "./gpu_env.mjs";
 import { drag, mode, observedTier, setup, writeFixture } from "./volume-ray.mjs";
 
 const STUDY = "2.25.25800";
@@ -957,7 +957,7 @@ async function remoteCaptureBrowser(binary, input, output, receipts) {
       await bindReceiptServer(receipts, viewer.url);
       const { chromium } = await loadPlaywright();
       const equipped = process.env.OCELLI_F262_EQUIPPED === "1";
-      const browser = await chromium.launch(equipped ? { channel: "chrome", headless: false } : {});
+      const browser = await chromium.launch(browserWindowOptions(equipped));
       try {
         if (equipped) assert.equal(browser.version(), process.env.OCELLI_F262_CHROME_VERSION);
         const page = await browser.newPage({ viewport: { width: 860, height: 640 }, acceptDownloads: true });

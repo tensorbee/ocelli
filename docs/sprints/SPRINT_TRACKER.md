@@ -342,3 +342,5 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-132 | ONNX Runtime Web on WebGPU with GPU-resident tensors | S62 | 10w | not measured | 2026-12-22 |
 | F-140 | SNOMED CT and UCUM coded concept library | S63 | 6w | not measured | 2026-12-23 |
 | F-133 | Zero-copy bridge from volume textures to model input | S63 | 8w | not measured | 2026-12-23 |
+| F-141 | Bulk annotations tier for very large object counts | S64 | 8w | not measured | 2026-12-23 |
+| F-134 | Prompt surface: point, box, and 3D propagation | S64 | 8w | not measured | 2026-12-23 |

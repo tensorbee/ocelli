@@ -66,7 +66,7 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteVoiLutActive", "remoteRefuseVoiLut", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
-  "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "beginSegGesture", "moveSegGesture", "endSegGesture", "hideSegCursor", "cancelSegGesture", "pointerMode", "setTool", "viewportAt", "pointReadout",
+  "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "startPromptGesture", "movePromptGesture", "endPromptGesture", "beginSegGesture", "moveSegGesture", "endSegGesture", "hideSegCursor", "cancelSegGesture", "pointerMode", "setTool", "viewportAt", "pointReadout",
   "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
   // F-246. The selector's remote trial path and its refusal handling.
   "remoteChooseInterpolation",
@@ -266,6 +266,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   };
   const context = createContext({ syncAxisControls: () => false,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
+    promptArm: null, promptGesture: null, promptFlight: null, promptPreview: { hidden: true },
     segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), retireSegFile: vi.fn(),
     Error, Number, Map, Set, Promise, Object, Array, String, Boolean, Math, JSON, BigInt, TextEncoder, performance: {now:()=>1000},
     AbortController,

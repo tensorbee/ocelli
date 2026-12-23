@@ -486,6 +486,22 @@
       "leaves": [
         "gsps-export-scoped"
       ]
+    },
+    {
+      "fid": "F-134",
+      "sprint": "S64",
+      "kind": "workflow",
+      "leaves": [
+        "prompted-volume-segmentation"
+      ]
+    },
+    {
+      "fid": "F-141",
+      "sprint": "S64",
+      "kind": "foundation",
+      "reason": "Rust binary annotation storage",
+      "authority": "S64 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
     }
   ]
 }

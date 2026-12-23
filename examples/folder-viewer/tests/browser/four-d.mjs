@@ -1,3 +1,4 @@
+import { browserWindowOptions } from "./gpu_env.mjs";
 /* global loadSeries, seriesList, ensureFile, valueState */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -182,7 +183,7 @@ async function run() {
     const binary = process.env.F333_VIEWER_BINARY ?? await ensureViewerBinary("release", true);
     server = await startViewer(binary);
     const { chromium } = await loadPlaywright();
-    browser = await chromium.launch({ ...(equipped ? { channel: "chrome" } : {}), headless: !equipped });
+    browser = await chromium.launch(browserWindowOptions(equipped));
     if (equipped) assert.equal(browser.version(), process.env.OCELLI_F262_CHROME_VERSION);
     const page = await browser.newPage({ viewport: { width: 1250, height: 900 } });
     page.setDefaultTimeout(18_000);

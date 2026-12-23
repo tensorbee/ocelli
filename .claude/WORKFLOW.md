@@ -242,6 +242,9 @@ Chrome stable build. Export `OCELLI_F262_EQUIPPED=1` and set
 `OCELLI_F262_CHROME_VERSION` to the approved four-part version. The
 viewer gate checks that version against the installed browser on every
 equipped host, from `Info.plist` on macOS and from `--version` on Linux.
+Equipped macOS tests launch Chrome headlessly and verify the physical
+adapter in their device cases. Equipped Linux tests that need a window
+to resolve the physical adapter keep their existing launch mode.
 
 Native video is a per-host capability, deviation **D-38**. The gate asks
 the built release viewer, `ocelli-folder-viewer --native-video-capability`,
@@ -250,11 +253,11 @@ and checks its answer against
 environment variable can add a backend. The answer picks the profile:
 
 - `equipped-native` for macOS with VideoToolbox and Linux with VA-API. It
-  runs 60 commands, including the native Scrubber. On Linux, install the
+  runs 62 commands, including the native Scrubber. On Linux, install the
   libva development files before building and use a driver that can decode
   the native test streams.
 - `equipped` is the profile for an eligible host whose table entry declares
-  `none`. It runs the 59 portable commands with every equipped binding and
+  `none`. It runs the 61 portable commands with every equipped binding and
   seals the native Scrubber as unavailable by name.
 
 A host whose viewer disagrees with the table in either direction is

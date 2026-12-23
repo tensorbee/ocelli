@@ -997,6 +997,16 @@ for candidate in candidates {
     <p>To use a segmentation object from DICOMweb, keep a local orthographic MPR plane visible. Fetch the compatible object in the DICOMweb panel, then choose <strong>Outline remote segmentation</strong>. The source and geometry checks apply before the selection replaces the accepted view. Choose <strong>Clear remote segmentation</strong> to remove the outline.</p>
   </section>
 
+  <section class="chapter" id="prompted-segmentation">
+    <h2>Prompted segmentation</h2>
+    <p>Open a local volume in <strong>Acquired</strong> MPR at zero slab thickness. In <strong>Segmentation</strong>, expand <strong>Prompted segmentation</strong> and choose a compatible local ONNX model up to 128 MiB. Choose <strong>Point</strong> and click a voxel, or choose <strong>Box</strong> and drag across the image. Each gesture applies a new mask. Select <strong>Propagate through volume</strong> before arming the next prompt to apply its mask across acquired slices.</p>
+    <p>The viewer opens the file when you place a prompt. The model file and volume pixels stay in the browser. The viewer requires Tier A WebGPU and a volume that fits the renderer's tensor and atlas limits. Leaving Acquired MPR for Stack releases the mask.</p>
+    <details>
+      <summary>Model signature</summary>
+      <p>Use one ONNX file with float32 inputs <code>samples</code> and <code>prompt</code> and float32 output <code>scores</code>. The volume input and output use <code>[1, 1, depth, height, width]</code> with x contiguous. Fixed sizes must match the source. The three spatial axes also accept named dimensions. The <code>prompt</code> tensor uses shape <code>[1, 8]</code> and fields <code>[kind, x0, y0, z0, x1, y1, z1, propagate]</code>. Coordinates are zero-based. Kind <code>0</code> repeats the point and kind <code>1</code> gives the box's inclusive corners. Propagate <code>0</code> applies the seed slice and <code>1</code> applies the volume result. Positive finite scores mark foreground.</p>
+    </details>
+  </section>
+
   <section class="chapter" id="segmentation-editing">
     <h2>Segmentation editing and export</h2>
     <p>Open a local acquired stack in Nearest, then expand <strong>Edit segmentation</strong> under the series list. Use an empty working segmentation or first apply a compatible BINARY SEG as the starting overlay. Working edits use the source series grid. Use Fit or the normal zoom tool while editing. Clear an applied Grayscale Softcopy Presentation State to edit the underlying image. The 1:1 display mode, remote DICOMweb, MPR, 3D, RT Structure Set and Surface Segmentation remain read-only.</p>

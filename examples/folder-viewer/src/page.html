@@ -1091,6 +1091,14 @@
   @media (prefers-reduced-motion: reduce) { body { transition: none; } }
   @media (max-width: 1439px) { :root { --series-width: 196px; --right: 236px; } }
 .symbol-definitions { position: absolute; }
+  #seg-prompt-preview {
+    position: fixed;
+    z-index: 10;
+    box-sizing: border-box;
+    border: 1px solid #41dcff;
+    background: rgb(0 200 255 / 12%);
+    pointer-events: none;
+  }
 </style>
 </head>
 <body>
@@ -1620,6 +1628,16 @@
   <div role="tabpanel" id="sidebar-panel-segmentation" aria-labelledby="sidebar-tab-segmentation" class="sidebar-panel" hidden>
     <p class="note-text" id="segmentation-empty">Open an image stack to use segmentation tools.</p>
     <div id="segmentation-overlays"></div>
+  <details id="seg-prompt">
+    <summary>Prompted segmentation</summary>
+    <p class="note-text" id="seg-prompt-plane">Open a local volume in Acquired MPR to place a prompt.</p>
+    <label class="profile-row">Compatible ONNX model <input id="seg-prompt-model" type="file" accept=".onnx"></label>
+    <a href="/use#prompted-segmentation" target="_blank" rel="noopener">Model requirements</a>
+    <label><input id="seg-prompt-propagate" type="checkbox"> Propagate through volume</label>
+    <button id="seg-prompt-point" type="button" aria-pressed="false" disabled>Point</button>
+    <button id="seg-prompt-box" type="button" aria-pressed="false" disabled>Box</button>
+    <p id="seg-prompt-status" role="status"></p>
+  </details>
   <details id="seg-editor" hidden>
     <summary>Edit segmentation</summary>
     <p id="seg-editor-limit"></p>
@@ -1664,6 +1682,7 @@
   </details>
   </div>
 </aside>
+<div id="seg-prompt-preview" aria-hidden="true" hidden></div>
 <div id="tip" role="tooltip" hidden><strong></strong><kbd></kbd><span></span></div>
 <input id="folder" type="file" webkitdirectory directory multiple hidden>
 <div id="modal" hidden>
@@ -2140,6 +2159,16 @@ let acquiredSegControls = null;
 let acquiredSeg = null;
 let acquiredSegJob = null;
 const segEditor = document.getElementById("seg-editor");
+const promptModel = document.getElementById("seg-prompt-model");
+const promptPointButton = document.getElementById("seg-prompt-point");
+const promptBoxButton = document.getElementById("seg-prompt-box");
+const promptPropagate = document.getElementById("seg-prompt-propagate");
+const promptNeedPlane = document.getElementById("seg-prompt-plane");
+const promptNotice = document.getElementById("seg-prompt-status");
+const promptPreview = document.getElementById("seg-prompt-preview");
+let promptArm = null;
+let promptGesture = null;
+let promptFlight = null;
 const segToolSelect = document.getElementById("seg-edit-tool");
 const segNotice = document.getElementById("seg-edit-status");
 const segEditSessions = new Map();
@@ -6322,6 +6351,7 @@ wrap.addEventListener("pointermove", onPointerMove);
 wrap.addEventListener("pointerup", onPointerUp);
 wrap.addEventListener("pointercancel", onPointerUp);
 wrap.addEventListener("lostpointercapture", volumeLostPointerCapture);
+wrap.addEventListener("lostpointercapture", endPromptGesture);
 wrap.addEventListener("lostpointercapture", remoteLostPointerCapture);
 wrap.addEventListener("pointerleave", () => {
   hideCross(); mag.hidden = true;
@@ -7498,6 +7528,7 @@ function segEditRevision(image, vp) {
 }
 
 function syncSegEditor() {
+  syncPromptControls();
   const vp = activeViewport();
   const session = vp && segEditSessions.get(vp.seriesKey);
   const reason = segEditorReason(vp);
@@ -13258,6 +13289,195 @@ function pointerMode(event) {
   return tool;
 }
 
+function promptVolumeEligible(vp) {
+  const shown = vp?.mprShownSnap;
+  return Boolean(vp && !vp.mprRemote && vp.mprMode === "acquired" &&
+    shown?.mode === "acquired" && !shown.acquired && !shown.slab &&
+    !(vp.mprTimeCount > 1) && Number.isInteger(shown.index) && shown.index >= 0);
+}
+
+function promptVolumeReady(vp) {
+  return promptVolumeEligible(vp) && settledVolumeCapture(vp);
+}
+
+function syncPromptControls() {
+  const ready = promptVolumeEligible(activeViewport());
+  const disabled = !ready || !promptModel.files.length;
+  promptPointButton.disabled = disabled;
+  promptBoxButton.disabled = disabled;
+  promptPointButton.setAttribute("aria-pressed", String(promptArm?.kind === 0));
+  promptBoxButton.setAttribute("aria-pressed", String(promptArm?.kind === 1));
+  promptNeedPlane.hidden = ready;
+}
+
+function cancelPromptFlight() {
+  const flight = promptFlight;
+  if (!flight) return;
+  promptFlight = null;
+  if (volumeSpawn === flight.spawn) {
+    volumeSend({ kind: "prompt-cancel", id: volumeNextId++, viewport: flight.vp.cell,
+      generation: flight.generation, attempt: flight.id }, null, null);
+  }
+}
+
+function promptArmCurrent(arm) {
+  const { vp } = arm;
+  return promptArm === arm && activeViewport() === vp && promptVolumeReady(vp) && vp.mprShownSnap === arm.shown &&
+    vp.mprGeneration === arm.generation && vp.mprResidency === arm.residency &&
+    vp.mprCaptureSent === arm.revision && volumeSpawn === arm.spawn &&
+    vp.rotation === arm.rotation && promptModel.files[0] === arm.model;
+}
+
+function armPrompt(kind) {
+  const vp = activeViewport();
+  if (!promptVolumeReady(vp)) {
+    promptNotice.textContent = "Wait for the Acquired image to settle.";
+    return;
+  }
+  if (!promptModel.files.length) return;
+  stopPlay();
+  promptArm = {
+    kind, vp, shown: vp.mprShownSnap, generation: vp.mprGeneration, residency: vp.mprResidency,
+    revision: vp.mprCaptureSent, spawn: volumeSpawn, rotation: vp.rotation, model: promptModel.files[0],
+    propagate: promptPropagate.checked,
+  };
+  promptNotice.textContent = kind === 0 ? "Click a point on the image." : "Drag a box on the image.";
+  syncPromptControls();
+}
+
+function promptPixel(vp, event) {
+  const box = volumePlaneBox(vp);
+  if (!box) return null;
+  const point = volumeUnturnPoint(volumeTurnAbout(vp), event.clientX, event.clientY);
+  if (point.x < box.left || point.y < box.top ||
+      point.x >= box.left + box.width || point.y >= box.top + box.height) return null;
+  return volumeProbePixel(vp.mprFacts, box, point.x, point.y);
+}
+
+function startPromptGesture(event, vp) {
+  const arm = promptArm;
+  if (!arm || event.button !== 0 || event.ctrlKey || event.metaKey) return false;
+  if (promptGesture) return true;
+  if (!promptArmCurrent(arm)) {
+    promptArm = null;
+    promptNotice.textContent = "Select a new prompt on the current Acquired image.";
+    syncPromptControls();
+    return false;
+  }
+  const pixel = promptPixel(vp, event);
+  if (!pixel) return false;
+  event.preventDefault();
+  if (arm.kind === 0) {
+    sendPrompt(arm, pixel, pixel);
+  } else {
+    promptGesture = { arm, pixel, pointer: event.pointerId };
+    wrap.setPointerCapture(event.pointerId);
+    movePromptGesture(event);
+  }
+  return true;
+}
+
+function movePromptGesture(event) {
+  const gesture = promptGesture;
+  if (!gesture || gesture.pointer !== event.pointerId) return false;
+  const { arm, pixel } = gesture;
+  const last = promptArmCurrent(arm) && promptPixel(arm.vp, event);
+  if (!last) {
+    promptPreview.hidden = true;
+    return true;
+  }
+  const vp = arm.vp;
+  const box = volumePlaneBox(vp);
+  const first = volumePlaneClient(vp.mprFacts, box,
+    Math.min(pixel.column, last.column), Math.min(pixel.row, last.row));
+  const end = volumePlaneClient(vp.mprFacts, box,
+    1 + Math.max(pixel.column, last.column), 1 + Math.max(pixel.row, last.row));
+  const turn = volumeTurnAbout(vp);
+  Object.assign(promptPreview.style, {
+    left: first.x + "px", top: first.y + "px", width: (end.x - first.x) + "px",
+    height: (end.y - first.y) + "px",
+    transformOrigin: (turn.centreX - first.x) + "px " + (turn.centreY - first.y) + "px",
+    transform: "rotate(" + arm.rotation + "deg)",
+  });
+  promptPreview.hidden = false;
+  return true;
+}
+
+function endPromptGesture(event) {
+  const gesture = promptGesture;
+  if (!gesture || gesture.pointer !== event.pointerId) return false;
+  promptGesture = null;
+  promptPreview.hidden = true;
+  if (wrap.hasPointerCapture(event.pointerId)) wrap.releasePointerCapture(event.pointerId);
+  const { arm, pixel } = gesture;
+  const last = event.type === "pointerup" && promptArmCurrent(arm) && promptPixel(arm.vp, event);
+  if (last) sendPrompt(arm, pixel, last);
+  else {
+    promptArm = null;
+    promptNotice.textContent = "The box was cancelled.";
+    syncPromptControls();
+  }
+  return true;
+}
+
+const PROMPT_REFUSALS = {
+  "gpu-inference-unavailable": "Prompting requires Tier A WebGPU.",
+  "gpu-inference-stale": "The image or prompt changed. Select a new prompt.",
+  "gpu-inference-model-refused": "This ONNX model could not run on WebGPU.",
+  "gpu-inference-invalid-tensor": "The model signature or volume dimensions are incompatible.",
+  "gpu-inference-volume-not-resident": "This volume exceeds the available GPU atlas capacity.",
+  "gpu-inference-runtime": "The WebGPU model runtime could not load.",
+  "prompt-model-size": "Choose a nonempty ONNX file up to 128 MiB.",
+  "prompt-model-read": "The selected ONNX file could not be read.",
+};
+
+function sendPrompt(arm, first, last) {
+  cancelPromptFlight();
+  promptArm = null;
+  const { vp, generation, residency, model } = arm;
+  const id = volumeNextId++;
+  const flight = { ...arm, id };
+  promptFlight = flight;
+  promptNotice.textContent = "Running the ONNX model…";
+  syncPromptControls();
+  const sent = volumeSend({ kind: "prompt-run", id, viewport: vp.cell, generation,
+    series: volumeViewportSeries(vp), residencyId: residency, revision: arm.revision,
+    index: arm.shown.index,
+    promptKind: arm.kind, propagate: arm.propagate, model,
+    coordinates: [first.column, first.row, last.column, last.row],
+  }, null, reply => {
+    const sameSource = volumeSpawn === arm.spawn && vp.mprGeneration === generation &&
+      vp.mprResidency === residency;
+    if (reply.ok && sameSource && vp.mprCaptureSent === arm.revision) {
+      vp.mprCaptureSent = id;
+      vp.mprCaptureReplied = id;
+    }
+    if (promptFlight !== flight) return;
+    promptFlight = null;
+    if (!sameSource || activeViewport() !== vp) {
+      promptNotice.textContent = "Select a new prompt on the current Acquired image.";
+    } else {
+      promptNotice.textContent = reply.ok
+        ? (arm.propagate ? "Volume mask applied." : "Slice mask applied.")
+        : (PROMPT_REFUSALS[reply.name] || "The model could not produce a mask.");
+    }
+    syncPromptControls();
+  });
+  if (!sent && promptFlight === flight) {
+    promptFlight = null;
+    promptNotice.textContent = "The volume worker is unavailable.";
+  }
+}
+
+promptPointButton.addEventListener("click", () => armPrompt(0));
+promptBoxButton.addEventListener("click", () => armPrompt(1));
+promptModel.addEventListener("change", () => {
+  cancelPromptFlight();
+  promptArm = null;
+  promptNotice.textContent = "";
+  syncPromptControls();
+});
+
 function onPointerDown(event) {
   if (viewerPickerTarget(event) || event.target?.closest?.(".mpr-bar")) return;
   const vp = activeViewport();
@@ -13294,6 +13514,7 @@ function onPointerDown(event) {
     if (vp.tileMode) pointReadout(event);
     return;
   }
+  if (noteInput.hidden && modal.hidden && !drag && !move && !draft && startPromptGesture(event, vp)) return;
   if (event.button === 1) event.preventDefault();
   let mode = pointerMode(event);
   if (vp.mprRemote?.shown && (mode === "pan" || mode === "zoom")) {
@@ -13427,7 +13648,7 @@ function onPointerDown(event) {
 }
 
 function onPointerMove(event) {
-  if (moveSegGesture(event)) return;
+  if (movePromptGesture(event) || moveSegGesture(event)) return;
   if (viewerPickerTarget(event)) return;
   const editView = activeViewport();
   if (editView?.segTool) {
@@ -13642,7 +13863,7 @@ function onPointerMove(event) {
 }
 
 function onPointerUp(event) {
-  if (endSegGesture(event)) return;
+  if (endPromptGesture(event) || endSegGesture(event)) return;
   if (drag?.volumeRay && drag.id === event.pointerId) {
     drag = null;
     if (wrap.hasPointerCapture(event.pointerId)) wrap.releasePointerCapture(event.pointerId);
@@ -24265,6 +24486,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   paintEdges(vp);
   paintOverlays(vp);
   if (drawn.mode === "acquired") syncVolumeBar(vp);
+  if (vp.cell === activeCell) syncPromptControls();
   if ((betweenWasDrawn || acquired) && vp.cell === activeCell) {
     if (vp.mprRemote?.shown) syncRemoteMprScrubber(vp);
     else commitLabels(vp);
@@ -24595,6 +24817,13 @@ function volumeEnsure() {
 // every file, re-stage and trap again without end. The next entry, mode
 // change or scroll on a cell respawns through volumeEnsure.
 function volumeTrap() {
+  if (promptFlight) {
+    promptFlight = null;
+    promptNotice.textContent = "The volume worker reset. Select a new prompt after the image returns.";
+  }
+  promptArm = null;
+  promptGesture = null;
+  promptPreview.hidden = true;
   const worker = volumeWorker;
   volumeWorker = null;
   if (worker) { try { worker.terminate(); } catch { /* already gone */ } }

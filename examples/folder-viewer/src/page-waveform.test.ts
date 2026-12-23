@@ -127,7 +127,8 @@ function signalHarness() {
     // F-246. The selector state the activation resyncs, a collaborator
     // these transitions do not assert on.
     updateInterpControl: vi.fn(),
-    // The waveform fixtures start with no segmentation edit in flight.
+    // The waveform fixtures start with neither a prompt nor a segmentation edit.
+    promptArm: null, promptGesture: null,
     segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), syncFilter: vi.fn(),
     // F-249. The Headers sheet's remote branch and the badge the remote paths resync.
     remoteHeaders: null, remoteHeadersSheet: null, remoteHeadersSettle: vi.fn(), remoteHeadersRelease: vi.fn(), remoteHeadersReply: vi.fn(), syncChecksBadge: vi.fn(),
@@ -140,7 +141,7 @@ function signalHarness() {
     "clearImageLines", "syncRefLayer", "hideLineNodes",
     // The page-wide MPR predicate, injected as the page's actual function,
     // false for these stack fixtures.
-    "mprCell", "syncVolumeBar", "moveSegGesture", "endSegGesture", "cancelSegGesture", "hideSegCursor"];
+    "mprCell", "syncVolumeBar", "startPromptGesture", "movePromptGesture", "endPromptGesture", "moveSegGesture", "endSegGesture", "cancelSegGesture", "hideSegCursor"];
   for (const name of names) runInContext(functions.get(name)!, context);
   const vp = runInContext("blankViewport(0)", context) as Record<string, unknown>;
   vp.dom = dom; context.vp = vp;
