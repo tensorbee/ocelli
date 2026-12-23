@@ -132,8 +132,8 @@ DICOM ingest and the annotation persistence documentation.
 
 ## User-facing documentation impact
 
-Document the Rust bulk API in README. The existing viewer books describe
-the same actions.
+Document the Rust bulk API in README and the viewer's More page. The
+viewer actions and their support status remain the same.
 
 ## Open questions
 

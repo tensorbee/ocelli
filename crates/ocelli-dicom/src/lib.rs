@@ -14,6 +14,7 @@
 
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod bulk_annotations;
 mod conformance;
 mod dicomweb;
 mod display_aspect;
@@ -44,6 +45,7 @@ mod surface_segmentation;
 mod temporal;
 mod waveform;
 
+pub use bulk_annotations::{BulkAnnotationError, read_bulk_annotations, write_bulk_annotations};
 pub use conformance::{
     CONFORMANCE_EDITION, CONFORMANCE_SCOPE, CharacterClass, ConformanceFinding,
     ConformanceProjectionError, ConformanceReport, ConformanceReportLimit, ConformanceRule,

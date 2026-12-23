@@ -60,6 +60,8 @@ configured DICOMweb service.
   and point, polyline and anchored text graphics.
 - Rust callers can author DICOM SR length, area and volume measurements with
   `ocelli_dicom::measurement_item` and compatible SNOMED CT and UCUM codes.
+  Use `write_bulk_annotations` and `read_bulk_annotations` for Ocelli binary
+  storage of collections from 4,000 content nodes.
 - The private volume worker can prepare a resident volume region and run a
   fixed-shape ONNX model on the renderer's WebGPU device. Model input and output
   stay GPU-resident. WebGL2 and CPU report inference unavailable. Interactive

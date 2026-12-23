@@ -1,6 +1,6 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141
 **Last updated:** 2026-12-23
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
@@ -68,6 +68,27 @@ The grouped writer preserves the unit meaning, while the basic TID 1500
 writer retains its established compact form with the unit code as its meaning.
 Both serialize the code value and scheme. General SR import and authoring
 remain open to codes outside the catalog.
+
+## Bulk annotation storage
+
+The Rust APIs `write_bulk_annotations` and `read_bulk_annotations` store
+ordered DICOM SR content trees in an Ocelli binary document. The bulk
+tier starts at 4,000 content nodes, counting roots and descendants.
+The 20-byte v1 envelope contains the eight-byte magic `OCABULK\0`,
+a little-endian u16 version and reserved word, then u32 root and node
+counts. Each u32-framed record contains a child count, optional field
+bitmap, value type, concept, optional values and ordered child records.
+See the [wire layout](../../.claude/plans/F-141-design.md#scope-api-and-compatibility)
+for exact field order.
+
+The format preserves UTF-8 strings, code tuples, source and frame
+references, and the bits of finite f64 coordinates and measurements.
+A document can contain up to one million nodes and 256 MiB of encoded
+data. A tree can have up to 64 levels, and a string can use up to 1 MiB.
+The decoder checks claims against the envelope and each record's
+remaining bytes before allocating. A parse error yields no collection.
+For DICOM interchange, use the Part 10 SR APIs for their supported
+document sizes.
 
 ## Sequence depth bound
 

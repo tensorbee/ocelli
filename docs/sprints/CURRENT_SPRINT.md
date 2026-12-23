@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-134 | E32.3 | Prompt surface: point, box, and 3D propagation | Rust+TS | 8w | pending |
-| F-141 | E34.3 | Bulk annotations tier for very large object counts | Rust | 8w | pending |
+| F-141 | E34.3 | Bulk annotations tier for very large object counts | Rust | 8w | done |
 
 ## What this sprint is
 

@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Rust callers can write and read ordered SR content trees with
+  `ocelli_dicom`'s binary bulk annotation format for 4,000 to 1,000,000 nodes.
+
 - Rust callers can use `VolumeTensorPacker` to prepare float32 input tensors
   from resident volume textures on the renderer's WebGPU device.
 

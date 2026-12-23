@@ -560,7 +560,7 @@ SAM2-class prompting against GPU-resident tensors, and GSPS write with coded con
 | F-135 | E32.4 | S66 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | F-142 | pending |
 | F-139 | E34.1 | S62 | GSPS write | Rust | 6w | F-094 | done |
 | F-140 | E34.2 | S63 | SNOMED CT and UCUM coded concept library | Rust | 6w | F-095 | done |
-| F-141 | E34.3 | S64 | Bulk annotations tier for very large object counts | Rust | 8w | F-140 | pending |
+| F-141 | E34.3 | S64 | Bulk annotations tier for very large object counts | Rust | 8w | F-140 | done |
 | F-142 | E34.4 | S65 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | F-094 | pending |
 
 ### M17, Multi-monitor, attestation and live sessions

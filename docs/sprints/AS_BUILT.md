@@ -10634,3 +10634,37 @@ worker entry point.
 
 **User-facing documentation.** README, More and changelog describe the
 engine and Rust capability. Interactive viewer prompts remain planned.
+
+## F-141, bulk annotations for very large collections, completed 2026-12-23
+
+**What was built.** Rust callers can encode and read ordered SR content
+trees using Ocelli's versioned binary bulk annotation format. It covers
+4,000 to 1,000,000 nodes and keeps code tuples, references, tracking
+identities, geometry, child order and the bits of finite numeric values.
+The binary tier is a separate Rust API. F-096's viewer JSON and the Part 10
+SR transport keep their existing formats and limits.
+
+**HLD sections implemented.** Section 34.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom`.
+
+**Tests added.** The 3,999 and 4,000-node admission boundary, mixed nested
+trees, literal version 1 bytes, malformed counts and framing, finite
+coordinates, the 64-level depth boundary and legacy Part 10 admission.
+
+**Fixture provenance.** Synthetic ordered trees carry code identities
+from DICOM PS3.3 section 8.8 and PS3.16 CIDs 7460 to 7462 and 7470 to
+7472. Numeric values and instance identities are synthetic.
+
+**Verification.** The DICOM crate and legacy JSON regression suites pass.
+Changing the bulk threshold to 4,001 caused the literal fixture to fail
+in an isolated copy. Independent review cleared the final implementation.
+
+**Tier coverage.** No GPU dependency. No pixel arithmetic.
+
+**LLD updated.** DICOM ingest and public API.
+
+**User-facing documentation.** README, More and changelog describe the
+Rust storage capability. The Use book's existing viewer actions apply.
