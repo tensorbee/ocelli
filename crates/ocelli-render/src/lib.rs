@@ -133,9 +133,9 @@ pub use gpu::{
 };
 pub use graph::{
     BlendMode, DEFAULT_RAY_RESIDENCY_BYTES, Dirty, FrameOutcome, GraphError, LabelmapDrawError,
-    Pass, PassKind, PipelineFamily, PipelineKey, RAY_SAMPLED_BINDINGS, RayAxis, RenderGraph,
-    STORED_FORMAT, SegPass, SlabPass, SlabTag, StackPass, UNORM8_WGSL, Upload, UploadError,
-    ViewportId, VolumeBrick, VolumePass, VolumeRaySource, device_camera_words,
+    OrthoVolumeOverlay, Pass, PassKind, PipelineFamily, PipelineKey, RAY_SAMPLED_BINDINGS, RayAxis,
+    RenderGraph, STORED_FORMAT, SegPass, SlabPass, SlabTag, StackPass, UNORM8_WGSL, Upload,
+    UploadError, ViewportId, VolumeBrick, VolumePass, VolumeRaySource, device_camera_words,
     sampled_texture_limit, tier_b_fragment_module, unorm8_constant, unorm8_target,
     volume_ray_admission, volume_ray_module,
 };

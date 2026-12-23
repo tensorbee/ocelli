@@ -681,5 +681,29 @@
     "prefixes": {
       "F262_WORKFLOW_CASE ": 2
     }
+  },
+  "prompted-segmentation/device": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizePromptedSegmentation",
+        "module": "prompted-segmentation.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 2
+    }
+  },
+  "prompted-segmentation/cpu": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizePromptedSegmentation",
+        "module": "prompted-segmentation.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 1
+    }
   }
 }

@@ -1414,6 +1414,34 @@ fn modality_table_height_of(route: StoredRoute) -> Option<u32> {
     }
 }
 
+/// A GPU-written mask with the acquired stack positions resolved before drawing.
+pub struct OrthoVolumeOverlay {
+    layers: Box<[wgpu::BindGroup]>,
+    stack_layers: Box<[Option<u32>]>,
+    extent: [u32; 2],
+}
+
+impl OrthoVolumeOverlay {
+    fn binding(&self, stamp: PlaneStamp, extent: [u32; 2]) -> Option<&wgpu::BindGroup> {
+        if self.extent != extent || stamp.mode() != 0 {
+            return None;
+        }
+        // The graph's acquired stamps come from the volume worker's checked
+        // integer stack positions.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the stack position must round trip and address the prepared map"
+        )]
+        let stack = stamp.index() as u32;
+        if f64::from(stack).to_bits() != stamp.index().to_bits() {
+            return None;
+        }
+        let layer = self.stack_layers.get(stack as usize).copied().flatten()?;
+        self.layers.get(layer as usize)
+    }
+}
+
 /// One registered viewport's GPU resources, created at registration.
 struct GpuSlot {
     target: wgpu::TextureView,
@@ -1458,6 +1486,7 @@ struct GpuSlot {
     slab: Option<SlabBinding>,
     /// The optional RGBA overlay for the exact held orthographic plane.
     ortho_overlay: Option<(PlaneStamp, wgpu::BindGroup)>,
+    ortho_volume_overlay: Option<OrthoVolumeOverlay>,
     /// Presented labelmap. Absent until [`RenderGraph::show_labelmap`].
     labelmap: Option<crate::labelmap::LabelmapBinding>,
     solid_surface: Option<SolidSurfaceRow>,
@@ -3189,6 +3218,7 @@ impl RenderGraph {
             },
             slab: None,
             ortho_overlay: None,
+            ortho_volume_overlay: None,
             labelmap: None,
             solid_surface: None,
         })
@@ -6514,6 +6544,117 @@ impl RenderGraph {
         Ok(outcome)
     }
 
+    /// Prepare per-slice bindings through the orthographic overlay layout.
+    ///
+    /// # Errors
+    ///
+    /// The target is unavailable or the texture is incompatible.
+    pub fn prepare_ortho_volume_overlay(
+        &self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        stack_layers: Box<[Option<u32>]>,
+    ) -> Result<OrthoVolumeOverlay, GraphError> {
+        let size = texture.size();
+        if self.ortho_overlay_pipeline.is_none()
+            || texture.format() != wgpu::TextureFormat::Rgba8Unorm
+            || texture.dimension() != wgpu::TextureDimension::D2
+            || texture.sample_count() != 1
+            || !texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || stack_layers
+                .iter()
+                .flatten()
+                .any(|&layer| layer >= size.depth_or_array_layers)
+        {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let device = ctx.device();
+        let layers = (0..size.depth_or_array_layers)
+            .map(|layer| {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ocelli prompt labelmap slice"),
+                    layout: &self.labelmap_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    }],
+                })
+            })
+            .collect();
+        Ok(OrthoVolumeOverlay {
+            layers,
+            stack_layers,
+            extent: [size.width, size.height],
+        })
+    }
+
+    /// Atomically present a prepared volume overlay on the held acquired plane.
+    ///
+    /// # Errors
+    ///
+    /// The addressed plane or target stopped being available or failed to draw.
+    pub fn present_ortho_volume_overlay(
+        &mut self,
+        ctx: &GpuContext,
+        id: ViewportId,
+        stamp: PlaneStamp,
+        overlay: OrthoVolumeOverlay,
+    ) -> Result<(), GraphError> {
+        let state = self.slot_state(id)?;
+        let extent = state.stored.ok_or(GraphError::OrthoOverlayUnavailable)?;
+        if !state.orthographic
+            || state.held_slab.is_some()
+            || state.held_plane != Some(stamp)
+            || overlay
+                .binding(stamp, [extent.width(), extent.height()])
+                .is_none()
+        {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        if viewport_is_stale(&self.registry, &self.gpu, index) {
+            return Err(GraphError::OrthoOverlayUnavailable);
+        }
+        let slot = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(GraphError::ViewportNotRebound)?;
+        let previous = slot.ortho_volume_overlay.replace(overlay);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.dirty.segmentation = true;
+        }
+        let outcome = self.tick(ctx);
+        if matches!(outcome, FrameOutcome::Submitted { .. })
+            && self.frame_passes.get(index).copied().unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
+            slot.ortho_volume_overlay = previous;
+        }
+        Err(GraphError::OrthoOverlayUnavailable)
+    }
+
+    /// Drop a volume mask when the cell releases or changes source.
+    pub fn release_ortho_volume_overlay(&mut self, id: ViewportId) {
+        if let Some(slot) = self
+            .gpu
+            .get_mut(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_mut)
+        {
+            slot.ortho_volume_overlay = None;
+        }
+    }
+
     /// Drop the optional mask when its volume cell releases the plane.
     pub fn release_ortho_overlay(&mut self, id: ViewportId) {
         if let Some(slot) = self
@@ -7612,15 +7753,29 @@ impl RenderGraph {
                         pass.set_bind_group(1, &slot.bind_source, &[]);
                     }
                     pass.draw(0..3, 0..1);
-                    if let (Some(pipeline), Some((stamp, bind))) =
-                        (ortho_overlay_pipeline.as_ref(), slot.ortho_overlay.as_ref())
+                    if let Some(pipeline) = ortho_overlay_pipeline.as_ref()
                         && state.orthographic
-                        && state.held_plane == Some(*stamp)
+                        && let Some(stamp) = state.held_plane
                     {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &slot.bind_uniform, &[]);
-                        pass.set_bind_group(1, bind, &[]);
-                        pass.draw(0..3, 0..1);
+                        let ordinary = slot
+                            .ortho_overlay
+                            .as_ref()
+                            .filter(|(held, _)| *held == stamp)
+                            .map(|(_, bind)| bind);
+                        let prompted = slot
+                            .ortho_volume_overlay
+                            .as_ref()
+                            .filter(|_| state.held_slab.is_none())
+                            .and_then(|overlay| {
+                                let extent = state.stored?;
+                                overlay.binding(stamp, [extent.width(), extent.height()])
+                            });
+                        for bind in [ordinary, prompted].into_iter().flatten() {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, &slot.bind_uniform, &[]);
+                            pass.set_bind_group(1, bind, &[]);
+                            pass.draw(0..3, 0..1);
+                        }
                     }
                 }
             }

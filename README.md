@@ -62,10 +62,11 @@ configured DICOMweb service.
   `ocelli_dicom::measurement_item` and compatible SNOMED CT and UCUM codes.
   Use `write_bulk_annotations` and `read_bulk_annotations` for Ocelli binary
   storage of collections from 4,000 content nodes.
-- The private volume worker can prepare a resident volume region and run a
-  fixed-shape ONNX model on the renderer's WebGPU device. Model input and output
-  stay GPU-resident. WebGL2 and CPU report inference unavailable. Interactive
-  prompts remain on the Folder viewer roadmap.
+- On Tier A WebGPU, choose a compatible local ONNX file in Segmentation and
+  place a point or box in Acquired MPR. Apply the model's mask to the current
+  slice or across acquired slices. The viewer reads the file on the first
+  prompt and keeps the volume tensors and mask on the renderer device.
+  You supply the model weights. Tier B and Tier C report prompting unavailable.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

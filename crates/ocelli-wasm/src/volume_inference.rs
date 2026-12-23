@@ -19,7 +19,10 @@ fn tensor_extent(shape: &[u32], binding_limit: u64) -> Option<(u64, u64)> {
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
-    use ocelli_render::{DeviceIdentity, DeviceState, GpuContext, RenderGraph};
+    use ocelli_render::ortho::PlaneStamp;
+    use ocelli_render::{
+        DeviceIdentity, DeviceState, GpuContext, RenderGraph, ResolvedAdapter, ViewportId,
+    };
     use wasm_bindgen::prelude::*;
 
     const UNAVAILABLE: &str = "gpu-inference-unavailable";
@@ -65,15 +68,20 @@ mod browser {
 
     fn on_device<T>(
         viewport: u32,
-        use_context: impl FnOnce(&RenderGraph, &GpuContext) -> Result<T, &'static str>,
+        use_context: impl FnOnce(
+            &mut RenderGraph,
+            &GpuContext,
+            &ResolvedAdapter,
+            ViewportId,
+        ) -> Result<T, &'static str>,
     ) -> Result<T, JsValue> {
-        crate::canvas::with_volume_graph(viewport, |graph, context, _, _| {
+        crate::canvas::with_volume_graph(viewport, |graph, context, adapter, id| {
             let result = if !context.supports_compute() || context.device().as_webgpu().is_none() {
                 Err(UNAVAILABLE)
             } else if context.state() != DeviceState::Live {
                 Err(STALE)
             } else {
-                use_context(graph, context)
+                use_context(graph, context, adapter, id)
             };
             Ok(result)
         })
@@ -119,7 +127,7 @@ mod browser {
         generation: u32,
         shape: &[u32],
     ) -> Result<VolumeGpuTensor, JsValue> {
-        on_device(viewport, |_, context| {
+        on_device(viewport, |_, context, _, _| {
             create_tensor(context, viewport, generation, None, shape)
         })
     }
@@ -132,7 +140,7 @@ mod browser {
         origin: &[u32],
         extent: &[u32],
     ) -> Result<VolumeGpuTensor, JsValue> {
-        on_device(viewport, |graph, context| {
+        on_device(viewport, |graph, context, _, _| {
             let origin = origin.try_into().map_err(|_| INVALID_TENSOR)?;
             let extent: [u32; 3] = extent.try_into().map_err(|_| INVALID_TENSOR)?;
             let [width, height, depth] = extent;
@@ -156,6 +164,281 @@ mod browser {
         })
     }
 
+    async fn on_prompt_device<T>(
+        viewport: u32,
+        use_context: impl FnOnce(
+            &mut RenderGraph,
+            &GpuContext,
+            &ResolvedAdapter,
+            ViewportId,
+        ) -> Result<T, &'static str>,
+    ) -> Result<T, JsValue> {
+        let (result, validation, memory) = on_device(viewport, |graph, context, adapter, id| {
+            let memory = context
+                .device()
+                .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let validation = context
+                .device()
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let result = use_context(graph, context, adapter, id);
+            Ok((result, validation.pop(), memory.pop()))
+        })?;
+        let invalid = validation.await.is_some();
+        let exhausted = memory.await.is_some();
+        if invalid || exhausted {
+            return Err(JsValue::from_str(INVALID_TENSOR));
+        }
+        result.map_err(JsValue::from_str)
+    }
+
+    fn prompt_stamp(
+        graph: &RenderGraph,
+        id: ViewportId,
+        index: u32,
+    ) -> Result<PlaneStamp, &'static str> {
+        if graph.held_slab(id).is_some() {
+            return Err(STALE);
+        }
+        graph
+            .held_plane(id)
+            .filter(|stamp| {
+                stamp.mode() == 0 && stamp.index().to_bits() == f64::from(index).to_bits()
+            })
+            .ok_or(STALE)
+    }
+
+    fn prompt_dispatch(
+        context: &GpuContext,
+        [width, height, depth]: [u32; 3],
+        propagate: bool,
+    ) -> Result<[u32; 3], &'static str> {
+        let limits = context.device().limits();
+        let layers = if propagate { depth } else { 1 };
+        let dispatch = [width.div_ceil(8), height.div_ceil(8), layers];
+        if width == 0
+            || height == 0
+            || depth == 0
+            || width.max(height) > limits.max_texture_dimension_2d
+            || layers > limits.max_texture_array_layers
+            || dispatch
+                .iter()
+                .any(|&groups| groups > limits.max_compute_workgroups_per_dimension)
+        {
+            return Err(INVALID_TENSOR);
+        }
+        Ok(dispatch)
+    }
+
+    #[wasm_bindgen(js_name = preparePromptVolume)]
+    pub async fn prepare_prompt_volume(
+        viewport: u32,
+        generation: u32,
+        source: u32,
+        index: u32,
+        kind: u32,
+        coordinates: Vec<u32>,
+        propagate: bool,
+    ) -> Result<js_sys::Array, JsValue> {
+        on_prompt_device(viewport, |graph, context, adapter, id| {
+            prompt_stamp(graph, id, index)?;
+            let (dims, z) = crate::volume::inference::prompt_geometry(viewport, source, index)?;
+            prompt_dispatch(context, dims, propagate)?;
+            let [width, height, depth] = dims;
+            let [x0, y0, x1, y1] = coordinates.as_slice() else {
+                return Err(INVALID_TENSOR);
+            };
+            if kind > 1
+                || (*x0).max(*x1) >= width
+                || (*y0).max(*y1) >= height
+                || (kind == 0 && (x0 != x1 || y0 != y1))
+            {
+                return Err(INVALID_TENSOR);
+            }
+            let shape = [1, 1, depth, height, width];
+            let samples = create_tensor(context, viewport, generation, Some(source), &shape)?;
+            let scores = create_tensor(context, viewport, generation, None, &shape)?;
+            let prompt = create_tensor(context, viewport, generation, Some(source), &[1, 8])?;
+            let lanes = [
+                kind,
+                *x0.min(x1),
+                *y0.min(y1),
+                z,
+                *x0.max(x1),
+                *y0.max(y1),
+                z,
+                u32::from(propagate),
+            ];
+            let mut encoded = [[0; 4]; 8];
+            for (bytes, value) in encoded.iter_mut().zip(lanes) {
+                let exact = u16::try_from(value).map_err(|_| INVALID_TENSOR)?;
+                *bytes = f32::from(exact).to_le_bytes();
+            }
+            crate::volume::inference::pack_prompt_volume(
+                graph,
+                context,
+                adapter,
+                viewport,
+                source,
+                &samples.buffer,
+            )?;
+            context
+                .queue()
+                .write_buffer(&prompt.buffer, 0, encoded.as_flattened());
+            Ok(js_sys::Array::of3(
+                &samples.into(),
+                &prompt.into(),
+                &scores.into(),
+            ))
+        })
+        .await
+    }
+
+    #[wasm_bindgen]
+    pub struct PromptLabelmap {
+        overlay: Option<ocelli_render::OrthoVolumeOverlay>,
+        owner: DeviceIdentity,
+        viewport: u32,
+        generation: u32,
+        source: u32,
+        stamp: PlaneStamp,
+    }
+
+    #[wasm_bindgen(js_name = preparePromptLabelmap)]
+    pub async fn prepare_prompt_labelmap(
+        viewport: u32,
+        generation: u32,
+        source: u32,
+        index: u32,
+        propagate: bool,
+        scores: &VolumeGpuTensor,
+    ) -> Result<PromptLabelmap, JsValue> {
+        on_prompt_device(viewport, |graph, context, _, id| {
+            let stamp = prompt_stamp(graph, id, index)?;
+            let (dims, seed) = crate::volume::inference::prompt_geometry(viewport, source, index)?;
+            let dispatch = prompt_dispatch(context, dims, propagate)?;
+            let [width, height, depth] = dims;
+            if scores.viewport != viewport
+                || scores.generation != generation
+                || !scores.owner.belongs_to(context)
+            {
+                return Err(STALE);
+            }
+            if scores.source.is_some() || scores.shape.as_ref() != [1, 1, depth, height, width] {
+                return Err(INVALID_TENSOR);
+            }
+            let stack = crate::volume::inference::prompt_layers(viewport, source, seed, propagate)?;
+            let device = context.device();
+            let layers = dispatch[2];
+            let mask = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ocelli prompted segmentation labelmap"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = mask.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let overlay = graph
+                .prepare_ortho_volume_overlay(context, &mask, stack)
+                .map_err(|_| INVALID_TENSOR)?;
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ocelli prompt labelmap extent"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let first_slice = if propagate { 0 } else { seed };
+            let words = [width, height, first_slice, layers].map(u32::to_le_bytes);
+            context
+                .queue()
+                .write_buffer(&params, 0, words.as_flattened());
+            let pipeline = prompt_pipeline(context);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ocelli prompt labelmap conversion"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: scores.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: params.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ocelli prompt labelmap conversion"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(dispatch[0], dispatch[1], dispatch[2]);
+            }
+            context.queue().submit([encoder.finish()]);
+            Ok(PromptLabelmap {
+                overlay: Some(overlay),
+                owner: context.device_identity(),
+                viewport,
+                generation,
+                source,
+                stamp,
+            })
+        })
+        .await
+    }
+
+    fn prompt_pipeline(context: &GpuContext) -> wgpu::ComputePipeline {
+        let device = context.device();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocelli prompt labelmap shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("volume_prompt.wgsl").into()),
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ocelli prompt labelmap conversion"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    }
+
+    #[wasm_bindgen(js_name = publishPromptLabelmap)]
+    pub fn publish_prompt_labelmap(
+        viewport: u32,
+        generation: u32,
+        candidate: &mut PromptLabelmap,
+    ) -> Result<(), JsValue> {
+        on_device(viewport, |graph, context, _, id| {
+            if candidate.viewport != viewport
+                || candidate.generation != generation
+                || !candidate.owner.belongs_to(context)
+                || !crate::volume::inference::is_held(viewport, candidate.source)
+            {
+                return Err(STALE);
+            }
+            let overlay = candidate.overlay.take().ok_or(STALE)?;
+            graph
+                .present_ortho_volume_overlay(context, id, candidate.stamp, overlay)
+                .map_err(|_| STALE)
+        })
+    }
+
     #[wasm_bindgen(js_name = volumeGpuInferenceDevice)]
     pub fn volume_gpu_inference_device(
         viewport: u32,
@@ -163,7 +446,7 @@ mod browser {
         input: &VolumeGpuTensor,
         output: &VolumeGpuTensor,
     ) -> Result<JsValue, JsValue> {
-        on_device(viewport, |_, context| {
+        on_device(viewport, |_, context, _, _| {
             for lease in [input, output] {
                 if lease.viewport != viewport
                     || lease.generation != generation

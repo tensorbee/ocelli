@@ -112,7 +112,7 @@ documentation. The equipped GPU and sprint ledgers require serial waves.
 
 ## Verification and evidence reuse
 
-Use the equipped Mac and approved Chrome 159.0.815.113 for release wasm
+Use the equipped Mac and approved Chrome 159.0.8154.113 for release wasm
 tests. Test the generated model/worker boundary and named Tier A/B/C paths.
 Test the current source after stale operations. Record the exact model and
 candidate artifact identity.

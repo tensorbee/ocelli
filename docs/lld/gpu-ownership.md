@@ -1,6 +1,6 @@
 # GPU ownership
 
-**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130, F-132, F-133
+**F-IDs that contributed:** F-004, F-005, F-008, F-037, F-038, F-039, F-041, F-042, F-X001, F-101, F-110, F-125, F-126, F-127, F-128, F-129, F-130, F-132, F-133, F-134
 **Last updated:** 2026-12-23
 
 One device, one queue, one owner. HLD section 31's first bullet, made into a
@@ -516,5 +516,11 @@ ONNX Runtime Web binds the supplied GPU device and preallocated GPU buffers.
 The worker holds the input and output leases until submitted work and
 session cleanup settle. One runtime operation enters the Asyncify instance
 at a time. Destination writes are exclusive. Shared input reads may wait
-with separate outputs. There is no CPU fallback or inference readback in
-the product path.
+with separate outputs.
+
+For a local prompt, a second input holds the eight prompt values. A
+renderer compute dispatch thresholds finite positive output into an
+RGBA8 texture array. The renderer prepares the per-slice bindings before
+an acquired view can draw the mask. The worker validates the addressed
+source and device through completion and publishes only the current
+attempt. Tiers B and C refuse before the worker reads the model file.

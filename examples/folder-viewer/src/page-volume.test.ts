@@ -56,9 +56,12 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   if (names.some(name => ["loadSeries", "volumeSetMode", "volumeLeaveCell", "volumePrepareCell"].includes(name))) {
     names = [...new Set([...names, "volumeFusionSourceLeaving", "volumeFusionLeave"])];
   }
-  if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture"])];
+  if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture", "startPromptGesture"])];
   if (names.includes("volumeFlush")) names = [...new Set([...names, "volumeFlushRayCost"])];
-  const context = createContext({ syncFilter: vi.fn(), syncAxisControls: () => false, remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, rayCostProposal: null, volumeClearRayCost: vi.fn(), volumeSyncRayCost: vi.fn(), seriesOf: () => null, ...globals });
+  const context = createContext({
+    promptArm: null, promptGesture: null, promptFlight: null, promptPreview: { hidden: true },
+    noteInput: { hidden: true }, modal: { hidden: true }, drag: null, move: null, draft: null,
+    syncFilter: vi.fn(), syncAxisControls: () => false, remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, rayCostProposal: null, volumeClearRayCost: vi.fn(), volumeSyncRayCost: vi.fn(), seriesOf: () => null, ...globals });
   for (const [name, text] of constants) {
     if (names.includes(name) && /^(VOLUME|FUSION)_/.test(name)) runInContext(text, context);
   }

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { ensureViewerBinary, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { choosePicker } from "./select-picker.mjs";
-import { GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
+import { browserWindowOptions, GPU_ARGS, GPU_COUNT_WRAP, TIER_C_ARGS } from "./gpu_env.mjs";
 import { LIFECYCLE_WRAP, WEBGL_COUNT_WRAP, lateResizeControl, observedTier, signedSlice } from "./volume-ray.mjs";
 
 const totalTimes = 12;
@@ -242,7 +242,7 @@ async function entry() {
     const cpuArgs = equipped ? ["--disable-3d-apis", "--disable-gpu", "--disable-webgl"] : TIER_C_ARGS;
     const args = tier === "C" ? cpuArgs : tier === "B" ? webGlArgs : equipped ? [] : GPU_ARGS;
     server = await startViewer(binary);
-    browser = await chromium.launch({ ...(equipped ? { channel: "chrome" } : {}), headless: !equipped, args });
+    browser = await chromium.launch({ ...browserWindowOptions(equipped), args });
     if (equipped) assert.equal(browser.version(), process.env.OCELLI_F262_CHROME_VERSION);
     const page = await browser.newPage({ viewport: { width: 1200, height: 820 } });
     page.setDefaultTimeout(45_000);

@@ -11,6 +11,14 @@ const GPU_BACKEND = process.platform === "darwin"
     : ["--enable-features=WebGPU"];
 export const GPU_ARGS = ["--enable-unsafe-webgpu", ...GPU_BACKEND, "--ignore-gpu-blocklist"];
 
+/** Keep equipped macOS runs off the desktop. Linux needs a window for its physical adapter. */
+export function browserWindowOptions(equipped) {
+  return {
+    ...(equipped && { channel: "chrome" }),
+    headless: !equipped || process.platform !== "linux",
+  };
+}
+
 /** Both GPU APIs are unavailable in the dedicated tier C rows. */
 export const TIER_C_ARGS = ["--disable-features=WebGPU", "--disable-webgl"];
 

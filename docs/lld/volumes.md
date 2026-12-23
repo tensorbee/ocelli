@@ -1,6 +1,6 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132, F-133
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132, F-133, F-134
 **Last updated:** 2026-12-23
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
@@ -739,13 +739,13 @@ store and do not cross the worker boundary.
 
 ## Worker-local model input and output
 
-A worker caller supplies one fixed-shape float32 model input, output and
+The direct inference API takes a fixed-shape float32 input, output and
 their ONNX names. The volume worker checks the live cell generation
 before binding and again after runtime work and cleanup. It rejects
 expired generations, incompatible tensor metadata and an occupied
 destination. The provider and its matching Asyncify runtime are fetched
-from the viewer's own origin as needed. The volume worker's page messages
-carry no GPU tensor handles or inference result buffers.
+from the viewer's own origin as needed. The page sends prompt coordinates,
+a local file and the addressed viewport identity to the volume worker.
 
 The worker can prepare an input from a fully resident level-zero voxel box.
 The explicit XYZ origin and extent address the held volume and its timepoint.
@@ -755,3 +755,23 @@ and applies the volume's agreed modality rescale once, before any VOI or
 display transform would apply. It writes dense float32 in
 `[1, 1, depth, height, width]` order with x contiguous. The cell must hold the addressed source
 whenever it submits the prepared lease for inference.
+
+### Local point and box prompts
+
+The Acquired MPR route uses the held stack position to resolve the seed's
+spatial z coordinate. The fitted display transform is reversed before
+mapping the pointer to a source column and row. The renderer admits and
+pins the level-zero atlas cells through the pack submission. The packer
+resolves the whole volume on the current device and applies modality
+rescale before the model reads the tensor.
+
+A compatible single-file ONNX model receives `samples` and `prompt` and
+writes `scores`. Volume tensors use `[1, 1, depth, height, width]`. The
+prompt is eight float32 values in the order kind, the two inclusive XYZ
+corners, and the propagation flag. A point repeats both corners. Masks
+apply to the seed slice or the matching acquired slices of the volume.
+
+The worker reads at most one model file and prepares one tensor set at a
+time. Each prompt is checked against its viewport, generation, held source,
+display revision and attempt. GPU mask preparation finishes before the
+worker switches bindings. Release and source replacement drop the mask.

@@ -1566,6 +1566,9 @@ class WasmPaths(unittest.TestCase):
             "prepareVolumeGpuTensor",
             "packVolumeGpuTensor",
             "volumeGpuInferenceDevice",
+            "preparePromptVolume",
+            "preparePromptLabelmap",
+            "publishPromptLabelmap",
         ):
             with self.subTest(missing=missing):
                 names = [name for name in pin_and_size_check.VOLUME_EXPORTS

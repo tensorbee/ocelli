@@ -78,6 +78,7 @@ class InventoryTests(unittest.TestCase):
             "documents/remote-volume-capture": "documents.mjs --remote-volume-capture",
             "slab/remote-four-blends": "slab.mjs --remote-four-blends",
             "segmentation/surface3d-tier-a": "segmentation.mjs --surface3d-tier-a",
+            "prompted-segmentation/device": "prompted-segmentation.mjs --device",
             "segmentation/remote-segmentation": "segmentation.mjs --remote-segmentation",
             "fusion/direct-remote": "fusion.mjs --direct-remote --tier-a",
         }

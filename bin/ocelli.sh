@@ -351,6 +351,8 @@ viewer_browser_capture() {
   OCELLI_SEG_VIEWER="$viewer_browser_binary" viewer_browser_device_case segmentation/remote-segmentation examples/folder-viewer/tests/browser/segmentation.mjs --remote-segmentation &&
   OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --mpr-planar-tier-c &&
   OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/segmentation.mjs --editing &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" viewer_browser_device_case prompted-segmentation/device examples/folder-viewer/tests/browser/prompted-segmentation.mjs --device &&
+  OCELLI_SEG_VIEWER="$viewer_browser_binary" node examples/folder-viewer/tests/browser/prompted-segmentation.mjs --cpu &&
   F254_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/fusion.mjs "$fusion_browser_tier" &&
   F254_VIEWER_BINARY="$viewer_browser_binary" viewer_browser_device_case fusion/direct-remote examples/folder-viewer/tests/browser/fusion.mjs --direct-remote --tier-a &&
   F255_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/volume-ray.mjs &&
