@@ -10955,3 +10955,52 @@ measurement boundary.
 
 **User-facing documentation.** README, Use, More and changelog identify
 the Inspect control and its Part 14 status.
+
+## F-150, stack rendering pipeline audit, completed 2026-12-24
+
+**What was built.** A native RenderGraph retains an ID from its actual
+stack WGSL, fragment settings and binding layouts at compile and rebuild.
+The Tier A candidate records that ID, attachment format, adapter resolution
+and explicit nearest sampling alongside its offscreen RGBA8 evidence.
+The established CPU attestation and F-015 output digest contracts remain
+compatible. The browser uses the shared compilation settings and existing
+worker interface.
+
+**HLD sections implemented.** Sections 18 and 36, the windowing and
+pre-display evidence audit. F-152 and F-153 own the cross-target harness
+and published divergence measurements.
+
+**Deviations.** None new. D-13, D-14, D-27, D-33 and D-43 apply.
+
+**Crates / packages modified.** `ocelli-render` and `ocelli-oracle`.
+
+**Tests added.** Compile ID tests distinguish target formats, the write
+mask and WGSL. The native graph fixture asserts the producing pipeline ID
+and checks adjacent texels at a twofold fit. A compile-only front-face
+mutation changes the ID while preserving the fixture's expected pixels.
+Removing WGSL from the digest fails its focused test.
+
+**Fixture provenance.** The existing synthetic window fixture derives its
+bytes from DICOM PS3.3 C.11.2.1.2 with centre 40 and width 400.
+The corpus acquisition uses the existing manifest and Cornerstone3D 5.8.2
+reference. No patient data was added.
+
+**Verification.** Native Tier A GPU readback, the existing CPU attestation
+fixtures and the real Chromium Tier B §18.3 and stage-one fixtures passed.
+The Tier B browser used the Mac's physical GPU through ANGLE Metal.
+The before-and-after Tier A corpus acquisition had identical dispositions
+for 154 rows and byte-identical output for all 102 produced frames.
+It retained 26 pixel comparison failures and two upload refusals from
+the pre-change baseline, with 31 produced views unmeasured. This
+acquisition establishes unchanged output on the tested host. The
+sprint's standard comparison has its own qualified candidate gate.
+
+**Tier coverage.** Native Tier A compile identity and offscreen evidence,
+browser Tier B windowing, and the settled Tier C attestation. No GPU
+canvas attestation or cross-target divergence claim.
+
+**LLD updated.** Render graph audit, shader compile inputs, rounding and
+output ownership.
+
+**User-facing documentation.** README and changelog name the native
+comparison evidence. The viewer workflow and controls are unchanged.

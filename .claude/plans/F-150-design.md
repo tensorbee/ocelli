@@ -68,13 +68,14 @@ attestation has a separate established descriptor and output contract.
 
 ## Scope, API and compatibility
 
-Add `RenderGraph::stack_pipeline_sha256(&self) -> String` for the graph's
+Add `RenderGraph::stack_pipeline_sha256(&self) -> &str` on native builds for the graph's
 precompiled Stack fragment pipeline. Frame the exact assembled WGSL and
 a versioned description of the compilation inputs: the pinned wgpu
 version, stack binding layouts and entry points, primitive, depth and
 multisample state, output format, blend and write mask, and compilation
 options. Derive the descriptor from the same inputs used by the
-production stack compiler. Keep adapter evidence and the selected
+production stack compiler and keep the ID with the compiled graph
+through initialization and recovery. Keep adapter evidence and the selected
 nearest presentation policy beside the pipeline ID in the native
 candidate record. A descriptor identifies the requested compile, whose
 driver translation and numerical output still need measurement.
@@ -106,9 +107,8 @@ reads only the successfully submitted offscreen texture.
 
 ## Ownership, commit and recovery
 
-The graph owns the compiled pipeline. Descriptor generation happens
-only on explicit evidence request and introduces no render-loop
-allocation. The native oracle owns readback. Existing source, output
+The graph owns the compiled pipeline. Descriptor hashing happens once per graph compilation and introduces
+no render-loop allocation. Evidence reads the stored ID. The native oracle owns readback. Existing source, output
 and refusal ownership remains in the callers.
 
 ## Numbered acceptance inventory
@@ -148,6 +148,9 @@ reported adapter facts. Existing thresholds and unsupported outcomes
 are unchanged. Gate and record the final staged tree.
 
 ## Boundary and tier
+
+Audit acquisition is native. The browser shares the compile inputs and
+keeps its existing worker interface and size budget.
 
 - wasm-bindgen: unchanged.
 - Pixels across the boundary: no.

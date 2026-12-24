@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-150 | E36.1 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | pending |
+| F-150 | E36.1 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | done |
 
 ## What this sprint is
 

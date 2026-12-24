@@ -1809,6 +1809,8 @@ impl Registry {
 
 /// Layouts and pipelines `compile` builds together.
 struct CompiledGraph {
+    #[cfg(not(target_arch = "wasm32"))]
+    stack_pipeline_sha256: String,
     uniform_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     volume_uniform_layout: wgpu::BindGroupLayout,
@@ -1886,6 +1888,79 @@ impl RayPipeline {
     }
 }
 
+#[derive(Debug)]
+struct FragmentSettings<'a> {
+    vertex: &'static str,
+    fragment: &'static str,
+    constants: &'a [(&'a str, f64)],
+    vertex_buffers: &'static [Option<wgpu::VertexBufferLayout<'static>>],
+    zero_initialize_workgroup_memory: bool,
+    primitive: wgpu::PrimitiveState,
+    depth_stencil: Option<wgpu::DepthStencilState>,
+    multisample: wgpu::MultisampleState,
+    target: wgpu::ColorTargetState,
+    multiview_mask: Option<std::num::NonZeroU32>,
+}
+
+impl<'a> FragmentSettings<'a> {
+    fn new(
+        format: wgpu::TextureFormat,
+        constants: &'a [(&'a str, f64)],
+        blend: Option<wgpu::BlendState>,
+    ) -> Self {
+        Self {
+            vertex: "vs_main",
+            fragment: "fs_main",
+            constants,
+            vertex_buffers: &[],
+            zero_initialize_workgroup_memory: true,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            target: wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            },
+            multiview_mask: None,
+        }
+    }
+
+    fn compile(
+        self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        label: &str,
+    ) -> wgpu::RenderPipeline {
+        let stage = wgpu::PipelineCompilationOptions {
+            constants: self.constants,
+            zero_initialize_workgroup_memory: self.zero_initialize_workgroup_memory,
+        };
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(self.vertex),
+                compilation_options: stage.clone(),
+                buffers: self.vertex_buffers,
+            },
+            primitive: self.primitive,
+            depth_stencil: self.depth_stencil,
+            multisample: self.multisample,
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(self.fragment),
+                compilation_options: stage,
+                targets: &[Some(self.target)],
+            }),
+            multiview_mask: self.multiview_mask,
+            cache: None,
+        })
+    }
+}
+
 fn fragment_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1895,35 +1970,77 @@ fn fragment_pipeline(
     constants: &[(&str, f64)],
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
-    let stage = wgpu::PipelineCompilationOptions {
-        constants,
-        zero_initialize_workgroup_memory: true,
-    };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_main"),
-            compilation_options: stage.clone(),
-            buffers: &[],
+    FragmentSettings::new(format, constants, blend).compile(device, layout, module, label)
+}
+
+const fn graph_uniform_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
         },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some("fs_main"),
-            compilation_options: stage,
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+        count: None,
+    }
+}
+
+const fn graph_float_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+const STACK_UNIFORM_BINDINGS: [wgpu::BindGroupLayoutEntry; 5] = [
+    graph_uniform_binding(0),
+    graph_uniform_binding(1),
+    graph_float_binding(2),
+    graph_uniform_binding(3),
+    graph_uniform_binding(4),
+];
+
+const STACK_SOURCE_BINDINGS: [wgpu::BindGroupLayoutEntry; 3] = [
+    graph_float_binding(0),
+    graph_float_binding(1),
+    graph_float_binding(2),
+];
+
+const STACK_IMMEDIATE_SIZE: u32 = 0;
+#[cfg(not(target_arch = "wasm32"))]
+const STACK_PIPELINE_WGPU_VERSION: &str = "30.0.1";
+
+const STACK_BLEND: Option<wgpu::BlendState> = None;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stack_pipeline_sha256(
+    wgsl: &str,
+    settings: &FragmentSettings<'_>,
+    bindings: [&[wgpu::BindGroupLayoutEntry]; 2],
+    immediate_size: u32,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    // This format pins wgpu's descriptor vocabulary to the workspace version.
+    // Device handles, labels and cache state are intentionally absent.
+    let descriptor = format!(
+        "wgpu={STACK_PIPELINE_WGPU_VERSION}\nsettings={settings:?}\n\
+         immediate_size={immediate_size}\nbindings={bindings:?}\n"
+    );
+    let mut hash = Sha256::new();
+    hash.update(b"ocelli-stack-fragment-v1\0");
+    for input in [descriptor.as_bytes(), wgsl.as_bytes()] {
+        hash.update(u64::try_from(input.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hash.update(input);
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// One compiled pipeline: section 22's key plus the shader family.
@@ -1961,6 +2078,8 @@ struct AttachedSurface {
 /// The render graph: registered viewports, their dirt, and the pipelines
 /// compiled at creation.
 pub struct RenderGraph {
+    #[cfg(not(target_arch = "wasm32"))]
+    stack_pipeline_sha256: String,
     registry: Registry,
     gpu: Vec<Option<GpuSlot>>,
     /// Parallel to `gpu`. `None` keeps F-038's caller-supplied colour view.
@@ -2588,6 +2707,8 @@ impl RenderGraph {
             frame_passes,
             keys: compiled.keys,
             pipelines: compiled.pipelines,
+            #[cfg(not(target_arch = "wasm32"))]
+            stack_pipeline_sha256: compiled.stack_pipeline_sha256,
             uniform_layout: compiled.uniform_layout,
             source_layout: compiled.source_layout,
             volume_uniform_layout: compiled.volume_uniform_layout,
@@ -2657,20 +2778,6 @@ impl RenderGraph {
         // Tier B's compiled module is this fragment text. Tier A compiles the
         // same text. A compute module is not built for either tier.
         let source = tier_b_fragment_module();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ocelli render graph"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let uniform_binding = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         // The stack keeps the VOI uniform at binding 0 and the route uniform
         // and folded table at bindings 1 and 2, which `voi.wgsl` reserves.
         // Colour moves to binding 3 and the camera to binding 4. The ray
@@ -2681,49 +2788,35 @@ impl RenderGraph {
         //
         // `textureLoad` has no sampler. A non-filterable float binding accepts
         // the stored float formats and `Rgba8Unorm`.
-        let texture_binding = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
+        let stack_bindings: [&[_]; 2] = [&STACK_UNIFORM_BINDINGS, &STACK_SOURCE_BINDINGS];
+        let stack_immediate_size = STACK_IMMEDIATE_SIZE;
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli graph uniform"),
-            entries: &[
-                uniform_binding(0),
-                uniform_binding(1),
-                texture_binding(2),
-                uniform_binding(3),
-                uniform_binding(4),
-            ],
+            entries: stack_bindings[0],
         });
         let volume_uniform_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("ocelli volume ray uniform"),
                 entries: &[
-                    uniform_binding(0),
-                    uniform_binding(1),
-                    texture_binding(2),
-                    uniform_binding(3),
-                    uniform_binding(4),
-                    uniform_binding(5),
-                    uniform_binding(6),
-                    uniform_binding(7),
-                    uniform_binding(8),
+                    graph_uniform_binding(0),
+                    graph_uniform_binding(1),
+                    graph_float_binding(2),
+                    graph_uniform_binding(3),
+                    graph_uniform_binding(4),
+                    graph_uniform_binding(5),
+                    graph_uniform_binding(6),
+                    graph_uniform_binding(7),
+                    graph_uniform_binding(8),
                 ],
             });
         let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli graph source"),
-            entries: &[texture_binding(0), texture_binding(1), texture_binding(2)],
+            entries: stack_bindings[1],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ocelli render graph"),
             bind_group_layouts: &[Some(&uniform_layout), Some(&source_layout)],
-            immediate_size: 0,
+            immediate_size: stack_immediate_size,
         });
         let stack_key = CompiledKey {
             key: PipelineKey {
@@ -2733,15 +2826,21 @@ impl RenderGraph {
             },
             family: PipelineFamily::Fragment,
         };
-        let pipeline = fragment_pipeline(
-            device,
-            &layout,
-            &module,
-            format,
-            "ocelli render graph composite",
-            &[unorm8_constant(format)],
-            None,
+        let constants = [unorm8_constant(format)];
+        let stack_settings = FragmentSettings::new(format, &constants, STACK_BLEND);
+        #[cfg(not(target_arch = "wasm32"))]
+        let stack_pipeline_sha256 = stack_pipeline_sha256(
+            &source,
+            &stack_settings,
+            stack_bindings,
+            stack_immediate_size,
         );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ocelli render graph"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline =
+            stack_settings.compile(device, &layout, &module, "ocelli render graph composite");
         let slab_source = slab::slab_module();
         let slab_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ocelli slab"),
@@ -2755,10 +2854,10 @@ impl RenderGraph {
                 // through the fitted view. There is no binding 3, because the
                 // slab module carries no colour table.
                 entries: &[
-                    uniform_binding(0),
-                    uniform_binding(1),
-                    texture_binding(2),
-                    uniform_binding(4),
+                    graph_uniform_binding(0),
+                    graph_uniform_binding(1),
+                    graph_float_binding(2),
+                    graph_uniform_binding(4),
                 ],
             });
         let slab_value = wgpu::BindGroupLayoutEntry {
@@ -2774,7 +2873,7 @@ impl RenderGraph {
         let slab_source_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("ocelli slab source"),
-                entries: &[slab_value, texture_binding(1)],
+                entries: &[slab_value, graph_float_binding(1)],
             });
         let slab_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ocelli slab"),
@@ -2808,7 +2907,7 @@ impl RenderGraph {
         }
         let labelmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli labelmap"),
-            entries: &[texture_binding(0)],
+            entries: &[graph_float_binding(0)],
         });
         let labelmap_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2884,6 +2983,8 @@ impl RenderGraph {
             None
         };
         CompiledGraph {
+            #[cfg(not(target_arch = "wasm32"))]
+            stack_pipeline_sha256,
             uniform_layout,
             source_layout,
             volume_uniform_layout,
@@ -2894,6 +2995,18 @@ impl RenderGraph {
             keys,
             pipelines,
         }
+    }
+
+    /// Identity of the requested stack fragment compile for this graph's
+    /// target format, with the WGSL and descriptor framed together.
+    ///
+    /// The descriptor identifies compile inputs. Adapter translation,
+    /// presentation state and output pixels are separate evidence. The
+    /// native oracle records this ID beside its offscreen readback.
+    #[must_use]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stack_pipeline_sha256(&self) -> &str {
+        &self.stack_pipeline_sha256
     }
 
     fn pipeline(&self, key: &PipelineKey, family: PipelineFamily) -> Option<&wgpu::RenderPipeline> {
@@ -7256,6 +7369,10 @@ impl RenderGraph {
         self.ortho_overlay_pipeline = compiled.ortho_overlay_pipeline;
         self.keys = compiled.keys;
         self.pipelines = compiled.pipelines;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stack_pipeline_sha256 = compiled.stack_pipeline_sha256;
+        }
         if self.solid_surface.is_some() {
             self.install_solid_surface_pipeline(ctx);
         }
@@ -9055,6 +9172,50 @@ fn write_stored_samples(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stack_pipeline_identity_binds_compile_inputs() {
+        use super::{
+            FragmentSettings, STACK_BLEND, stack_pipeline_sha256, tier_b_fragment_module,
+            unorm8_constant,
+        };
+        use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+
+        let bindings: [&[_]; 2] = [
+            &super::STACK_UNIFORM_BINDINGS,
+            &super::STACK_SOURCE_BINDINGS,
+        ];
+        let digest = |shader: &str, settings: &FragmentSettings<'_>| {
+            stack_pipeline_sha256(shader, settings, bindings, super::STACK_IMMEDIATE_SIZE)
+        };
+        let shader = tier_b_fragment_module();
+        let constants = [unorm8_constant(Rgba8Unorm)];
+        let mut settings = FragmentSettings::new(Rgba8Unorm, &constants, STACK_BLEND);
+        let canonical = digest(&shader, &settings);
+        assert_eq!(canonical.len(), 64);
+        assert_eq!(canonical, digest(&tier_b_fragment_module(), &settings));
+        let changed_format = FragmentSettings::new(Bgra8Unorm, &constants, STACK_BLEND);
+        assert_ne!(canonical, digest(&shader, &changed_format));
+        settings.target.write_mask = wgpu::ColorWrites::RED;
+        assert_ne!(canonical, digest(&shader, &settings));
+        settings.target.write_mask = wgpu::ColorWrites::ALL;
+        assert_ne!(
+            canonical,
+            digest(&(shader + "\n// changed input"), &settings)
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stack_pipeline_identity_names_the_workspace_wgpu_pin() {
+        let workspace = include_str!("../../../Cargo.toml");
+        let pin = format!(
+            "wgpu = {{ version = \"={}\"",
+            super::STACK_PIPELINE_WGPU_VERSION
+        );
+        assert!(workspace.lines().any(|line| line.starts_with(&pin)));
+    }
+
     #[test]
     fn both_raycast_shaders_validate_the_packed_colour_uniform() -> Result<(), String> {
         use wgpu::naga::{TypeInner, front::wgsl, valid};
