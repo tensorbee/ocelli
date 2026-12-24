@@ -195,19 +195,13 @@ mimalloc = "=0.1.52"
 pollster = "0.4"
 proptest = "1"
 trybuild = "1"
-# F-011. The comparator in `tools/oracle` reads `run.json` and ninety-nine
-# sidecars, and re-hashes every `.raw` it reads so a file edited after the run
-# cannot be compared as though somebody had rendered it. None of the three is
-# in HLD section 15.2's list, and none needs a deviation row: `ocelli-oracle`
-# is `publish = false` test infrastructure, so none of them enters the shipped
-# surface or the wasm size budget. Same precedent as `proptest` and `trybuild`
-# above. `sha2` is not in F-011's plan, which named only `serde` and
-# `serde_json`, and it is here because the plan's own input contract requires
-# the third hash.
+# F-011 originally added these for the comparator's sidecars and raw-output
+# validation. F-015 defines the stable framed RGBA8 digest using SHA-256.
 # D-26. F-050 ships both in ocelli-viewport. Default features stay off and
 # alloc stays on, so the no_std gate does not see a std feature.
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# D-43. F-151 uses the same locked SHA-256 provider for runtime attestation.
 sha2 = "0.10"
 
 # F-229, deviation D-28. Direct pins because dicom-rs routes JPEG XL through

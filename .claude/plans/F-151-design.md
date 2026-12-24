@@ -41,8 +41,9 @@ instance UIDs and frame number as one source, the applied StackViewport
 and device ratio. Generate the existing viewport snapshot, draw and
 hash the resulting tightly packed RGBA8 bytes in one synchronous call.
 Return the bytes and a serde-serializable, versioned record with the
-same source identity, presentation snapshot, output extent and digest,
-compiled engine version and CPU pipeline descriptor digest. Source UIDs
+same source identity, exact UTF-8 presentation snapshot, device pixel
+ratio, output extent and digest, compiled engine version and CPU pipeline
+descriptor digest. Source UIDs
 must describe the decoded samples supplied by the trusted Rust caller.
 No signature or identity verification is in scope.
 
@@ -66,9 +67,10 @@ interactive browser and native render call sites keep their existing API.
 
 Read the snapshot and draw from the same immutable viewport reference.
 Raster source dimensions are the viewport source dimensions. CSS and
-device target extents remain distinct. Snapshot encoding and raster
-refusal return a typed error with no attestation. An idle result cannot
-attest old bytes. The buffer and attestation are returned together only
+device target extents remain distinct. Check that the snapshot's
+presentation evidence resolves to the same polarity as the active chain.
+Snapshot, inconsistent presentation and raster refusals return typed
+errors. An idle result cannot attest old bytes. The buffer and attestation are returned together only
 after the draw actually wrote at the requested extent.
 
 ## Ownership, commit and recovery
@@ -85,7 +87,7 @@ is ordinary reproducibility evidence under its versioned contract.
 | AC1 | Render a nonconstant frame with camera and window state | Check native pre-display bytes, extent and independently computed F-015 digest | Hashing canvas or wrong framing | Rust integration |
 | AC2 | Render two successive frame/presentation inputs | Restore each recorded snapshot, compare independent expected bytes and digest, check source identities | Previous pixels paired with current presentation | Rust integration |
 | AC3 | Change source identity while drawing identical pixels | Record identifies the new frame and exact output bytes | Using a default source ID or stale metadata | Rust integration |
-| AC4 | Refuse invalid extent or sample count | API produces typed error and no success package | Empty/idle frame emitted as success | Rust integration |
+| AC4 | Refuse invalid extent, sample count or contradictory presentation evidence | API produces typed error and no success package | Empty frame or contradictory replay state emitted as success | Rust integration |
 | AC5 | Existing F-015 fixtures keep the expected view and run hashes | Existing oracle integration fixture and comparator | Breaking the stable framing or oracle IDs | Rust integration |
 | AC6 | Build the render provider for native and wasm32 | Check both targets and release Wasm size | Native-only dependency introduced into shared renderer | Gate |
 
@@ -131,8 +133,9 @@ later measured output across targets.
 
 ## Deviations
 
-None. Uses the existing CPU tier under D-07 and the existing decision
-D14 on measured divergence.
+D-43 records the renderer use of the existing SHA-256 provider for the
+legacy digest. D-26 covers the JSON dependency. Uses the existing CPU
+tier under D-07 and decision D14 on measured divergence.
 
 ## LLD impact
 
@@ -141,8 +144,9 @@ docs/lld/render-graph.md.
 
 ## User-facing documentation impact
 
-No change. This Rust foundation adds no viewer action or documented
-end-user route.
+Document the public Rust entry point in README. The Use and More
+viewer workflows require no edits because this foundation exposes a
+Rust API.
 
 ## Open questions
 

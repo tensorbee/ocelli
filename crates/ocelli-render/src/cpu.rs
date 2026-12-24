@@ -3456,7 +3456,7 @@ fn source_extent(source: [u32; 2]) -> Result<(), RasterError> {
     }
 }
 
-fn pixel_count(extent: [u32; 2]) -> Result<usize, RasterError> {
+pub(crate) fn pixel_count(extent: [u32; 2]) -> Result<usize, RasterError> {
     let width = usize::try_from(extent[0]).map_err(|_| RasterError::Extent)?;
     let height = usize::try_from(extent[1]).map_err(|_| RasterError::Extent)?;
     width.checked_mul(height).ok_or(RasterError::Extent)

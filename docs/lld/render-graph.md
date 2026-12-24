@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325, F-121, F-122, F-123, F-124
-**Last updated:** 2026-12-20
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282, F-246, F-253, F-255, F-254, F-256, F-251, F-120, F-296, F-297, F-315, F-316, F-322, F-325, F-121, F-122, F-123, F-124, F-151
+**Last updated:** 2026-12-24
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -888,3 +888,29 @@ MIP stay uncompiled. The segmentation overlay compiles labelmap edge
 projection on the existing copy shader. Slab, volume and stack do not.
 The carried LINEAR out-of-range finding is left where F-041
 recorded it.
+
+## On-demand render attestation
+
+F-151 adds the Rust `ocelli_render::attestation::render_attested_stack`
+entry point for a monochrome stack. It accepts a fitted `StackViewport`,
+device pixel ratio and stored samples with their series UID, SOP instance
+UID and zero-based frame index. The caller supplies the identity for the
+decoded frame. The call reads the viewport's camera and presentation
+through the same immutable reference used for the render. The call refuses
+a presentation declaration whose polarity would restore differently from
+the resolved LUT chain.
+
+The call explicitly configures a fresh CPU raster for nearest sampling,
+settled output and no filter or mask. It returns a frame only after the
+raster reports a complete draw. Its owned RGBA8 buffer and version 1
+record are exposed by read-only accessors. The record includes the literal
+UTF-8 OCS1 snapshot, device pixel ratio, output extent, compiled engine
+version, pipeline digest and output digest. The pipeline SHA-256 covers
+the exact versioned CPU descriptor in `attestation.rs`. The output digest
+uses F-015's framing with kind `stack` and the compact JSON tuple of series
+UID, SOP instance UID and frame index as the view identifier. The
+comparator uses the same hash function with its existing identifiers.
+
+The snapshot and output describe the pre-display raster. This Rust API
+runs on demand outside the ordinary frame loop. The later cross-target
+harness and measured divergence work can consume the record.

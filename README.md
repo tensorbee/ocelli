@@ -75,6 +75,9 @@ configured DICOMweb service.
   Enter model name, version and operator before placing a prompt to export
   the applied mask as DICOM SEG with provenance. You supply the model
   weights. Tier B and Tier C report prompting unavailable.
+- Rust callers can use `ocelli_render::attestation::render_attested_stack`
+  to render a settled monochrome stack frame and obtain its pre-display
+  RGBA8 bytes, exact presentation snapshot and output digest.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-136 | E33.1 | Window Management API: enumeration, placement, persistence | TS | 8w | done |
-| F-151 | E36.2 | Render attestation: presentation state plus output hash | Rust | 8w | pending |
+| F-151 | E36.2 | Render attestation: presentation state plus output hash | Rust | 8w | done |
 
 ## What this sprint is
 

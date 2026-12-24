@@ -10830,3 +10830,45 @@ tier. The browser probes use the synthetic CPU-rendered stack.
 
 **User-facing documentation.** README, Use, More and changelog describe
 the Compare display controls and browser-profile layout restoration.
+
+## F-151, render attestation, completed 2026-12-24
+
+**What was built.** The Rust stack attestation API produces a settled CPU
+monochrome frame and its version 1 record in the same call. It returns
+pre-display RGBA8 and records the exact UTF-8 viewport snapshot, source
+series and instance UIDs, frame index, extent, device pixel ratio, compiled
+engine version, pipeline descriptor hash and output digest. The existing
+oracle shares the output hash computation with its original identifiers.
+
+**HLD sections implemented.** Section 36 presentation state and pre-display
+output attestation.
+
+**Deviations.** Existing D-07 and D-26, new D-43 for the shared SHA-256
+provider in the render crate.
+
+**Crates / packages modified.** `ocelli-render` and `ocelli-oracle`.
+
+**Tests added.** Literal frame bytes and digest across a source change and
+changed camera and presentation, serialized snapshot replay, output identity
+by instance, device density, and invalid source, video, extent and conflicting polarity
+refusals.
+
+**Fixture provenance.** Synthetic stored samples. PS3.3 C.11.2.1.2 LINEAR
+with centre 128 and width 256 maps the integer samples to their input
+values. The horizontal flip reverses the pair and inversion maps each
+display value to 255 minus its value. Expected framed digests were derived
+independently with Python hashlib.
+
+**Verification.** Native attestation and unchanged F-015 digest fixtures,
+a wasm32 compile of the provider, and the reviewed feature profile. An
+isolated Linear sampling mutation failed the 2x-density pixel check. A
+second mutation bypassed the polarity check and failed the conflicting
+source fixture.
+
+**Tier coverage.** The explicit Tier C pipeline renders the attested
+frame. The Rust API adds no viewer integration. Cross-target output
+comparison and a measured divergence bound are later milestone stories.
+
+**LLD updated.** Render graph and on-demand attestation record.
+
+**User-facing documentation.** README and changelog describe the Rust API.
