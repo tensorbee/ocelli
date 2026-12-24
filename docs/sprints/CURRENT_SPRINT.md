@@ -1,41 +1,41 @@
-# Current sprint, S67
+# Current sprint, S68
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s67`
+**Branch**: `sprint/s68`
 **Opened**: 2026-12-24
-**Goal**: Display enumeration, placement and persistence, and render attestation.
+**Goal**: Synchronize viewer state across displays and report per-display capabilities.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-136 | E33.1 | Window Management API: enumeration, placement, persistence | TS | 8w | done |
-| F-151 | E36.2 | Render attestation: presentation state plus output hash | Rust | 8w | done |
+| F-137 | E33.2 | Multi-window session state sync across displays | TS | 7w | done |
+| F-138 | E33.3 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w | done |
 
 ## What this sprint is
 
-Use Compare to discover displays, place viewer windows and restore layouts.
-Record the presentation state and output hash for render attestation.
-If the viewer exposes attestation details, place them in Inspect.
+Extend the viewer windows opened from Compare so they can share session
+state across displays. Put the per-display capabilities and DICOM Part 14
+report in Inspect.
 
 ## What is carried in
 
-S66 closed at tag `s66` with F-135 complete, closing milestone M16.
+S67 closed at tag `s67` with F-136 and F-151 complete.
 No stories carried forward.
 
 ## Dependency order
 
-F-136 depends on F-102 and F-151 depends on F-015. Both dependencies
-are complete.
+Both stories depend on F-136, which is complete. Neither depends on the other.
 
 ## The defect class this sprint is exposed to
 
-A saved window position can point to the wrong display after the display
-layout changes. An attestation can identify a previous frame if it reads
-the displayed output and presentation state from different renders.
+A delayed update from a detached window can overwrite a newer session state
+or feed the same change back to its source. A display change can leave Inspect
+showing measurements for the previous monitor.
 
 ## What done means
 
-Exercise display permission, enumeration, placement and layout restoration
-through Compare. The operator reports a second display in extended mode.
-Confirm that Chrome sees both displays before the visible cross-display
-checks. Verify that render attestation records the presentation state
-and output for the same rendered frame.
+Verify that a change reaches the intended viewer windows, that stale
+updates cannot replace current state, and that closing and reopening a
+window restores its place in the session. On extended displays, verify
+that Inspect tracks the display hosting each window, identifies the
+capabilities the browser can observe, and reports the limits of its
+DICOM Part 14 assessment.

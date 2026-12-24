@@ -10872,3 +10872,86 @@ comparison and a measured divergence bound are later milestone stories.
 **LLD updated.** Render graph and on-demand attestation record.
 
 **User-facing documentation.** README and changelog describe the Rust API.
+
+## F-137, linked local viewer windows, completed 2026-12-24
+
+**What was built.** Compare can link the accepted frame, effective scalar
+window and polarity for local grayscale stacks across admitted viewer
+windows. Each window has its own camera and native source ownership.
+Replacing the source, choosing an unsupported cell owner, hiding the
+cell or leaving the page closes that window's binding.
+
+**HLD sections implemented.** Section 33 linked window presentation, using
+the delta ordering and lifecycle boundary in section 37. F-154 through
+F-157 own the general presentation CRDT, annotations, presence and
+remote session transport.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-folder-viewer`.
+
+**Tests added.** Protocol proof for ordering, tie breaks, invalid messages
+and unchanged repaint suppression. Browser proof for bidirectional pixels,
+scalar window, polarity, seeded first pixels, failed incoming preview,
+layout while a peer preview is pending, reopen, retired tiled reader,
+source replacement and unlinked navigation.
+
+**Fixture provenance.** The existing synthetic stack distinguishes air
+and 40 HU on adjacent slices. PS3.3 C.11.2.1.2 defines the LINEAR
+transformation used by the normal window. No patient data.
+
+**Verification.** Pinned Chromium 151 with virtual displays and installed
+Chrome 159 with two physical displays. The visible runs use a disposable
+browser profile and GPU-disabled window tests. WebKit 26.5 confirmed
+the unsupported display path and ordinary stack navigation. The
+repository's CPU canvas browser worker check passed.
+
+**Tier coverage.** Browser messaging and native CPU preview. No tier A, B
+or C renderer changes or additional Wasm boundary.
+
+**LLD updated.** Viewport session ownership, handoff and deltas.
+
+**User-facing documentation.** README, Use, More and changelog describe
+linking local grayscale viewer windows.
+
+## F-138, viewer display capabilities, completed 2026-12-24
+
+**What was built.** Inspect reports the display hosting each viewer on
+request. It reports Chrome's label, size in CSS pixels, device pixel ratio,
+colour depth and extended-display state. The report follows screen changes
+and clears when the permission is revoked or the page exits. It requires
+a working permission observer before revealing facts. DICOM Part 14 stays
+unassessed. Its luminance response measurements require an external
+instrument.
+
+**HLD sections implemented.** Section 33 browser display reporting.
+[DICOM PS3.14 D.1.1](https://dicom.nema.org/medical/dicom/current/output/html/part14.html)
+defines the external display measurement boundary.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-folder-viewer`.
+
+**Tests added.** Browser checks compare display geometry, ratio and label
+with CDP and web-exposed colour depth with ScreenDetails. They test the
+two readers, window movement and listener rebinding, a one-screen report,
+the Part 14 limitation, denied and unsupported queries, revocation and
+discard of an in-flight response.
+
+**Fixture provenance.** Browser virtual display metadata and the existing
+synthetic stack. No patient data or fabricated luminance measurements.
+
+**Verification.** Pinned Chromium 151 with virtual displays, installed
+Chrome 159 with two extended displays and WebKit 26.5 for the unsupported
+browser path. Installed Chrome's public API reported 24 bits for the
+built-in screen while its internal inventory reported 30. The UI displays
+the value supplied to the viewer page.
+
+**Tier coverage.** Browser metadata only. No pixel arithmetic or renderer
+tier changes.
+
+**LLD updated.** Viewport display reporting, permission retirement and the
+measurement boundary.
+
+**User-facing documentation.** README, Use, More and changelog identify
+the Inspect control and its Part 14 status.

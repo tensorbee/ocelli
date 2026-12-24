@@ -94,6 +94,7 @@ function signalHarness() {
   const core = { parseWaveformRecord: vi.fn(parseWaveformRecord), prepareWaveform: vi.fn(prepareWaveform),
     defaultWaveformView: vi.fn(defaultWaveformView), drawWaveform: vi.fn(drawWaveform), readWaveformPoint: vi.fn(readWaveformPoint), caliperReadout: vi.fn(caliperReadout) };
   const context = createContext({ syncAxisControls: () => false, Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
+    displayBinding: null,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, remotePairs: new Map(), remoteStillOwner: () => false,
     remoteDisplayTarget: null, remoteRelease: vi.fn(), remoteState: vi.fn(), remoteSyncViewportChrome: vi.fn(),

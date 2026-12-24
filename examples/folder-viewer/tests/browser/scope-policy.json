@@ -526,6 +526,22 @@
       "reason": "Rust render attestation",
       "authority": "S67 scope review",
       "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-137",
+      "sprint": "S68",
+      "kind": "workflow",
+      "leaves": [
+        "display-window-session"
+      ]
+    },
+    {
+      "fid": "F-138",
+      "sprint": "S68",
+      "kind": "workflow",
+      "leaves": [
+        "display-screen-report"
+      ]
     }
   ]
 }

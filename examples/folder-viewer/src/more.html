@@ -1237,9 +1237,9 @@
         </ul>
       </details>
     </td><td class="delivery">S62: F-132<br>S63: F-133<br>S64: F-134<br>S66: F-135</td></tr>
-    <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Display placement through Chrome</td><td><span class="viewer-state part">Partial</span>Compare opens local stack windows on connected displays and saves their placements for this browser profile. Live state synchronization and display probing are planned.
+    <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Display placement through Chrome</td><td><span class="viewer-state part">Partial</span>Compare opens local stack windows on connected displays and saves their placements for this browser profile. Linked grayscale stack windows share their frame, scalar window and polarity. Inspect reports browser display properties and leaves DICOM Part 14 unassessed.
       <details data-workflow-details>
-        <summary>Display placement</summary>
+        <summary>Display placement and linking</summary>
         <ul>
           <li data-workflow-leaf="display-window-placement" data-delivery="partial">
             <strong data-workflow-name>Place and restore a local stack on a second display</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
@@ -1250,6 +1250,26 @@
               <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Display placement uses the browser's Window Management API.</span></li>
             </ul>
             <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Place and restore a local stack on a second display</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="display-window-session" data-delivery="partial">
+            <strong data-workflow-name>Synchronize local grayscale stack windows</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose Link viewer windows in Compare before opening the second viewer.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Window linking uses browser session messages.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Window linking uses browser session messages.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Window linking uses browser session messages.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Synchronize local grayscale stack windows</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+          <li data-workflow-leaf="display-screen-report" data-delivery="partial">
+            <strong data-workflow-name>Report the display hosting a viewer window</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. In Inspect, choose Display capabilities to read the current display. Part 14 evaluation requires luminance measurements.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>The report reads the browser's current display metadata.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>The report reads the browser's current display metadata.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>The report reads the browser's current display metadata.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Report the display hosting a viewer window</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
           </li>
         </ul>
       </details>
