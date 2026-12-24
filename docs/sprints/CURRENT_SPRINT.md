@@ -1,38 +1,38 @@
-# Current sprint, S65
+# Current sprint, S66
 
 **Milestone**: M16, Prompted segmentation and standards-native annotations.
-**Branch**: `sprint/s65`
+**Branch**: `sprint/s66`
 **Opened**: 2026-12-23
-**Goal**: Annotation provenance: tool, version, algorithm, operator.
+**Goal**: Result to DICOM SEG with model and prompt provenance.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-142 | E34.4 | Annotation provenance: tool, version, algorithm, operator | Rust | 5w | done |
+| F-135 | E32.4 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | done |
 
 ## What this sprint is
 
-Record the tool, version, algorithm and operator associated with an
-annotation. If the Folder viewer exposes provenance, show it with the
-selected annotation's properties.
+Export the applied prompted segmentation from the Folder viewer's
+Segmentation workflow as DICOM SEG. Include the model identity and version,
+the prompt that produced the result, and the operator. Keep the inference
+and export workflow local to the browser.
 
 ## What is carried in
 
-S64 closed at tag `s64` with F-134 and F-141 complete.
+S65 closed at tag `s65` with F-142 complete. No stories carried forward.
 
 ## Dependency order
 
-F-142 depends on F-094, which is complete.
+F-135 depends on F-142, which is complete.
 
 ## The defect class this sprint is exposed to
 
-A valid annotation can retain its geometry and measurements while losing
-its provenance or associating it with a different annotation during
-editing or persistence.
+A valid SEG can contain the wrong mask or attach a previous prompt's
+provenance after the selected series, segmentation or prompt changes.
+Frame references must identify the source slices used by the exported mask.
 
 ## What done means
 
-Verify that the provenance fields stay attached to the intended
-annotation through the supported authoring and persistence paths.
-Exercise existing annotations that lack provenance. Any viewer
-integration needs acceptance through the selected annotation and an
-accurate capability entry.
+From Segmentation, apply a prompted result and export a DICOM SEG with
+correct source references, mask and provenance. Exercise the viewer
+workflow with synthetic inputs, including a changed selection or prompt.
+Update the capability matrix with the observed browser behavior.

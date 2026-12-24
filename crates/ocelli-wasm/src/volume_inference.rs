@@ -301,6 +301,11 @@ mod browser {
         generation: u32,
         source: u32,
         stamp: PlaneStamp,
+        texture: wgpu::Texture,
+        export_layout: Option<crate::volume::inference::ExportReadback>,
+        seed: u32,
+        propagate: bool,
+        published: bool,
     }
 
     #[wasm_bindgen(js_name = preparePromptLabelmap)]
@@ -340,7 +345,9 @@ mod browser {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = mask.create_view(&wgpu::TextureViewDescriptor {
@@ -397,6 +404,18 @@ mod browser {
                 generation,
                 source,
                 stamp,
+                texture: mask,
+                export_layout: crate::volume::inference::ExportReadback::for_mask(
+                    width,
+                    height,
+                    layers,
+                    first_slice,
+                    device.limits().max_buffer_size,
+                )
+                .ok(),
+                seed,
+                propagate,
+                published: false,
             })
         })
         .await
@@ -435,8 +454,102 @@ mod browser {
             let overlay = candidate.overlay.take().ok_or(STALE)?;
             graph
                 .present_ortho_volume_overlay(context, id, candidate.stamp, overlay)
-                .map_err(|_| STALE)
+                .map_err(|_| STALE)?;
+            candidate.published = true;
+            Ok(())
         })
+    }
+
+    #[wasm_bindgen(js_name = exportPromptLabelmap)]
+    pub async fn export_prompt_labelmap(
+        viewport: u32,
+        generation: u32,
+        applied: &PromptLabelmap,
+        fields: js_sys::Array,
+        prompt: Box<[u32]>,
+        created_seconds: u64,
+    ) -> Result<Vec<u8>, JsValue> {
+        use crate::volume::inference::{ExportProvenance, write_export};
+        let provenance =
+            ExportProvenance::read(&fields, &prompt, applied.propagate, created_seconds)
+                .ok_or_else(|| JsValue::from_str("seg-export-provenance"))?;
+        let current = |context: &GpuContext| {
+            applied.published
+                && applied.viewport == viewport
+                && applied.generation == generation
+                && applied.owner.belongs_to(context)
+                && crate::volume::inference::is_held(viewport, applied.source)
+        };
+        let layout = applied
+            .export_layout
+            .ok_or_else(|| JsValue::from_str("seg-export-budget"))?;
+        let buffer = on_device(viewport, |_, context, _, _| {
+            if !current(context) {
+                return Err(STALE);
+            }
+            let size = u64::try_from(layout.bytes).map_err(|_| "seg-export-budget")?;
+            let device = context.device();
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ocelli prompted SEG readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.copy_texture_to_buffer(
+                applied.texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(layout.bytes_per_row),
+                        rows_per_image: Some(layout.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: layout.width,
+                    height: layout.height,
+                    depth_or_array_layers: layout.layers,
+                },
+            );
+            context.queue().submit([encoder.finish()]);
+            Ok(buffer)
+        })?;
+        let wait = js_sys::Promise::new(&mut |resolve, reject| {
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |outcome| {
+                    let _result = if outcome.is_ok() {
+                        resolve.call0(&JsValue::UNDEFINED)
+                    } else {
+                        reject.call1(
+                            &JsValue::UNDEFINED,
+                            &JsValue::from_str("prompt-export-readback"),
+                        )
+                    };
+                });
+        });
+        wasm_bindgen_futures::JsFuture::from(wait).await?;
+        let output = on_device(viewport, |_, context, _, _| {
+            if !current(context) {
+                return Err(STALE);
+            }
+            let mapped = buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|_| "prompt-export-readback")?;
+            write_export(
+                viewport,
+                applied.source,
+                applied.seed,
+                layout,
+                &mapped,
+                &provenance,
+            )
+        });
+        buffer.unmap();
+        output
     }
 
     #[wasm_bindgen(js_name = volumeGpuInferenceDevice)]

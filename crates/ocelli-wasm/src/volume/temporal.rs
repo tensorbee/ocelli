@@ -215,7 +215,7 @@ impl VolumeWorker {
                     .residency_budget
                     .saturating_sub(self.resident_bytes())
                     .saturating_sub(self.temporal_staged_bytes(None));
-                match self.build_residency_at(series, budget, false, time, times) {
+                match self.build_residency_at(series, budget, false, time, times, false) {
                     Ok(member) => break member,
                     Err(
                         VolumeRefusal::TemporalResidencyExceeded

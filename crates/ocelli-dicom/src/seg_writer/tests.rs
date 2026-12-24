@@ -372,3 +372,143 @@ fn binary_seg_writer_avoids_asserting_no_overlap_on_coincident_source_planes() -
     assert_eq!(overlap.trim(), "UNDEFINED");
     Ok(())
 }
+
+/// PS3.3 C.8.20.2 and 10.16, with a literal synthetic provenance tuple.
+#[test]
+fn prompted_export_binds_model_prompt_operator_and_pixels()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let geometry = geometry(POSITIONS[0]);
+    let segments = palette();
+    let frames = [frame(&geometry, 1, &[0, 1, 0])];
+    let input = snapshot(&segments[..1], &frames);
+    let provenance = PromptedSegProvenance {
+        annotation: crate::AnnotationProvenance {
+            tool: "Point",
+            engine_version: "0.9",
+            operator: "Reader A",
+            algorithm: Some(crate::AnnotationAlgorithm {
+                name: "Model A",
+                version: Some("1.4"),
+            }),
+        },
+        model_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        seed: [1, 0, 0],
+        end: [1, 0],
+        seed_source_uid: SOURCE,
+        propagate: false,
+    };
+    let output = write_prompted_binary_seg(&input, &provenance, BUDGET)?;
+    assert_eq!(pixel_value(&output.bytes), &[2, 0]);
+    let reader = dicom_object::from_reader(output.bytes.as_slice())?;
+    let segment = reader
+        .element_by_name("SegmentSequence")?
+        .items()
+        .and_then(|items| items.first())
+        .ok_or("segment")?;
+    let algorithm = segment
+        .element(Tag(0x0062, 0x0007))?
+        .items()
+        .and_then(|items| items.first())
+        .ok_or("algorithm")?;
+    assert_eq!(algorithm.element(Tag(0x0066, 0x0036))?.to_str()?, "Model A");
+    assert_eq!(algorithm.element(Tag(0x0066, 0x0031))?.to_str()?, "1.4");
+    let text = algorithm.element(Tag(0x0066, 0x0032))?.to_str()?;
+    let parameters: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(
+        parameters
+            .get("modelSha256")
+            .and_then(serde_json::Value::as_str),
+        Some(provenance.model_sha256)
+    );
+    assert_eq!(parameters.get("seed"), Some(&serde_json::json!([1, 0, 0])));
+    assert_eq!(
+        parameters
+            .get("seedSource")
+            .and_then(serde_json::Value::as_str),
+        Some(SOURCE)
+    );
+    assert_eq!(
+        parameters.get("kind").and_then(serde_json::Value::as_str),
+        Some("Point")
+    );
+    assert_eq!(reader.element(Tag(0x0070, 0x0084))?.to_str()?, "Reader A");
+
+    let bad = PromptedSegProvenance {
+        model_sha256: "invalid",
+        ..provenance
+    };
+    assert_eq!(
+        write_prompted_binary_seg(&input, &bad, BUDGET).expect_err("invalid provenance"),
+        BinarySegWriteError::Provenance
+    );
+    let legacy = write_binary_seg(&input, BUDGET)?;
+    assert_eq!(pixel_value(&legacy.bytes), &[2, 0]);
+    let legacy = dicom_object::from_reader(legacy.bytes.as_slice())?;
+    let segment = legacy
+        .element_by_name("SegmentSequence")?
+        .items()
+        .and_then(|items| items.first())
+        .ok_or("legacy segment")?;
+    assert!(segment.element(Tag(0x0062, 0x0007)).is_err());
+    Ok(())
+}
+
+/// PS3.3 C.8.20.2.2 and C.12.2. A non-emitted slice was still a model input.
+#[test]
+fn prompted_seg_references_the_whole_tensor_with_one_emitted_frame()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let seed_geometry = geometry(POSITIONS[0]);
+    let other_geometry = geometry(POSITIONS[1]);
+    let segments = palette();
+    let other_uid = "2.25.264099";
+    let frames = [
+        frame(&seed_geometry, 0, &[0, 1, 0]),
+        BinarySegExportFrame {
+            sop_instance_uid: other_uid,
+            ..frame(&other_geometry, 0, &[])
+        },
+    ];
+    let mut input = snapshot(segments.get(..1).ok_or("one segment")?, &frames);
+    // The other slice was lossy even though there is no output mask on it.
+    input.source_lossy = true;
+    input.source_lossy_ratio = Some("5");
+    input.source_lossy_method = Some("ISO_10918_1");
+    let provenance = PromptedSegProvenance {
+        annotation: crate::AnnotationProvenance {
+            tool: "Point",
+            engine_version: "0.9",
+            operator: "Reader A",
+            algorithm: Some(crate::AnnotationAlgorithm {
+                name: "Model A",
+                version: Some("1.4"),
+            }),
+        },
+        model_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        seed: [1, 0, 0],
+        end: [1, 0],
+        seed_source_uid: SOURCE,
+        propagate: false,
+    };
+    let output = write_prompted_binary_seg(&input, &provenance, BUDGET)?;
+    assert_eq!(pixel_value(&output.bytes), &[2, 0]);
+    let reader = dicom_object::from_reader(output.bytes.as_slice())?;
+    assert_eq!(reader.element(Tag(0x0028, 0x0008))?.to_str()?, "1");
+    assert_eq!(reader.element(Tag(0x0028, 0x2110))?.to_str()?, "01");
+    assert_eq!(reader.element(Tag(0x0028, 0x2112))?.to_str()?, "5");
+    let series = reader
+        .element(Tag(0x0008, 0x1115))?
+        .items()
+        .and_then(|items| items.first())
+        .ok_or("one common referenced series")?;
+    let instances = series
+        .element(Tag(0x0008, 0x114a))?
+        .items()
+        .ok_or("common references")?;
+    let references: Vec<_> = instances
+        .iter()
+        .map(|item| Ok(item.element(Tag(0x0008, 0x1155))?.to_str()?.into_owned()))
+        .collect::<std::result::Result<_, Box<dyn std::error::Error>>>()?;
+    assert_eq!(references, [SOURCE, other_uid]);
+    assert_eq!(read(&output.bytes).frames.len(), 1);
+    Ok(())
+}

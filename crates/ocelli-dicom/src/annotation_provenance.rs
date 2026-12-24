@@ -52,7 +52,7 @@ impl core::fmt::Display for AnnotationProvenanceError {
 
 impl std::error::Error for AnnotationProvenanceError {}
 
-fn valid_new_text(text: &str) -> bool {
+pub(crate) fn valid_new_text(text: &str) -> bool {
     !text.is_empty() && text == text.trim() && !text.chars().any(char::is_control)
 }
 

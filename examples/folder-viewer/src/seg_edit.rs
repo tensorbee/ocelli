@@ -122,6 +122,7 @@ impl EditError {
                 BinarySegWriteError::Segment => (400, "seg-export-segment"),
                 BinarySegWriteError::LossHistory => (400, "seg-export-source-loss-history"),
                 BinarySegWriteError::ContentTime => (400, "seg-export-content-time"),
+                BinarySegWriteError::Provenance => (400, "seg-export-provenance"),
             },
         }
     }

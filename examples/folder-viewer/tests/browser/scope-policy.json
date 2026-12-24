@@ -502,6 +502,14 @@
       "reason": "Rust binary annotation storage",
       "authority": "S64 scope review",
       "locator": "docs/sprints/BACKLOG.md"
+    },
+    {
+      "fid": "F-135",
+      "sprint": "S66",
+      "kind": "workflow",
+      "leaves": [
+        "prompted-volume-segmentation"
+      ]
     }
   ]
 }

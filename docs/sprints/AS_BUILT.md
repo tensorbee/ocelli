@@ -10747,3 +10747,46 @@ a legacy text round trip.
 
 **User-facing documentation.** README, Use, More and changelog describe
 the Rust capability. A Folder viewer properties display remains planned.
+
+## F-135, prompted DICOM SEG with provenance, completed 2026-12-24
+
+**What was built.** The Segmentation workflow downloads the applied point
+or box mask as BINARY DICOM SEG. The standard algorithm sequence contains
+the declared model name and version, the exact ONNX file fingerprint and
+the accepted source-bound coordinates and propagation choice. Content
+Creator's Name holds the supplied operator identifier. Source compression
+history and common references cover the entire inference volume. Each
+emitted frame carries its acquired source geometry and reference.
+Export runs in the browser. Ordinary MPR can reclaim the optional source
+metadata when residency needs the space.
+
+**HLD sections implemented.** Section 32.
+
+**Deviations.** Existing D-07 and D-27.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-wasm` and
+`ocelli-folder-viewer`.
+
+**Tests added.** Standard tag and raw binary pixel checks for the
+downloaded seed and propagated masks. Non-emitted input loss history,
+capture and volume admission under pressure, obsolete or malformed
+requests, legacy writer compatibility, and the physical A and B and
+forced C browser lanes.
+
+**Fixture provenance.** Synthetic PS3.3 C.7.6.2 and C.8.20 acquired CT,
+PS3.5 section 8.2 pixel packing and PS3.3 section 10.16 algorithm fields.
+The ONNX fixture is a literal dot product and additive score bias.
+
+**Verification.** Native DICOM and volume regression suites, built volume
+worker browser download, workflow inventory and reviewed feature profile.
+Independent review exercised source attribution and export lifetimes.
+Controlled mutations removed the full source list and optional residency
+accounting, and both regressions failed as intended.
+
+**Tier coverage.** Tier A prompted export. Tier B and C report prompting
+unavailable. No change to native manual SEG.
+
+**LLD updated.** DICOM ingest, volume ownership and feature availability.
+
+**User-facing documentation.** README, Use, More and changelog explain
+prompted SEG export and the fields to enter before placing a prompt.

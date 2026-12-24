@@ -52,6 +52,115 @@ pub struct BinarySegExportSegment<'a> {
     pub cielab: Option<[u16; 3]>,
 }
 
+/// Source-bound provenance for one prompted binary segment.
+#[derive(Clone, Copy)]
+pub struct PromptedSegProvenance<'a> {
+    pub annotation: crate::AnnotationProvenance<'a>,
+    pub model_sha256: &'a str,
+    pub seed: [u32; 3],
+    pub end: [u32; 2],
+    pub seed_source_uid: &'a str,
+    pub propagate: bool,
+}
+
+struct PromptedSegContent<'a> {
+    model: &'a str,
+    version: &'a str,
+    operator: &'a str,
+    parameters: FixedText<512>,
+}
+
+/// Encode a single prompted BINARY segment with source-bound provenance.
+///
+/// Supply the original inference frames in spatial order. For one-slice
+/// prompts, pass a full label grid only for the seed and an empty label slice
+/// for each other inference input. Volume prompts require every label grid.
+///
+/// # Errors
+///
+/// Rejects malformed or inconsistent provenance and the same invalid or
+/// over-budget snapshots as [`write_binary_seg`].
+pub fn write_prompted_binary_seg(
+    input: &BinarySegExport<'_>,
+    provenance: &PromptedSegProvenance<'_>,
+    available_bytes: usize,
+) -> Result<BinarySegWritten> {
+    let content = prompt_content(input, provenance)?;
+    write_seg(input, available_bytes, Some(&content))
+}
+
+fn prompt_content<'a>(
+    input: &BinarySegExport<'_>,
+    provenance: &PromptedSegProvenance<'a>,
+) -> Result<PromptedSegContent<'a>> {
+    let annotation = provenance.annotation;
+    let algorithm = annotation.algorithm.ok_or(WriteError::Provenance)?;
+    let version = algorithm.version.ok_or(WriteError::Provenance)?;
+    let [x0, y0, z] = provenance.seed;
+    let [x1, y1] = provenance.end;
+    let dimensions = input
+        .frames
+        .first()
+        .ok_or(WriteError::Empty)?
+        .geometry
+        .plane()
+        .dimensions();
+    let seed_index = usize::try_from(z).map_err(|_| WriteError::Provenance)?;
+    let seed_frame = input.frames.get(seed_index).ok_or(WriteError::Provenance)?;
+    if input.segments.len() != 1
+        || !matches!(annotation.tool, "Point" | "Box")
+        || !prompt_text(algorithm.name)
+        || !prompt_text(version)
+        || !prompt_text(annotation.operator)
+        || annotation.operator.contains('=')
+        || annotation.operator.split('^').count() > 5
+        || !prompt_text(annotation.engine_version)
+        || !annotation
+            .engine_version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
+        || provenance.model_sha256.len() != 64
+        || !provenance
+            .model_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || !is_valid_uid(provenance.seed_source_uid)
+        || seed_frame.sop_instance_uid != provenance.seed_source_uid
+        || input.frames.iter().enumerate().any(|(index, frame)| {
+            frame.labels.is_empty() == (provenance.propagate || index == seed_index)
+        })
+        || x0 > x1
+        || y0 > y1
+        || x1 >= dimensions.columns()
+        || y1 >= dimensions.rows()
+        || (annotation.tool == "Point" && [x0, y0] != [x1, y1])
+    {
+        return Err(WriteError::Provenance);
+    }
+    let mut parameters = FixedText::default();
+    write!(
+        parameters,
+        r#"{{"schema":1,"kind":"{}","seed":[{x0},{y0},{z}],"end":[{x1},{y1}],"seedSource":"{}","propagate":{},"engineVersion":"{}","modelSha256":"{}"}}"#,
+        annotation.tool,
+        provenance.seed_source_uid,
+        provenance.propagate,
+        annotation.engine_version,
+        provenance.model_sha256,
+    ).map_err(|_| WriteError::Provenance)?;
+    Ok(PromptedSegContent {
+        model: algorithm.name,
+        version,
+        operator: annotation.operator,
+        parameters,
+    })
+}
+
+fn prompt_text(text: &str) -> bool {
+    crate::annotation_provenance::valid_new_text(text)
+        && text.chars().count() <= 64
+        && !text.contains('\\')
+}
+
 /// Finished Part 10 object and its segment-number disposition.
 #[derive(Debug)]
 pub struct BinarySegWritten {
@@ -82,6 +191,8 @@ pub enum BinarySegWriteError {
     LossHistory,
     #[error("seg-export-content-time")]
     ContentTime,
+    #[error("seg-export-provenance")]
+    Provenance,
 }
 
 type WriteError = BinarySegWriteError;
@@ -122,20 +233,28 @@ pub fn write_binary_seg(
     input: &BinarySegExport<'_>,
     available_bytes: usize,
 ) -> Result<BinarySegWritten> {
+    write_seg(input, available_bytes, None)
+}
+
+fn write_seg(
+    input: &BinarySegExport<'_>,
+    available_bytes: usize,
+    prompted: Option<&PromptedSegContent<'_>>,
+) -> Result<BinarySegWritten> {
     validate_identity(input)?;
     validate_loss_history(input)?;
     let (date, time) = content_time(input.content_created_at)?;
     let mut budget = available_bytes;
-    let plan = plan(input, &mut budget)?;
+    let plan = plan(input, &mut budget, prompted.is_some())?;
     let mut size = Sink::measure(budget);
-    encode(input, &plan, &date, &time, &mut size)?;
+    encode(input, &plan, &date, &time, prompted, &mut size)?;
     let bytes = reserve(&mut budget, size.length)?;
     let mut output = Sink {
         bytes: Some(bytes),
         length: 0,
         limit: size.length,
     };
-    encode(input, &plan, &date, &time, &mut output)?;
+    encode(input, &plan, &date, &time, prompted, &mut output)?;
     let bytes = output.bytes.ok_or(WriteError::Budget)?;
     if bytes.len() != size.length {
         return Err(WriteError::Budget);
@@ -217,7 +336,11 @@ fn reserve<T>(remaining: &mut usize, count: usize) -> Result<Vec<T>> {
     Ok(out)
 }
 
-fn plan<'a>(input: &'a BinarySegExport<'a>, budget: &mut usize) -> Result<Plan<'a>> {
+fn plan<'a>(
+    input: &'a BinarySegExport<'a>,
+    budget: &mut usize,
+    prompted: bool,
+) -> Result<Plan<'a>> {
     let first = input.frames.first().ok_or(WriteError::Empty)?;
     let dimensions = first.geometry.plane().dimensions();
     let rows = u16::try_from(dimensions.rows()).map_err(|_| WriteError::Geometry)?;
@@ -257,7 +380,10 @@ fn plan<'a>(input: &'a BinarySegExport<'a>, budget: &mut usize) -> Result<Plan<'
     let mut shared_measures = true;
     let mut geometry = None;
     for (index, frame) in input.frames.iter().enumerate() {
-        validate_frame(input, frame, frame_of_reference_uid, dimensions, samples)?;
+        validate_frame(input, frame, frame_of_reference_uid, dimensions)?;
+        if frame.labels.len() != samples && !(prompted && frame.labels.is_empty()) {
+            return Err(WriteError::Geometry);
+        }
         references.push(index);
         let mut has_mask = false;
         for number in frame.labels.iter().copied().filter(|number| *number != 0) {
@@ -333,7 +459,11 @@ fn plan<'a>(input: &'a BinarySegExport<'a>, budget: &mut usize) -> Result<Plan<'
     let distinct_parallel_planes = geometry.is_some_and(|reference| {
         shared_orientation && distinct_planes(input.frames, &mut references, &positions, reference)
     });
-    order_references(input.frames, &mut references, &positions)?;
+    order_references(
+        input.frames,
+        &mut references,
+        (!prompted).then_some(&positions),
+    )?;
     let unpadded = samples
         .checked_mul(count)
         .ok_or(WriteError::Budget)?
@@ -373,7 +503,6 @@ fn validate_frame(
     frame: &BinarySegExportFrame<'_>,
     frame_of_reference_uid: &str,
     dimensions: ocelli_pixel::image_plane::ImageDimensions,
-    samples: usize,
 ) -> Result<()> {
     if !is_valid_uid(frame.frame_of_reference_uid)
         || frame.frame_of_reference_uid != frame_of_reference_uid
@@ -389,7 +518,7 @@ fn validate_frame(
     {
         return Err(WriteError::Identity);
     }
-    if frame.geometry.plane().dimensions() != dimensions || frame.labels.len() != samples {
+    if frame.geometry.plane().dimensions() != dimensions {
         return Err(WriteError::Geometry);
     }
     Ok(())
@@ -488,7 +617,7 @@ fn distinct_planes(
 fn order_references(
     frames: &[BinarySegExportFrame<'_>],
     indices: &mut Vec<usize>,
-    positions: &[usize],
+    positions: Option<&[usize]>,
 ) -> Result<()> {
     indices.sort_unstable_by_key(|&i| {
         frames
@@ -509,7 +638,9 @@ fn order_references(
         }
         previous = Some(current);
     }
-    indices.retain(|&i| positions.get(i).is_some_and(|number| *number != 0));
+    if let Some(positions) = positions {
+        indices.retain(|&i| positions.get(i).is_some_and(|number| *number != 0));
+    }
     indices.dedup_by_key(|i| frames.get(*i).map(|frame| frame.sop_instance_uid));
     Ok(())
 }
@@ -519,6 +650,7 @@ fn encode(
     plan: &Plan<'_>,
     date: &FixedText<8>,
     time: &FixedText<6>,
+    prompted: Option<&PromptedSegContent<'_>>,
     out: &mut Sink,
 ) -> Result<()> {
     out.append(&[0; 128])?;
@@ -612,7 +744,7 @@ fn encode(
             .iter()
             .filter(|entry| entry.output_number != 0)
         {
-            out.item(|out| write_segment(out, entry))?;
+            out.item(|out| write_segment(out, entry, prompted))?;
         }
         Ok(())
     })?;
@@ -627,7 +759,11 @@ fn encode(
     )?;
     out.text((0x0070, 0x0080), VR::CS, b"OCELLI_SEG")?;
     out.text((0x0070, 0x0081), VR::LO, b"")?;
-    out.text((0x0070, 0x0084), VR::PN, b"")?;
+    out.text(
+        (0x0070, 0x0084),
+        VR::PN,
+        prompted.map_or("", |content| content.operator).as_bytes(),
+    )?;
 
     let first = plan
         .constituents
@@ -680,7 +816,11 @@ fn dimension(
     out.text((0x0020, 0x9421), VR::LO, label)
 }
 
-fn write_segment(out: &mut Sink, entry: &SegmentPlan<'_>) -> Result<()> {
+fn write_segment(
+    out: &mut Sink,
+    entry: &SegmentPlan<'_>,
+    prompted: Option<&PromptedSegContent<'_>>,
+) -> Result<()> {
     // CID 7150/7151 are extensible. An unclassified working label does not
     // assert a medical property. Use neutral local category and type codes.
     coded(
@@ -692,8 +832,23 @@ fn write_segment(out: &mut Sink, entry: &SegmentPlan<'_>) -> Result<()> {
     )?;
     out.us((0x0062, 0x0004), entry.output_number)?;
     out.text((0x0062, 0x0005), VR::LO, entry.segment.label.as_bytes())?;
+    if let Some(content) = prompted {
+        out.one((0x0062, 0x0007), |out| {
+            coded(
+                out,
+                (0x0066, 0x002f),
+                b"123110",
+                b"DCM",
+                b"Artificial Intelligence",
+            )?;
+            out.text((0x0066, 0x0031), VR::LO, content.version.as_bytes())?;
+            out.text((0x0066, 0x0032), VR::LT, content.parameters.as_bytes())?;
+            out.text((0x0066, 0x0036), VR::LO, content.model.as_bytes())
+        })?;
+    }
     out.text((0x0062, 0x0008), VR::CS, b"SEMIAUTOMATIC")?;
-    out.text((0x0062, 0x0009), VR::LO, b"Ocelli segmentation tools")?;
+    let algorithm = prompted.map_or("Ocelli segmentation tools", |content| content.model);
+    out.text((0x0062, 0x0009), VR::LO, algorithm.as_bytes())?;
     let [l, a, b] = entry.segment.cielab.ok_or(WriteError::Segment)?;
     let [l0, l1] = l.to_le_bytes();
     let [a0, a1] = a.to_le_bytes();

@@ -250,7 +250,9 @@ const GLUE_URL = "/lib/ocelli-volume/ocelli_wasm.js";
 const REQUEST_KEYS = {
   stage: ["kind", "id", "canvas", "viewport", "width", "height", "dpr", "generation", "testTrap"],
   "prompt-run": ["kind", "id", "viewport", "generation", "series", "residencyId",
-    "revision", "index", "promptKind", "coordinates", "propagate", "model"],
+    "revision", "index", "promptKind", "coordinates", "propagate", "model", "authorship"],
+  "prompt-export": ["kind", "id", "viewport", "generation", "series", "residencyId", "attempt",
+    "outputUids", "createdSeconds"],
   "prompt-cancel": ["kind", "id", "viewport", "generation", "attempt"],
   bytes: [
     "kind", "id", "generation", "series", "viewport",
@@ -586,8 +588,9 @@ const CAPTURE_MUTATIONS = new Set([
 let captureDeviceEpoch = 0;
 let capturePublication = 0;
 
-function post(message) {
-  self.postMessage(message);
+function post(message, transfer) {
+  if (transfer) self.postMessage(message, transfer);
+  else self.postMessage(message);
 }
 
 /** The test-only probe, the render worker's named-counter pattern: the
@@ -868,6 +871,7 @@ function drainRing() {
       if (kind === KIND_PRESENTED && event.mode !== undefined) {
         const cell = cells.get(viewport);
         if (cell) {
+          forgetPromptResult(cell);
           cell.capturePublication = ++capturePublication;
           cell.captureResidency = residency;
         }
@@ -1515,7 +1519,30 @@ function validateRequest(data) {
       request.coordinates = Array.from(data.coordinates, value => u32Field(value, "prompt coordinate"));
       request.propagate = data.propagate;
       request.model = data.model;
+      if (data.authorship !== undefined) {
+        if (!Array.isArray(data.authorship) || data.authorship.length !== 3 ||
+            !data.authorship.every(validPromptText) || data.authorship[2].includes("=") ||
+            data.authorship[2].split("^").length > 5) {
+          throw invalid("InvalidValue", "the prompt export fields are invalid");
+        }
+        request.authorship = [...data.authorship];
+      }
     }
+  } else if (data.kind === "prompt-export") {
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.residencyId = u32Field(data.residencyId, "residencyId");
+    if (!Number.isSafeInteger(data.attempt) || data.attempt < 0 ||
+        !Number.isSafeInteger(data.createdSeconds) || data.createdSeconds < 0 ||
+        !Array.isArray(data.outputUids) || data.outputUids.length !== 3 ||
+        !data.outputUids.every(value => typeof value === "string" && /^2\.25\.(?:0|[1-9][0-9]{0,38})$/u.test(value)) ||
+        new Set(data.outputUids).size !== 3) {
+      throw invalid("InvalidValue", "the prompt export request is invalid");
+    }
+    request.attempt = data.attempt;
+    request.outputUids = [...data.outputUids];
+    request.createdSeconds = data.createdSeconds;
   } else if (data.kind === "capture") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -1663,6 +1690,7 @@ async function runStage(request) {
   }
   forgetSolid(request.viewport);
   if (bound.generation !== request.generation) {
+    forgetPromptResult(bound);
     bound.fractionalResizeUnpresented = false;
     bound.capturePublication = 0;
   }
@@ -1966,8 +1994,9 @@ function runSegSelection(request) {
     }
     throw refusal;
   }
+  const cell = cells.get(request.viewport);
+  forgetPromptResult(cell);
   if (request.style === 4) {
-    const cell = cells.get(request.viewport);
     cell.capturePublication = 0;
     cell.solid = { series: request.series, residencyId: residency, segRevision: revision };
     postSolid(request, residency, revision);
@@ -2042,6 +2071,7 @@ function refreshResliceProvider(viewport, cell) {
 
 async function recoverVolume() {
   captureDeviceEpoch += 1;
+  for (const cell of cells.values()) forgetPromptResult(cell);
   let rebuilt;
   try {
     rebuilt = await guardedAsync("volumeRecover");
@@ -2447,6 +2477,7 @@ function runRayAppearance(request) {
   if (presented) {
     const cell = cells.get(request.viewport);
     rememberCaptureExtent(cell);
+    forgetPromptResult(cell);
     cell.capturePublication = ++capturePublication;
     cell.captureResidency = residency;
   }
@@ -2492,6 +2523,7 @@ function replyRay(request, residency, record, at) {
   forgetSolid(request.viewport);
   const cell = cells.get(request.viewport);
   rememberCaptureExtent(cell);
+  forgetPromptResult(cell);
   cell.capturePublication = ++capturePublication;
   cell.captureResidency = residency;
   post({
@@ -2806,7 +2838,9 @@ async function runFusion(request) {
   }
 
   // Paired pixels must never be exported with ordinary single-source references.
-  cells.get(request.viewport).capturePublication = 0;
+  const cell = cells.get(request.viewport);
+  forgetPromptResult(cell);
+  cell.capturePublication = 0;
   const width = reply.getUint32(20, true);
   const height = reply.getUint32(24, true);
   const rect = [reply.getFloat32(28, true), reply.getFloat32(32, true),
@@ -2873,7 +2907,10 @@ function runRelease(request) {
   const cell = cells.get(request.viewport);
   if (cell.temporal?.series === request.series) delete cell.temporal;
   if (cell.temporalCandidate?.series === request.series) delete cell.temporalCandidate;
-  if (released) forgetSolid(request.viewport);
+  if (released) {
+    forgetSolid(request.viewport);
+    forgetPromptResult(cell);
+  }
   if (released) cells.get(request.viewport).fractionalResizeUnpresented = false;
   post({
     kind: "status", id: request.id, ok: true,
@@ -2986,6 +3023,19 @@ function runCapture(request) {
 const MAX_PROMPT_MODEL = 128 * 1024 * 1024;
 const promptPending = new Map();
 let promptRunning = false;
+let promptExportFlight = null;
+
+function validPromptText(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 &&
+    [...value].length <= 64 && value === value.trim() && !/[\p{Cc}\\]/u.test(value);
+}
+
+function forgetPromptResult(cell) {
+  const result = cell?.promptResult;
+  if (!result) return;
+  cell.promptResult = null;
+  if (result !== promptExportFlight && !poisoned) result.mask.free();
+}
 
 function replyPrompt(request, result) {
   if (!poisoned) post({ kind: "prompt", id: request.id, viewport: request.viewport,
@@ -3029,9 +3079,53 @@ async function drainPrompts() {
   }
 }
 
+async function runPromptExport(request) {
+  const { viewport, generation, series, residencyId, attempt, outputUids, createdSeconds } = request;
+  const cell = cells.get(viewport);
+  const result = cell?.promptResult;
+  const reply = (response, transfer) => {
+    if (!poisoned) post({ kind: "prompt-export", id: request.id, viewport,
+      generation, residencyId, attempt, ...response }, transfer);
+  };
+  const current = () => result && !poisoned && captureDeviceEpoch === result.epoch &&
+    cells.get(viewport) === cell && cell.promptResult === result &&
+    cell.generation === generation && result.generation === generation &&
+    cell.capturePublication === result.publication && cell.captureResidency === residencyId &&
+    result.residencyId === residencyId && result.series === series && result.attempt === attempt &&
+    residencyHandleOf(series) === residencyId && !cell.solid && !cell.fractionalResizeUnpresented;
+  if (!current()) {
+    reply({ ok: false, name: "gpu-inference-stale" });
+    return;
+  }
+  if (promptExportFlight) {
+    reply({ ok: false, name: "prompt-export-busy" });
+    return;
+  }
+  promptExportFlight = result;
+  try {
+    const bytes = await guardedAsync("exportPromptLabelmap", viewport, generation, result.mask,
+      [...result.fields, ...outputUids], result.prompt, BigInt(createdSeconds));
+    if (!current()) throw new Error("gpu-inference-stale");
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength < 132) {
+      throw new Error("prompt-export-readback");
+    }
+    reply({ ok: true, bytes }, [bytes.buffer]);
+  } catch (error) {
+    const code = typeof error === "string" ? error : error?.message;
+    const known = ["prompt-export-source", "prompt-export-readback", "seg-export-budget",
+      "seg-export-empty", "seg-export-provenance", "seg-export-source-loss-history",
+      "seg-export-content-time"];
+    reply({ ok: false, name: !current() ? "gpu-inference-stale" :
+      known.includes(code) ? code : "prompt-export-readback" });
+  } finally {
+    promptExportFlight = null;
+    if (!poisoned && cell.promptResult !== result) result.mask.free();
+  }
+}
+
 async function runPrompt(request) {
   const { viewport, generation, residencyId, index, promptKind, coordinates, propagate, model,
-    epoch, revision } = request;
+    epoch, revision, authorship } = request;
   const cell = cells.get(viewport);
   const current = () => !poisoned && captureDeviceEpoch === epoch &&
     cell?.promptRequest === request && cell.generation === generation &&
@@ -3058,6 +3152,12 @@ async function runPrompt(request) {
       throw new Error("prompt-model-read");
     }));
     checked();
+    let digest = null;
+    if (authorship) {
+      const hash = await self.crypto.subtle.digest("SHA-256", bytes);
+      checked();
+      digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+    }
     leases = await guardedAsync("preparePromptVolume", viewport, generation, residencyId, index,
       promptKind, Uint32Array.from(coordinates), propagate);
     checked();
@@ -3076,8 +3176,20 @@ async function runPrompt(request) {
     checked();
     requireExport("publishPromptLabelmap")(viewport, generation, candidate);
     cell.captureRevision = request.id;
+    forgetPromptResult(cell);
     cell.capturePublication = ++capturePublication;
-    replyPrompt(request, { ok: true, tier });
+    if (digest) {
+      const [x0, y0, x1, y1] = coordinates;
+      cell.promptResult = {
+        attempt: request.id, mask: candidate, epoch, publication: cell.capturePublication,
+        series: request.series, residencyId, generation,
+        prompt: Uint32Array.of(promptKind, Math.min(x0, x1), Math.min(y0, y1),
+          Math.max(x0, x1), Math.max(y0, y1)),
+        fields: [...authorship, digest],
+      };
+      candidate = null;
+    }
+    replyPrompt(request, { ok: true, tier, exportable: Boolean(cell.promptResult) });
   } catch (error) {
     const code = typeof error === "string" ? error : error?.message;
     const known = [
@@ -3157,6 +3269,8 @@ async function dispatch(data) {
       enqueuePrompt(request);
     } else if (request.kind === "prompt-cancel") {
       cancelPrompt(request);
+    } else if (request.kind === "prompt-export") {
+      void runPromptExport(request);
     } else if (request.kind === "capture") {
       runCapture(request);
     } else if (request.kind === "cancel-capture") {

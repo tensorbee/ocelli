@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132, F-133, F-134
-**Last updated:** 2026-12-23
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203, F-252, F-253, F-276, F-255, F-254, F-261, F-120, F-296, F-314, F-121, F-122, F-123, F-124, F-129, F-132, F-133, F-134, F-135
+**Last updated:** 2026-12-24
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -775,3 +775,10 @@ The worker reads at most one model file and prepares one tensor set at a
 time. Each prompt is checked against its viewport, generation, held source,
 display revision and attempt. GPU mask preparation finishes before the
 worker switches bindings. Release and source replacement drop the mask.
+
+Prompted SEG export holds the GPU texture attached to a successful prompt
+publication. On request the volume worker checks the viewport, generation,
+residency and publication. It reads back the mask within the export budget
+and maps the seed or propagated layers to the original spatially ordered
+source records. The same owner is checked again before returning the
+complete Part 10 artifact for download.
