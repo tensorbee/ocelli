@@ -1017,7 +1017,16 @@
     font: 13px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   }
   td:last-child { white-space: pre-wrap; word-break: break-word; }
-  #ribbon-panel-compare { flex-wrap: wrap; }
+  #ribbon-panel-compare, #ribbon-panel-inspect { flex-wrap: wrap; }
+  #display-report-panel { flex-basis: 100%; padding: 4px 0; }
+  #display-report-facts:not([hidden]) {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 3px 14px;
+    margin: 8px 0;
+  }
+  #display-report-facts dd { margin: 0; overflow-wrap: anywhere; }
+  #display-report-panel p { margin: 4px 0; color: var(--muted); }
   #display-panel {
     flex-basis: 100%;
     display: flex;
@@ -1307,6 +1316,19 @@
     <button type="button" class="icon" id="tool-probe" aria-label="Probe" data-key="X"><svg class="i"><use href="#i-probe"/></svg><span class="sr">Probe</span></button>
     <button type="button" class="icon" id="tool-dragprobe" aria-label="Drag probe"><svg class="i"><use href="#i-dragprobe"/></svg><span class="sr">Drag probe</span></button>
     <button type="button" class="icon" id="key-image" aria-label="Key image" data-key="K"><svg class="i"><use href="#i-key"/></svg><span class="sr">Key image</span></button>
+    <button type="button" id="display-report" aria-expanded="false" aria-controls="display-report-panel">Display capabilities</button>
+    <div id="display-report-panel" hidden>
+      <button type="button" id="display-report-probe" disabled>Detect current display</button>
+      <p id="display-report-status" role="status"></p>
+      <dl id="display-report-facts" hidden>
+        <dt>Display</dt><dd></dd>
+        <dt>Screen size (CSS pixels)</dt><dd></dd>
+        <dt>Device pixel ratio</dt><dd></dd>
+        <dt>Colour depth (bits per pixel)</dt><dd></dd>
+        <dt>Extended displays</dt><dd></dd>
+      </dl>
+      <p id="display-report-part14">DICOM Part 14: Unassessed. Luminance measurements require an external instrument.</p>
+    </div>
   </div>
 </div>
 <div id="layout-picker" role="menu" aria-label="Layout" hidden>
@@ -25353,6 +25375,26 @@ displayControls?.addEventListener("click", async () => {
     await displayModule;
   } catch {
     document.getElementById("display-status").textContent = "Display controls could not load.";
+  }
+});
+const displayReport = document.getElementById("display-report");
+const displayReportPanel = document.getElementById("display-report-panel");
+let displayReportModule;
+displayReport?.addEventListener("click", async () => {
+  displayReportPanel.hidden = !displayReportPanel.hidden;
+  displayReport.setAttribute("aria-expanded", String(!displayReportPanel.hidden));
+  if (displayReportPanel.hidden) return;
+  try {
+    displayReportModule ??= import("/lib/display-window.js").then((module) => {
+      module.manageDisplayReport(displayReportPanel);
+      document.getElementById("display-report-probe").disabled = false;
+    }).catch((error) => {
+      displayReportModule = undefined;
+      throw error;
+    });
+    await displayReportModule;
+  } catch {
+    document.getElementById("display-report-status").textContent = "Display capabilities could not load.";
   }
 });
 if (window.location?.hash === "#display-window") {

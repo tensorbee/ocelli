@@ -2,7 +2,7 @@
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { displayCase, displayLinkCase, verifyDisplayWitness } from "./displays.mjs";
+import { displayCase, displayLinkCase, displayReportCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
 import { isChecksCase, isChecksWitness } from "./checks-case-receipts.mjs";
 import { isDocumentsCase, isDocumentsWitness } from "./documents-case-receipts.mjs";
@@ -407,7 +407,7 @@ function validate({
         isDocumentsCase(key, item.invocation, item.case, item.source)), key,
         "document evidence belongs to its named local SR/KOS action");
     }
-    const displayDefinition = [displayCase, displayLinkCase].find((entry) => entry.workflow === key);
+    const displayDefinition = [displayCase, displayLinkCase, displayReportCase].find((entry) => entry.workflow === key);
     const displayPlacement = Boolean(displayDefinition);
     if (displayDefinition) {
       requireFact(row.control === displayDefinition.control && row.cases.length === 1 &&

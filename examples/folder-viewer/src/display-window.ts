@@ -1,7 +1,8 @@
 import type { DisplaySessionTicket } from "./display-session.js";
 export { connectDisplaySession } from "./display-session.js";
+export { manageDisplayReport } from "./display-report.js";
 
-type ManagedScreen = Screen & EventTarget & {
+export type ManagedScreen = Screen & EventTarget & {
   readonly label: string;
   readonly isPrimary: boolean;
   readonly left: number;
@@ -10,7 +11,7 @@ type ManagedScreen = Screen & EventTarget & {
   readonly availTop: number;
   readonly devicePixelRatio: number;
 };
-type Details = EventTarget & {
+export type Details = EventTarget & {
   readonly screens: readonly ManagedScreen[];
   readonly currentScreen: ManagedScreen;
 };

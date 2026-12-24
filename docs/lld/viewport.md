@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138
 **Last updated:** 2026-12-24
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -764,3 +764,11 @@ Deltas order by logical clock and actor, and a paint equal to the current
 revision is not broadcast. Replacing the source or leaving a page closes
 its port. A fresh popup from a surviving reader takes the live revision.
 Each viewport owns its normal rendering and camera.
+
+F-138's Inspect report reads ScreenDetails on request in each window. It
+reports the current display label, CSS dimensions, pixel ratio, colour
+depth and extended arrangement. The report follows changes to the current
+screen and its properties, and clears on permission revocation or page
+exit. [DICOM PS3.14 D.1.1](https://dicom.nema.org/medical/dicom/current/output/html/part14.html)
+describes emissive luminance measurements. The browser report leaves Part
+14 unassessed.

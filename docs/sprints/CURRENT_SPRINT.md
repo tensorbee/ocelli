@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-137 | E33.2 | Multi-window session state sync across displays | TS | 7w | done |
-| F-138 | E33.3 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w | pending |
+| F-138 | E33.3 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w | done |
 
 ## What this sprint is
 

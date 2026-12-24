@@ -3928,21 +3928,19 @@
       "features": [
         "F-138"
       ],
-      "delivery": "planned",
-      "reason": "The per-display probe is planned for S68.",
-      "owner": "S68",
+      "delivery": "partial",
       "tiers": {
         "A": {
-          "state": "unmeasured",
-          "reason": "The per-display probe is planned for S68."
+          "state": "not-applicable",
+          "reason": "The report reads the browser's current display metadata."
         },
         "B": {
-          "state": "unmeasured",
-          "reason": "The per-display probe is planned for S68."
+          "state": "not-applicable",
+          "reason": "The report reads the browser's current display metadata."
         },
         "C": {
-          "state": "unmeasured",
-          "reason": "The per-display probe is planned for S68."
+          "state": "not-applicable",
+          "reason": "The report reads the browser's current display metadata."
         }
       },
       "reference": {
@@ -3951,7 +3949,20 @@
         "version": "5.8.2",
         "claim": "Report the display hosting a viewer window",
         "reason": "No paired result is qualified for this route."
-      }
+      },
+      "sources": [
+        "local"
+      ],
+      "control": "#display-report",
+      "cases": [
+        {
+          "invocation": "displays/default",
+          "case": "local-display-screen-report",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/displays.mjs",
+          "providerScope": "display-management"
+        }
+      ]
     }
   ],
   "referenceProfiles": []

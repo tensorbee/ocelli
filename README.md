@@ -27,6 +27,8 @@ configured DICOMweb service.
   on a second display. Save the window placements and restore them from
   the same browser profile and viewer address. Link viewer windows to share
   the current local grayscale frame, scalar window and polarity.
+- Use **Inspect → Display capabilities** to read Chrome's current screen
+  metadata. DICOM Part 14 is unassessed and needs external luminance measurements.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. WebGPU reslices eligible planes at full source
   resolution. Other supported routes use the Rust CPU reslice. Choose

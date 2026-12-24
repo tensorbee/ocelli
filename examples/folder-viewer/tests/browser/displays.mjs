@@ -23,6 +23,9 @@ export const displayCase = {
 export const displayLinkCase = {
   ...displayCase, workflow: "display-window-session", case: "local-linked-display-session", control: "#display-link",
 };
+export const displayReportCase = {
+  ...displayCase, workflow: "display-screen-report", case: "local-display-screen-report", control: "#display-report",
+};
 const PHOTO = '.cell[data-cell="0"] canvas.view';
 
 async function setPermission(cdp, origin, setting) {
@@ -251,6 +254,170 @@ async function linkedDisplay(page, target, url, physical) {
   return { action, witness: { forward, reverse, reopenedFrame, replacedFrame, inverted: true, windowChanged: true } };
 }
 
+async function enableDisplayReport(page) {
+  await page.evaluate(() => {
+    window.ocelliReportProbeCalls = 0;
+    window.ocelliReportScreenListeners = [];
+    const prototype = window.EventTarget.prototype;
+    const add = prototype.addEventListener;
+    const remove = prototype.removeEventListener;
+    prototype.addEventListener = function (type, listener, options) {
+      if (type === "change" && this instanceof window.Screen && "label" in this) {
+        window.ocelliReportScreenListeners.push(["add", this.left, this.top]);
+      }
+      return add.call(this, type, listener, options);
+    };
+    prototype.removeEventListener = function (type, listener, options) {
+      if (type === "change" && this instanceof window.Screen && "label" in this) {
+        window.ocelliReportScreenListeners.push(["remove", this.left, this.top]);
+      }
+      return remove.call(this, type, listener, options);
+    };
+    const details = window.getScreenDetails?.bind(window);
+    window.ocelliReportBrowserDetails = details;
+    if (details) window.getScreenDetails = () => {
+      window.ocelliReportProbeCalls += 1;
+      return details();
+    };
+  });
+  await page.locator("#ribbon-tab-inspect").click();
+  await page.getByRole("button", { name: "Display capabilities", exact: true }).click();
+  assert.equal(await page.locator("#display-report-facts").isHidden(), true,
+    "opening Inspect does not request access to displays");
+  assert.equal(await page.locator("#display-report-status").textContent(), "");
+  assert.equal(await page.evaluate(() => window.ocelliReportProbeCalls), 0);
+  return page.getByRole("button", { name: "Detect current display", exact: true });
+}
+
+async function screenFacts(page, screen) {
+  // The native inventory can expose a deeper framebuffer than Screen.colorDepth
+  // exposes to a web page. Use that web API for depth and CDP for the other facts.
+  const depth = await page.evaluate(async ({ left, top }) => {
+    const { screens } = await window.ocelliReportBrowserDetails();
+    return screens.find((current) => current.left === left && current.top === top)?.colorDepth;
+  }, { left: screen.left, top: screen.top });
+  assert.ok(Number.isSafeInteger(depth) && depth > 0, "Chrome reports a colour depth");
+  return [
+    screen.label || "Unavailable", screen.width + " × " + screen.height,
+    String(screen.devicePixelRatio), String(depth), screen.isExtended ? "Yes" : "No",
+  ];
+}
+
+async function observedDisplayReport(page, expected) {
+  await page.waitForFunction((facts) => {
+    const report = document.getElementById("display-report-facts");
+    return !report.hidden &&
+      [...report.querySelectorAll("dd")].map((row) => row.textContent).join("\n") === facts.join("\n");
+  }, expected);
+  const limit = await page.locator("#display-report-part14").textContent();
+  assert.match(limit, /DICOM Part 14: Unassessed/);
+  assert.match(limit, /luminance measurements.*external instrument/iu);
+  return page.locator("#display-report-facts dd").allTextContents();
+}
+
+async function displayReport(context, cdp, page, child, screenInfos, target, physical, url) {
+  const action = await observeImagesControl(page, url, page, displayReportCase.control);
+  const childCdp = await context.newCDPSession(child);
+  const origin = new URL(url).origin;
+  const parentBounds = await windowBounds(page);
+  const parentScreen = screenInfos.find((screen) => parentBounds.left >= screen.left &&
+    parentBounds.left < screen.left + screen.width && parentBounds.top >= screen.top &&
+    parentBounds.top < screen.top + screen.height);
+  assert.ok(parentScreen && parentScreen.id !== target.id, "the readers occupy different screens");
+  const detectParent = await enableDisplayReport(page);
+  const detectChild = await enableDisplayReport(child);
+  if (!physical) {
+    await setPermission(cdp, origin, "denied");
+    await detectParent.click();
+    await page.getByRole("status").filter({ hasText: "Display permission was denied or revoked" }).waitFor();
+    assert.equal(await page.locator("#display-report-facts").isHidden(), true);
+    await setPermission(cdp, origin, "granted");
+  }
+  await detectParent.click();
+  await detectChild.click();
+  const primary = await screenFacts(page, parentScreen);
+  const secondary = await screenFacts(child, target);
+  const opener = await observedDisplayReport(page, primary);
+  const detached = await observedDisplayReport(child, secondary);
+  assert.equal(await child.evaluate(() => window.ocelliReportProbeCalls), 1);
+  assert.equal(await page.evaluate(() => window.ocelliReportProbeCalls), physical ? 1 : 2);
+
+  if (!physical) {
+    const { screenInfo: changed } = await childCdp.send("Emulation.updateScreen", {
+      screenId: target.id, label: "Renamed virtual display", colorDepth: 30, devicePixelRatio: 2,
+    });
+    const changedFacts = await screenFacts(child, changed);
+    assert.notDeepEqual(changedFacts, secondary);
+    await observedDisplayReport(child, changedFacts);
+    await observedDisplayReport(page, primary);
+  }
+
+  const { windowId } = await childCdp.send("Browser.getWindowForTarget");
+  await childCdp.send("Browser.setWindowBounds", { windowId, bounds: {
+    left: parentScreen.availLeft + 16, top: parentScreen.availTop + 16,
+  } });
+  const moved = await observedDisplayReport(child, primary);
+  const screenListeners = await child.evaluate(() => window.ocelliReportScreenListeners);
+  assert.deepEqual(screenListeners, [
+    ["add", target.left, target.top],
+    ["remove", target.left, target.top],
+    ["add", parentScreen.left, parentScreen.top],
+  ], "the concrete property observer follows the viewer to its new screen");
+  if (!physical) {
+    await setPermission(cdp, origin, "denied");
+    for (const viewer of [page, child]) {
+      const report = viewer.locator("#display-report-facts");
+      await viewer.getByRole("status").filter({ hasText: "Display permission was denied or revoked" }).waitFor();
+      assert.equal(await report.isHidden(), true);
+      assert.deepEqual(await report.locator("dd").allTextContents(), ["", "", "", "", ""]);
+    }
+    await setPermission(cdp, origin, "granted");
+    await child.evaluate(() => {
+      const query = window.navigator.permissions.query.bind(window.navigator.permissions);
+      window.navigator.permissions.query = async (descriptor) => {
+        const permission = await query(descriptor);
+        const listen = permission.addEventListener.bind(permission);
+        permission.addEventListener = (type, callback) => {
+          listen(type, callback);
+          if (type === "change") window.ocelliReportWatching = true;
+        };
+        return permission;
+      };
+      const details = window.getScreenDetails.bind(window);
+      window.getScreenDetails = async () => {
+        const snapshot = await details();
+        await new Promise((resolve) => { window.ocelliCompleteReport = resolve; });
+        return snapshot;
+      };
+    });
+    await detectChild.click();
+    await child.waitForFunction(() => window.ocelliReportWatching && typeof window.ocelliCompleteReport === "function");
+    await setPermission(cdp, origin, "denied");
+    await child.getByRole("status").filter({ hasText: "Display permission was denied or revoked" }).waitFor();
+    await setPermission(cdp, origin, "granted");
+    await child.evaluate(async () => {
+      window.ocelliCompleteReport();
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+    assert.equal(await child.locator("#display-report-facts").isHidden(), true,
+      "a permission change retires the still-pending browser response");
+
+    await child.evaluate(() => {
+      window.getScreenDetails = window.ocelliReportBrowserDetails;
+      window.navigator.permissions.query = async () => { throw new Error("Synthetic permission status refusal"); };
+    });
+    await detectChild.click();
+    await child.getByRole("status").filter({ hasText: "Display permission status is unavailable" }).waitFor();
+    assert.equal(await child.locator("#display-report-facts").isHidden(), true,
+      "facts require a working permission observer");
+    await cdp.send("Emulation.updateScreen", {
+      screenId: target.id, label: target.label, colorDepth: target.colorDepth, devicePixelRatio: target.devicePixelRatio,
+    });
+  }
+  await childCdp.detach();
+  return { action, witness: { opener, detached, moved, primary, secondary, revoked: !physical, part14: "unassessed" } };
+}
+
 async function run() {
   const physical = process.argv.includes("--physical");
   const runId = process.env.OCELLI_WORKFLOW_RECEIPTS_RUN;
@@ -365,6 +532,9 @@ async function run() {
       await refused.close();
       await context.unroute("**/file", rejectSelected);
     }
+    const { child: reported } = await popup(page, "Open viewer window", target, 1);
+    const report = await displayReport(context, cdp, page, reported, screenInfos, target, physical, server.url);
+    await reported.close();
     await page.reload();
     await page.locator("#source-synthetic").click();
     await frame(page, 0);
@@ -383,6 +553,11 @@ async function run() {
       await status(page, "Display layout changed");
       assert.equal(await page.getByRole("button", { name: "Restore viewer window", exact: true }).isDisabled(), true);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), STORAGE), savedText);
+      const { screenInfos: remaining } = await cdp.send("Emulation.getScreenInfos");
+      assert.equal(remaining.length, 1);
+      const detectSingle = await enableDisplayReport(restored);
+      await detectSingle.click();
+      report.witness.single = await observedDisplayReport(restored, await screenFacts(restored, remaining[0]));
       await page.close();
       await restored.locator("#scrub").fill("1");
       await frame(restored, 1);
@@ -403,6 +578,10 @@ async function run() {
       await displays(unsupported);
       await unsupported.getByRole("button", { name: "Detect displays", exact: true }).click();
       await status(unsupported, "Display placement is unavailable in this browser");
+      const unsupportedReport = await enableDisplayReport(unsupported);
+      await unsupportedReport.click();
+      await unsupported.getByRole("status").filter({ hasText: "Display capabilities are unavailable" }).waitFor();
+      assert.equal(await unsupported.locator("#display-report-facts").isHidden(), true);
       await unsupported.close();
       if (runId) {
         const source = await readFile(binary);
@@ -415,9 +594,11 @@ async function run() {
           },
         }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayLinkCase.workflow, ...linked }));
+        console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayReportCase.workflow, ...report }));
       }
     }
     console.log(`F-136 ${physical ? "physical displays" : "virtual displays"}: permission, enumeration, opening, placement and restoration passed in Chromium ${browser.version()}.`);
+    console.log(`F-138 current-screen report and movement passed in Chromium ${browser.version()}.`);
     console.log(`F-137 linked window frame, window and polarity checks passed in Chromium ${browser.version()}.`);
   } finally {
     await browser?.close();
@@ -428,6 +609,20 @@ async function run() {
 export function verifyDisplayWitness(witness, workflow = displayCase.workflow) {
   if (workflow === displayLinkCase.workflow) {
     assert.deepEqual(witness, { forward: 0, reverse: 1, reopenedFrame: 1, replacedFrame: 0, inverted: true, windowChanged: true });
+    return;
+  }
+  if (workflow === displayReportCase.workflow) {
+    assert.equal(witness.primary.length, 5);
+    assert.equal(witness.secondary.length, 5);
+    assert.deepEqual(witness.opener, witness.primary);
+    assert.deepEqual(witness.detached, witness.secondary);
+    assert.deepEqual(witness.moved, witness.primary);
+    assert.notDeepEqual(witness.primary, witness.secondary);
+    assert.equal(witness.primary[4], "Yes");
+    assert.equal(witness.secondary[4], "Yes");
+    assert.deepEqual(witness.single, [...witness.primary.slice(0, 4), "No"]);
+    assert.equal(witness.revoked, true);
+    assert.equal(witness.part14, "unassessed");
     return;
   }
   assert(Number.isSafeInteger(witness?.screens) && witness.screens >= 2);
@@ -448,7 +643,7 @@ export function normalizeDisplays(stdout, { before, after, status: exit, signal 
   assert.equal(before.invocation, displayCase.invocation);
   assert.equal(before.script, displayCase.script);
   const packets = stdout.split(/\r?\n/u).filter((line) => line.startsWith(receiptPrefix));
-  const definitions = [displayCase, displayLinkCase];
+  const definitions = [displayCase, displayLinkCase, displayReportCase];
   assert.equal(packets.length, definitions.length);
   const viewerEvidence = packets.map((packet, index) => {
     const { workflow, action, witness, ...identity } = JSON.parse(packet.slice(receiptPrefix.length));

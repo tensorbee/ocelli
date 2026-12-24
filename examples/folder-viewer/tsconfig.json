@@ -6,6 +6,6 @@
     "tsBuildInfoFile": "../../node_modules/.cache/ocelli-tsc/folder-viewer.tsbuildinfo",
     "rootDir": "../.."
   },
-  "include": ["src/fixed-page-scrollbar.ts", "src/rendered-capture.ts", "src/gpu-inference.ts", "src/display-window.ts", "src/display-session.ts", "src/**/*.tsx", "src/**/*.test.ts", "src/**/*.d.mts", "../../packages/core/src/dcmjs.d.ts"],
+  "include": ["src/fixed-page-scrollbar.ts", "src/rendered-capture.ts", "src/gpu-inference.ts", "src/display-window.ts", "src/display-session.ts", "src/display-report.ts", "src/**/*.tsx", "src/**/*.test.ts", "src/**/*.d.mts", "../../packages/core/src/dcmjs.d.ts"],
   "references": [{ "path": "../../packages/core" }]
 }

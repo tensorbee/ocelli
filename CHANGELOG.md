@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Inspect can report the current display's browser metadata and follow a
+  viewer moved to another display. DICOM Part 14 stays unassessed.
+
 - Link local grayscale stack windows from Compare to share the frame,
   effective scalar window and polarity across connected displays.
 
