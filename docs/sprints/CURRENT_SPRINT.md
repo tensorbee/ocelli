@@ -1,38 +1,41 @@
-# Current sprint, S66
+# Current sprint, S67
 
-**Milestone**: M16, Prompted segmentation and standards-native annotations.
-**Branch**: `sprint/s66`
-**Opened**: 2026-12-23
-**Goal**: Result to DICOM SEG with model and prompt provenance.
+**Milestone**: M17, Multi-monitor, attestation and live sessions.
+**Branch**: `sprint/s67`
+**Opened**: 2026-12-24
+**Goal**: Display enumeration, placement and persistence, and render attestation.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-135 | E32.4 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | done |
+| F-136 | E33.1 | Window Management API: enumeration, placement, persistence | TS | 8w | pending |
+| F-151 | E36.2 | Render attestation: presentation state plus output hash | Rust | 8w | pending |
 
 ## What this sprint is
 
-Export the applied prompted segmentation from the Folder viewer's
-Segmentation workflow as DICOM SEG. Include the model identity and version,
-the prompt that produced the result, and the operator. Keep the inference
-and export workflow local to the browser.
+Use Compare to discover displays, place viewer windows and restore layouts.
+Record the presentation state and output hash for render attestation.
+If the viewer exposes attestation details, place them in Inspect.
 
 ## What is carried in
 
-S65 closed at tag `s65` with F-142 complete. No stories carried forward.
+S66 closed at tag `s66` with F-135 complete, closing milestone M16.
+No stories carried forward.
 
 ## Dependency order
 
-F-135 depends on F-142, which is complete.
+F-136 depends on F-102 and F-151 depends on F-015. Both dependencies
+are complete.
 
 ## The defect class this sprint is exposed to
 
-A valid SEG can contain the wrong mask or attach a previous prompt's
-provenance after the selected series, segmentation or prompt changes.
-Frame references must identify the source slices used by the exported mask.
+A saved window position can point to the wrong display after the display
+layout changes. An attestation can identify a previous frame if it reads
+the displayed output and presentation state from different renders.
 
 ## What done means
 
-From Segmentation, apply a prompted result and export a DICOM SEG with
-correct source references, mask and provenance. Exercise the viewer
-workflow with synthetic inputs, including a changed selection or prompt.
-Update the capability matrix with the observed browser behavior.
+Exercise display permission, enumeration, placement and layout restoration
+through Compare. The operator reports a second display in extended mode.
+Confirm that Chrome sees both displays before the visible cross-display
+checks. Verify that render attestation records the presentation state
+and output for the same rendered frame.
