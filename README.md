@@ -81,6 +81,8 @@ configured DICOMweb service.
 - Rust callers can use `ocelli_render::attestation::render_attested_stack`
   to render a settled monochrome stack frame and obtain its pre-display
   RGBA8 bytes, exact presentation snapshot and output digest.
+  The native Tier A comparison records the compiled stack pipeline ID and
+  nearest sampling alongside its offscreen output.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

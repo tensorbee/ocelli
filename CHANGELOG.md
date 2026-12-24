@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Native Tier A comparisons record the stack shader and pipeline identity,
+  attachment format and nearest sampling alongside pre-display output.
+
 - Inspect can report the current display's browser metadata and follow a
   viewer moved to another display. DICOM Part 14 stays unassessed.
 

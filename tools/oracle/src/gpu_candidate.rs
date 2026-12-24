@@ -4,11 +4,14 @@
 use ocelli_core::Stored;
 use ocelli_pixel::PhotometricInterpretation;
 use ocelli_render::{
-    BlendMode, ColourLut, FrameOutcome, GpuContext, Pass, PresetId, RenderGraph, ResolvedAdapter,
-    StackPass, StoredRoute, Tier, TierRequest, VoiParams, resolve_adapter,
+    BlendMode, ColourLut, FrameOutcome, GpuContext, Interpolation, Pass, PresetId, RenderGraph,
+    ResolvedAdapter, StackPass, StoredRoute, Tier, TierRequest, VoiParams, resolve_adapter,
 };
 use ocelli_viewport::presentation::Presentation;
 use ocelli_viewport::view::View;
+
+const STACK_TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const STACK_SAMPLING: Interpolation = Interpolation::Nearest;
 
 pub(crate) struct GpuStack {
     adapter: ResolvedAdapter,
@@ -27,8 +30,8 @@ impl GpuStack {
         if context.caps().tier != Tier::A {
             return Err("tier-a-unavailable");
         }
-        let graph = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm)
-            .map_err(|_| "gpu-graph-refused")?;
+        let graph =
+            RenderGraph::new(&mut context, 1, STACK_TARGET).map_err(|_| "gpu-graph-refused")?;
         let grey = ColourLut::preset(PresetId::Grey, PhotometricInterpretation::Monochrome2)
             .map_err(|_| "gpu-grey-refused")?;
         Ok(Self {
@@ -40,10 +43,17 @@ impl GpuStack {
     }
 
     pub fn execution(&self) -> serde_json::Value {
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipeline_sha256 = Some(self.graph.stack_pipeline_sha256());
+        #[cfg(target_arch = "wasm32")]
+        let pipeline_sha256: Option<&str> = None;
         serde_json::json!({
             "tier": "A", "entry": "native RenderGraph stack with Grey LUT",
             "resolution": format!("{:?}", self.adapter.resolution()),
             "wgpu": "30.0.1", "browser": false,
+            "pipelineSha256": pipeline_sha256,
+            "targetFormat": format!("{STACK_TARGET:?}"),
+            "sampling": format!("{STACK_SAMPLING:?}").to_ascii_lowercase(),
         })
     }
 
@@ -78,7 +88,7 @@ impl GpuStack {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: STACK_TARGET,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
@@ -99,6 +109,9 @@ impl GpuStack {
             )
             .map_err(|_| "gpu-upload-refused")?;
         let drawn = (|| {
+            self.graph
+                .set_stack_interpolation(&self.context, id, STACK_SAMPLING)
+                .map_err(|_| "gpu-sampling-refused")?;
             self.graph
                 .set_view(
                     &self.context,
@@ -202,7 +215,7 @@ fn readback(
     Ok(rgba)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use ocelli_pixel::{
@@ -244,10 +257,52 @@ mod tests {
             [16, 16],
             StoredRoute::PreApplied,
         )?;
+        let execution = gpu.execution();
+        let pipeline = execution
+            .get("pipelineSha256")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("candidate did not record its compiled stack pipeline")?;
+        assert_eq!(pipeline, gpu.graph.stack_pipeline_sha256());
+        assert_eq!(pipeline.len(), 64);
+        assert!(pipeline.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        println!("compiled stack pipeline {pipeline}");
+        assert_eq!(
+            execution
+                .get("sampling")
+                .and_then(serde_json::Value::as_str),
+            Some("nearest")
+        );
+        assert_eq!(
+            execution
+                .get("targetFormat")
+                .and_then(serde_json::Value::as_str),
+            Some("Rgba8Unorm")
+        );
         for (index, pixel) in actual.chunks_exact(4).enumerate() {
             let expected = if index < 128 { 0 } else { 128 };
             assert_eq!(pixel, &[expected, expected, expected, 255]);
         }
+        // At a 2x fit the pixel on either side of row 16 reads just one
+        // stored row. A linear policy would blend the same DICOM window
+        // outputs at this boundary into intermediate greys.
+        let mut zoomed = View::new();
+        zoomed.fit(32.0, 32.0, 16, 16);
+        let doubled = gpu.draw(
+            &zoomed,
+            &presentation,
+            &samples,
+            [16, 16],
+            [32, 32],
+            StoredRoute::PreApplied,
+        )?;
+        assert_eq!(
+            doubled.chunks_exact(4).nth(15 * 32),
+            Some([0, 0, 0, 255].as_slice())
+        );
+        assert_eq!(
+            doubled.chunks_exact(4).nth(16 * 32),
+            Some([128, 128, 128, 255].as_slice())
+        );
         assert_eq!(
             gpu.draw(
                 &View::new(),

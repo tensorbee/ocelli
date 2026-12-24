@@ -572,7 +572,7 @@ Real multi-monitor, a published divergence bound, and a CRDT over state that is 
 | F-136 | E33.1 | S67 | Window Management API: enumeration, placement, persistence | TS | 8w | F-102 | done |
 | F-137 | E33.2 | S68 | Multi-window session state sync across displays | TS | 7w | F-136 | done |
 | F-138 | E33.3 | S68 | Per-display calibration probe and DICOM Part 14 reporting | TS | 8w | F-136 | done |
-| F-150 | E36.1 | S69 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | F-037 | pending |
+| F-150 | E36.1 | S69 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | F-037 | done |
 | F-151 | E36.2 | S67 | Render attestation: presentation state plus output hash | Rust | 8w | F-015 | done |
 | F-152 | E36.3 | S70 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w | F-169 | pending |
 | F-153 | E36.4 | S71 | Divergence measurement and reporting | Rust | 6w | F-152 | pending |

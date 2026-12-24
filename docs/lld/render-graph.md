@@ -914,3 +914,25 @@ comparator uses the same hash function with its existing identifiers.
 The snapshot and output describe the pre-display raster. This Rust API
 runs on demand outside the ordinary frame loop. The later cross-target
 harness and measured divergence work can consume the record.
+
+## Stack pipeline audit
+
+F-150 records the native Tier A candidate's stack pipeline ID beside the
+adapter resolution, attachment format and sampling policy. The ID is a
+SHA-256 digest of the length-prefixed compiler descriptor and the exact
+stack WGSL source under the `ocelli-stack-fragment-v1` format. It uses the
+pinned wgpu descriptor vocabulary. The graph compiler shares the target
+state, layout entries and shader source with the audit. A native graph
+stores the ID at precompilation and refreshes it when it rebuilds the pipelines.
+The browser uses the same compile inputs without collecting this ID.
+Device handles and labels are excluded. Reading the audit adds no work
+to the frame loop.
+
+| Variance source | Pinned stack input or control | Evidence boundary |
+|-----------------|------------------------------|-------------------|
+| Shader and pipeline options | Workspace wgpu pin, assembled WGSL, entry points, options, layout and color target. Both GPU tiers request the same fragment source. | The digest identifies compile inputs. The driver owns its translation. |
+| LUT arithmetic | `ocelli-pixel` composes modality, VOI and presentation. The GPU uses the existing f32 shader parameters and stored-value route. D-13 fixes the lower fixture boundary. | The existing §18.3 CPU and shader fixtures cover the stated inputs. LUT uniforms and tables are presentation data. |
+| Stored samples and filtering | The GPU stack reads integer texels with `textureLoad`. The native candidate explicitly selects nearest. The CPU attestation also selects nearest. | The 2x native GPU readback distinguishes adjacent stored texels. Interactive linear interpolation is a separate presentation choice. |
+| Byte rounding | The CPU display table and the GPU `unorm8_store` apply their declared byte rounding before display. The graph's compile constant selects the unorm8 path from the target format. | The existing byte-tie fixtures distinguish this from rounding left to the attachment store. Float targets keep their intermediate representation. |
+| Display compositing and colour | The native candidate renders `Rgba8Unorm` into a caller-owned offscreen target and uses the existing F-015 output digest. The F-151 CPU path keeps its pre-display buffer and descriptor. | This audit makes no claim about a composited browser canvas, a monitor profile, palette or video input, or volume and segmentation output. |
+| Adapter and driver | The candidate records the adapter resolution alongside the compile ID and output evidence. | Same-host observations are bounded to the tested input and adapter. F-152 supplies the cross-target harness and F-153 the published divergence evidence. |
