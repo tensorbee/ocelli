@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127
-**Last updated:** 2026-12-20
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136
+**Last updated:** 2026-12-24
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -738,3 +738,23 @@ Volume assembly and measured shear stay in `docs/lld/volumes.md`. Scroll
 does not read them. `SyncScene` calls `HeldPlane::index_through_point` and
 does not assemble a volume. Volume brick prefetch in HLD section 30 is
 not the scroll module.
+
+## Viewer window placement
+
+F-136 uses the Window Management permission on a user click in Compare.
+The browser supplies display work areas and a current screen for each
+window. Images confirms that a new popup reached the chosen display
+before handing it the active local stack frame. The opener identifies
+the popup by its WindowProxy and discards the one-time handoff when the
+source changes or the confirmation expires. The child retains the existing
+File objects and opens them under its own native page token. Either
+window can leave while the other continues to read the folder.
+
+The saved browser-profile record has version 1, a sorted topology and
+one rectangle per saved display. It stores monitor descriptions and
+geometry. Restoring one window requires a click, permitted popup and a
+matching topology. The persisted rectangle uses CSS screen coordinates
+and the popup's inside dimensions. A user can save a position within
+the display selected for that window. Closing or reloading the source
+viewer leaves existing detached readers independent. F-137 brings
+continuous state updates across the separate window renderers.

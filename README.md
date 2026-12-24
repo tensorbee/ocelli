@@ -23,6 +23,9 @@ configured DICOMweb service.
   **View** from 25% to 100%. The CPU filters windowed grey values before zoom.
   Measurements and stored data stay unchanged. Clear segmentation overlays
   and applied presentation states first. DICOMweb stacks also require confirmed absence of stored padding.
+- Use **Compare → Displays** in Chrome to open the active local stack frame
+  on a second display. Save the window placements and restore them from
+  the same browser profile and viewer address.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. WebGPU reslices eligible planes at full source
   resolution. Other supported routes use the Rust CPU reslice. Choose

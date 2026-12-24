@@ -145,7 +145,7 @@
 
 
   <h2 id="viewer-controls">Find a viewer tool</h2>
-  <p>The Images ribbon has five tabs. <strong>Navigate</strong> holds Scroll, Pan, Zoom, Fit, One to one, Reset and Full screen. <strong>Playback</strong> holds Play, Pause, File timing and Custom FPS beside the speed control. File timing is the default and waits a multi-frame file's Frame Time or a video stream's interval only between frames of that file. When the step has none, File timing is shown disabled and Custom FPS applies. The chosen mode is not kept and returns to File timing on reload. The frame scrubber and counter stay below the image. Local 4D stacks with a validated time axis show <strong>Slice</strong> and <strong>Time</strong> with their own counters. Playback advances Time within the displayed Slice. Ordinary stacks retain one frame scrubber. <strong>Image</strong> holds windowing, inversion, rotation, flips, magnification and the shortcut to presets and the histogram. <strong>Compare</strong> holds layouts, MPR, viewport linking, reference lines, slice intersection, the overlay grid and the linked cursor. <strong>Inspect</strong> holds Headers, the pointer cross, pixel probes and Key Image.</p>
+  <p>The Images ribbon has five tabs. <strong>Navigate</strong> holds Scroll, Pan, Zoom, Fit, One to one, Reset and Full screen. <strong>Playback</strong> holds Play, Pause, File timing and Custom FPS beside the speed control. File timing is the default and waits a multi-frame file's Frame Time or a video stream's interval only between frames of that file. When the step has none, File timing is shown disabled and Custom FPS applies. The chosen mode is not kept and returns to File timing on reload. The frame scrubber and counter stay below the image. Local 4D stacks with a validated time axis show <strong>Slice</strong> and <strong>Time</strong> with their own counters. Playback advances Time within the displayed Slice. Ordinary stacks retain one frame scrubber. <strong>Image</strong> holds windowing, inversion, rotation, flips, magnification and the shortcut to presets and the histogram. <strong>Compare</strong> holds layouts, MPR, viewport linking, reference lines, slice intersection, the overlay grid, the linked cursor and Displays. <strong>Inspect</strong> holds Headers, the pointer cross, pixel probes and Key Image.</p>
   <p>The sidebar tabs are <strong>View</strong> for presets, the histogram and display visibility, <strong>Annotations</strong> for measurements, drawing, mark editing and documents, and <strong>Segmentation</strong> for overlay and editing controls available in the selected viewport. When a ribbon or sidebar tab has keyboard focus, use Left and Right to move between tabs, Home and End to go to the first or last tab, and Tab to move to its controls. DICOMweb opens in the left Series column alongside the local series list.</p>
 
   <h2 id="comparison">Feature comparison</h2>
@@ -1237,7 +1237,23 @@
         </ul>
       </details>
     </td><td class="delivery">S62: F-132<br>S63: F-133<br>S64: F-134<br>S66: F-135</td></tr>
-    <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Foundations only</td><td><span class="viewer-state none">Planned</span>Display placement, state sync and calibration reporting</td><td class="delivery">S67: F-136<br>S68: F-137, F-138</td></tr>
+    <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Display placement through Chrome</td><td><span class="viewer-state part">Partial</span>Compare opens local stack windows on connected displays and saves their placements for this browser profile. Live state synchronization and display probing are planned.
+      <details data-workflow-details>
+        <summary>Display placement</summary>
+        <ul>
+          <li data-workflow-leaf="display-window-placement" data-delivery="partial">
+            <strong data-workflow-name>Place and restore a local stack on a second display</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. In Compare, choose Displays and allow Chrome to detect your screens.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Display placement uses the browser's Window Management API.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Display placement uses the browser's Window Management API.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Display placement uses the browser's Window Management API.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Place and restore a local stack on a second display</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S67: F-136<br>S68: F-137, F-138</td></tr>
     <tr data-features="F-258 F-139 F-140 F-141 F-142" data-workflow="presentation-state-provenance"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read and write</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame or export the window, polarity and aspect from a fitted local grayscale frame. The Rust library supports coded SR measurements, per-group annotation provenance and bulk binary storage from 4,000 content nodes. Viewer annotation provenance remains planned.
       <details data-workflow-details>
         <summary>Presentation state route</summary>

@@ -705,5 +705,17 @@
     "prefixes": {
       "F262_WORKFLOW_CASE ": 1
     }
+  },
+  "displays/default": {
+    "bindings": {},
+    "normalizers": [
+      {
+        "export": "normalizeDisplays",
+        "module": "displays.mjs"
+      }
+    ],
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 1
+    }
   }
 }

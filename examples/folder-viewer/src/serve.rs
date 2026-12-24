@@ -1263,6 +1263,14 @@ fn library_reply_through(
             "library",
             "rendered capture is not built. Run npm run build -w @ocelli/folder-viewer in the repository",
         ),
+        "/lib/display-window.js" => (
+            Some(LibraryPayload::File(
+                root.join("examples/folder-viewer/dist/display-window.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "library",
+            "display placement is not built. Run npm run build -w @ocelli/folder-viewer",
+        ),
         "/lib/gpu-inference.js" => (
             Some(LibraryPayload::File(
                 root.join("examples/folder-viewer/dist/gpu-inference.js"),

@@ -10790,3 +10790,43 @@ unavailable. No change to native manual SEG.
 
 **User-facing documentation.** README, Use, More and changelog explain
 prompted SEG export and the fields to enter before placing a prompt.
+
+## F-136, viewer window placement and restoration, completed 2026-12-24
+
+**What was built.** Compare can request display permission, list connected
+displays, open the selected local stack frame in an independent viewer
+window and save positions and sizes for the browser profile. Restoring the
+layout requires the same topology and one click for each saved display.
+The opener hands the popup only its initial local source and frame.
+Closing either viewer leaves the other's file ownership intact.
+
+**HLD sections implemented.** Section 33 display enumeration, placement and
+persistence.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-folder-viewer`.
+
+**Tests added.** Browser checks for denied and unsupported permission,
+actual secondary placement, browser popup refusal, persisted geometry,
+changed topology, unreadable saved layout, navigation away from Images,
+a child-only source refusal and distinct settled synthetic frames.
+
+**Fixture provenance.** Existing synthetic study, no patient data. The
+ellipses for slices 0 and 1 put air and 40 HU respectively at source
+column 105, row 48. PS3.3 C.11.2.1.2 LINEAR with the fixture's centre 40
+and width 400 maps those samples to 0 and 128.
+
+**Verification.** Headless Chromium 151 with virtual displays and Chrome 159 with two extended physical displays. Both runs
+confirmed placement and restoration. The four independent passes challenged
+selected-frame publication, restored geometry and window ownership. A
+controlled change to use default bounds during Restore failed the
+placement regression.
+
+**Tier coverage.** Browser Window Management is independent of rendering
+tier. The browser probes use the synthetic CPU-rendered stack.
+
+**LLD updated.** Viewport window placement, handoff and layout ownership.
+
+**User-facing documentation.** README, Use, More and changelog describe
+the Compare display controls and browser-profile layout restoration.
