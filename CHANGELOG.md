@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Link local grayscale stack windows from Compare to share the frame,
+  effective scalar window and polarity across connected displays.
+
 - Rust callers can render a settled monochrome stack frame with an
   attestation containing its source, exact presentation state, engine
   version, pipeline identity and pre-display output digest.

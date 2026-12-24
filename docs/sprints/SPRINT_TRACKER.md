@@ -348,3 +348,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-135 | Result to DICOM SEG with model and prompt provenance | S66 | 6w | not measured | 2026-12-24 |
 | F-136 | Window Management API: enumeration, placement, persistence | S67 | 8w | not measured | 2026-12-24 |
 | F-151 | Render attestation: presentation state plus output hash | S67 | 8w | not measured | 2026-12-24 |
+| F-137 | Multi-window session state sync across displays | S68 | 7w | not measured | 2026-12-24 |

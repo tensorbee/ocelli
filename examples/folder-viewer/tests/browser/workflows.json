@@ -3879,6 +3879,79 @@
           "providerScope": "display-management"
         }
       ]
+    },
+    {
+      "workflow": "display-window-session",
+      "moreRow": "display-calibration",
+      "features": [
+        "F-137"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "local"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Window linking uses browser session messages."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Window linking uses browser session messages."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Window linking uses browser session messages."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Synchronize local grayscale stack windows",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#display-link",
+      "cases": [
+        {
+          "invocation": "displays/default",
+          "case": "local-linked-display-session",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/displays.mjs",
+          "providerScope": "display-management"
+        }
+      ]
+    },
+    {
+      "workflow": "display-screen-report",
+      "moreRow": "display-calibration",
+      "features": [
+        "F-138"
+      ],
+      "delivery": "planned",
+      "reason": "The per-display probe is planned for S68.",
+      "owner": "S68",
+      "tiers": {
+        "A": {
+          "state": "unmeasured",
+          "reason": "The per-display probe is planned for S68."
+        },
+        "B": {
+          "state": "unmeasured",
+          "reason": "The per-display probe is planned for S68."
+        },
+        "C": {
+          "state": "unmeasured",
+          "reason": "The per-display probe is planned for S68."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Report the display hosting a viewer window",
+        "reason": "No paired result is qualified for this route."
+      }
     }
   ],
   "referenceProfiles": []

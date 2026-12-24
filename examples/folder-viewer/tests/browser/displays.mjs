@@ -20,6 +20,9 @@ export const displayCase = {
   providerScope: "display-management",
   script: "examples/folder-viewer/tests/browser/displays.mjs",
 };
+export const displayLinkCase = {
+  ...displayCase, workflow: "display-window-session", case: "local-linked-display-session", control: "#display-link",
+};
 const PHOTO = '.cell[data-cell="0"] canvas.view';
 
 async function setPermission(cdp, origin, setting) {
@@ -45,8 +48,8 @@ async function status(page, text) {
   }
 }
 
-async function frame(page, index) {
-  await page.waitForFunction(({ index, selector }) => {
+async function frame(page, index, inverse = false, body = 128) {
+  await page.waitForFunction(({ index, selector, inverse, body }) => {
     const canvas = document.querySelector(selector);
     const scrub = document.getElementById("scrub");
     if (scrub.disabled || Number(scrub.value) !== index || !canvas || canvas.width < 2 || canvas.height < 2) return false;
@@ -57,9 +60,10 @@ async function frame(page, index) {
     const x = Math.floor(canvas.width * 105.5 / 128);
     const y = Math.floor(canvas.height * 48.5 / 96);
     const pixel = surface?.getImageData(x, y, 1, 1).data;
-    const expected = index === 0 ? 0 : 128;
+    const normal = index === 0 ? 0 : body;
+    const expected = inverse ? 255 - normal : normal;
     return pixel?.[3] === 255 && pixel[0] === expected && pixel[1] === expected && pixel[2] === expected;
-  }, { index, selector: PHOTO });
+  }, { index, selector: PHOTO, inverse, body });
 }
 
 async function shiftWindow(context, child, delta) {
@@ -91,6 +95,160 @@ async function popup(page, button, target, index) {
   assert.deepEqual(childScreen, { left: target.left, top: target.top }, "child occupies the requested display");
   await status(page, "Viewer window placed on");
   return { child, childScreen };
+}
+
+async function linkedDisplay(page, target, url, physical) {
+  const action = await observeImagesControl(page, url, page, displayLinkCase.control);
+  await page.context().addInitScript(() => {
+    const put = CanvasRenderingContext2D.prototype.putImageData;
+    CanvasRenderingContext2D.prototype.putImageData = function (bitmap, x, y) {
+      if (window.ocelliFirstFrame === undefined && this.canvas.matches('.cell[data-cell="0"] canvas.view')) {
+        const col = Math.floor(bitmap.width * 105.5 / 128);
+        const row = Math.floor(bitmap.height * 48.5 / 96);
+        window.ocelliFirstFrame = bitmap.data[(row * bitmap.width + col) * 4];
+      }
+      return put.call(this, bitmap, x, y);
+    };
+    const screenDetails = window.getScreenDetails?.bind(window);
+    if (screenDetails) {
+      window.getScreenDetails = () => {
+        if (!window.opener?.ocelliHoldPlacement) return screenDetails();
+        return new Promise((resolve) => {
+          window.ocelliResumePlacement = () => resolve(screenDetails());
+        });
+      };
+    }
+  });
+  const link = page.getByRole("checkbox", { name: "Link viewer windows", exact: true });
+  await link.check({ timeout: 4000 });
+  const { child } = await popup(page, "Open viewer window", target, 1);
+  await page.locator("#scrub").fill("0");
+  await frame(child, 0);
+  const forward = Number(await child.locator("#scrub").inputValue());
+  await child.locator("#scrub").fill("1");
+  await frame(page, 1);
+  const reverse = Number(await page.locator("#scrub").inputValue());
+  if (physical) {
+    await child.keyboard.press("2");
+  } else {
+    let reached, release;
+    const held = new Promise((resolve) => { reached = resolve; });
+    const resume = new Promise((resolve) => { release = resolve; });
+    const delay = async (route) => {
+      const width = route.request().headers()["x-ocelli-window-width"];
+      if (width && width !== "400") {
+        reached(true);
+        await resume;
+      }
+      await route.continue();
+    };
+    await page.route("**/preview", delay);
+    try {
+      await child.keyboard.press("2");
+      await frame(child, 1, false, 236);
+      const deadline = setTimeout(() => reached(false), 5000);
+      try {
+        assert.equal(await held, true, "the incoming preview is pending during layout change");
+      } finally {
+        clearTimeout(deadline);
+      }
+      await page.locator("#layout").click();
+      await page.getByRole("menuitem", { name: "2 by 1" }).click();
+      await frame(page, 1);
+      await page.locator("#layout").click();
+      await page.getByRole("menuitem", { name: "1 by 1" }).click();
+      await page.locator("#ribbon-tab-compare").click();
+      if (await page.locator("#display-panel").isHidden()) await page.locator("#display-controls").click();
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+  }
+  await frame(child, 1, false, 236);
+  await frame(page, 1, false, 236);
+  await child.keyboard.press("1");
+  await frame(page, 1);
+  if (!physical) {
+    let observed;
+    const refused = new Promise((resolve) => { observed = resolve; });
+    const reject = async (route) => {
+      if (route.request().headers()["x-ocelli-invert"] === "1") {
+        await route.abort("failed");
+        observed();
+      } else await route.continue();
+    };
+    await child.route("**/preview", reject);
+    await page.locator("#ribbon-tab-image").click();
+    await page.locator("#invert").click();
+    await frame(page, 1, true);
+    const refusedPreview = setTimeout(() => observed(false), 5000);
+    assert.notEqual(await refused, false, "receiver asked for the linked preview");
+    clearTimeout(refusedPreview);
+    await child.locator("#scrub").fill("0");
+    await frame(child, 0);
+    await child.unroute("**/preview", reject);
+    await child.locator("#scrub").fill("1");
+    await frame(child, 1);
+    await page.locator("#ribbon-tab-compare").click();
+    if (await page.locator("#display-panel").isHidden()) await page.locator("#display-controls").click();
+  }
+  await child.locator("#ribbon-tab-image").click();
+  await child.locator("#invert").click();
+  await frame(child, 1, true);
+  await frame(page, 1, true);
+  await child.close();
+  const [reopened] = await Promise.all([
+    page.waitForEvent("popup"),
+    page.getByRole("button", { name: "Open viewer window", exact: true }).click(),
+  ]);
+  await frame(reopened, 1, true);
+  assert.equal(await reopened.evaluate(() => window.ocelliFirstFrame), 127, "the first stack pixels use the linked seed");
+  const reopenedFrame = Number(await reopened.locator("#scrub").inputValue());
+  await reopened.locator("#ribbon-tab-image").click();
+  await reopened.locator("#invert").click();
+  await frame(page, 1);
+  await reopened.locator("#source-synthetic").click();
+  await frame(reopened, 0);
+  await page.locator("#scrub").fill("0");
+  await frame(page, 0);
+  await page.locator("#scrub").fill("1");
+  await frame(page, 1);
+  await frame(reopened, 0);
+  const replacedFrame = Number(await reopened.locator("#scrub").inputValue());
+  await reopened.close();
+  const { child: detached } = await popup(page, "Open viewer window", target, 1);
+  await detached.keyboard.press("Shift+g");
+  await detached.locator('.cell[data-cell="0"] .tiles').waitFor({ state: "visible" });
+  await detached.keyboard.press("Shift+g");
+  await frame(detached, 1);
+  await detached.locator("#scrub").fill("0");
+  await frame(detached, 0);
+  await detached.locator("#ribbon-tab-compare").click();
+  await detached.getByRole("button", { name: "Displays", exact: true }).click();
+  assert.equal(await detached.getByRole("checkbox", { name: "Link viewer windows" }).isChecked(), false,
+    "an unsupported cell retires its linked binding");
+  await frame(page, 1);
+  await detached.close();
+  if (!physical) {
+    await page.evaluate(() => { window.ocelliHoldPlacement = true; });
+    const [delayed] = await Promise.all([
+      page.waitForEvent("popup"),
+      page.getByRole("button", { name: "Open viewer window", exact: true }).click(),
+    ]);
+    await delayed.waitForFunction(() => typeof window.ocelliResumePlacement === "function");
+    await page.keyboard.press("Shift+g");
+    await page.locator('.cell[data-cell="0"] .tiles').waitFor({ state: "visible" });
+    await delayed.evaluate(() => window.ocelliResumePlacement());
+    await delayed.waitForFunction(() =>
+      document.getElementById("status").textContent === "The opener could not confirm placement of this viewer window.");
+    assert.equal(await delayed.locator("#scrub").isDisabled(), true, "an unsupported opener cannot join the popup");
+    await delayed.close();
+    await page.evaluate(() => { window.ocelliHoldPlacement = false; });
+    await page.keyboard.press("Shift+g");
+    await frame(page, 1);
+  }
+  await link.uncheck();
+  return { action, witness: { forward, reverse, reopenedFrame, replacedFrame, inverted: true, windowChanged: true } };
 }
 
 async function run() {
@@ -159,6 +317,11 @@ async function run() {
     const action = await observeImagesControl(page, server.url, page, displayCase.control);
     const { child, childScreen: opened } = await popup(page, "Open viewer window", target, 1);
     const openedFrame = Number(await child.locator("#scrub").inputValue());
+    await child.locator("#scrub").fill("0");
+    await frame(child, 0);
+    await frame(page, 1);
+    await child.locator("#scrub").fill("1");
+    await frame(child, 1);
     if (!physical) await shiftWindow(context, child, 24);
     const savedBounds = await windowBounds(child);
     await page.getByRole("button", { name: "Save display layout", exact: true }).click();
@@ -182,6 +345,7 @@ async function run() {
     }
     await child.close();
     await frame(page, 1);
+    const linked = await linkedDisplay(page, target, server.url, physical);
     if (!physical) {
       const failedFrame = Buffer.from(await (await fetch(new URL("/synthetic/1", server.url))).arrayBuffer());
       const rejectSelected = async (route) => {
@@ -242,23 +406,30 @@ async function run() {
       await unsupported.close();
       if (runId) {
         const source = await readFile(binary);
+        const identity = { runId, servedAssetsSha256, binarySha256: createHash("sha256").update(source).digest("hex") };
         console.log(receiptPrefix + JSON.stringify({
-          runId, action, servedAssetsSha256, binarySha256: createHash("sha256").update(source).digest("hex"),
+          ...identity, workflow: displayCase.workflow, action,
           witness: {
             screens: screenInfos.length, target: { left: target.left, top: target.top },
             opened, restoredAt, openedFrame, restoredFrame, survivingFrame, savedBounds, restoredBounds, refusedStaleLayout: true,
           },
         }));
+        console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayLinkCase.workflow, ...linked }));
       }
     }
     console.log(`F-136 ${physical ? "physical displays" : "virtual displays"}: permission, enumeration, opening, placement and restoration passed in Chromium ${browser.version()}.`);
+    console.log(`F-137 linked window frame, window and polarity checks passed in Chromium ${browser.version()}.`);
   } finally {
     await browser?.close();
     stopByPid(server.pid);
   }
 }
 
-export function verifyDisplayWitness(witness) {
+export function verifyDisplayWitness(witness, workflow = displayCase.workflow) {
+  if (workflow === displayLinkCase.workflow) {
+    assert.deepEqual(witness, { forward: 0, reverse: 1, reopenedFrame: 1, replacedFrame: 0, inverted: true, windowChanged: true });
+    return;
+  }
   assert(Number.isSafeInteger(witness?.screens) && witness.screens >= 2);
   assert(Number.isSafeInteger(witness.target?.left) && Number.isSafeInteger(witness.target?.top));
   assert.deepEqual(witness.opened, witness.target);
@@ -277,16 +448,22 @@ export function normalizeDisplays(stdout, { before, after, status: exit, signal 
   assert.equal(before.invocation, displayCase.invocation);
   assert.equal(before.script, displayCase.script);
   const packets = stdout.split(/\r?\n/u).filter((line) => line.startsWith(receiptPrefix));
-  assert.equal(packets.length, 1);
-  const { action, witness, ...identity } = JSON.parse(packets[0].slice(receiptPrefix.length));
-  assert.deepEqual(identity, { runId: before.runId, binarySha256: before.binarySha256,
-    servedAssetsSha256: before.servedAssetsSha256 });
-  assert.deepEqual(action, { selector: displayCase.control, visible: true, enabled: true });
-  verifyDisplayWitness(witness);
-  const receipt = { workflow: displayCase.workflow, case: displayCase.case, control: displayCase.control,
-    invocation: displayCase.invocation, source: displayCase.source, providerScope: displayCase.providerScope, tree: before.tree, artifactDigest: before.artifactDigest, exit, outcome: "observed",
-    visible: true, enabled: true, settled: true, forced: false, routeWitness: witness };
-  return { binding: { ...before }, viewerEvidence: [receipt], scopedObservations: [] };
+  const definitions = [displayCase, displayLinkCase];
+  assert.equal(packets.length, definitions.length);
+  const viewerEvidence = packets.map((packet, index) => {
+    const { workflow, action, witness, ...identity } = JSON.parse(packet.slice(receiptPrefix.length));
+    const definition = definitions[index];
+    assert.equal(workflow, definition.workflow);
+    assert.deepEqual(identity, { runId: before.runId, binarySha256: before.binarySha256,
+      servedAssetsSha256: before.servedAssetsSha256 });
+    assert.deepEqual(action, { selector: definition.control, visible: true, enabled: true });
+    verifyDisplayWitness(witness, workflow);
+    return { workflow, case: definition.case, control: definition.control,
+      invocation: definition.invocation, source: definition.source, providerScope: definition.providerScope,
+      tree: before.tree, artifactDigest: before.artifactDigest, exit, outcome: "observed",
+      visible: true, enabled: true, settled: true, forced: false, routeWitness: witness };
+  });
+  return { binding: { ...before }, viewerEvidence, scopedObservations: [] };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await run();

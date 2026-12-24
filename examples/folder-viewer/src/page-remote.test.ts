@@ -265,6 +265,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     visibilityState: "visible"
   };
   const context = createContext({ syncAxisControls: () => false,
+    displayBinding: null,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
     promptArm: null, promptGesture: null, promptFlight: null, promptPreview: { hidden: true },
     segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), retireSegFile: vi.fn(),

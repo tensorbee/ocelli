@@ -1,3 +1,6 @@
+import type { DisplaySessionTicket } from "./display-session.js";
+export { connectDisplaySession } from "./display-session.js";
+
 type ManagedScreen = Screen & EventTarget & {
   readonly label: string;
   readonly isPrimary: boolean;
@@ -14,6 +17,7 @@ type Details = EventTarget & {
 type Source = {
   readonly files: readonly File[];
   readonly mode: string;
+  readonly session?: DisplaySessionTicket;
   readonly selected: { readonly file: File; readonly frame: number };
 };
 type Bounds = { left: number; top: number; width: number; height: number };
@@ -22,6 +26,7 @@ type Layout = { version: 1; screens: string[]; windows: Placement[] };
 type Pending = {
   source: Source | null;
   current: () => boolean;
+  connect?: () => DisplaySessionTicket | false;
   screen: string;
   requiredBounds: Bounds | null;
   timer: number;
@@ -110,7 +115,7 @@ function readLayout(): Layout | null | false {
 
 export function manageDisplays(
   panel: HTMLElement,
-  readSource: () => { source: Source | null; current: () => boolean } | string,
+  readSource: () => { source: Source | null; current: () => boolean; connect?: () => DisplaySessionTicket | false } | string,
 ): void {
   const select = panel.querySelector<HTMLSelectElement>("#display-choice");
   const detect = panel.querySelector<HTMLButtonElement>("#display-detect");
@@ -238,10 +243,15 @@ export function manageDisplays(
         note("The source changed before the viewer window opened. Open it again.");
         return false;
       }
+      const session = launch.connect?.();
+      if (session === false) {
+        note("The linked stack changed before the viewer window opened. Open it again.");
+        return false;
+      }
       windows.set(key, child);
       syncButtons();
       note("Viewer window placed on " + label(screen) + ".");
-      return launch.source;
+      return session && launch.source ? { ...launch.source, session } : launch.source;
     },
   };
 

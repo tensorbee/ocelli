@@ -1164,7 +1164,7 @@ fn the_page_applies_the_stored_default_once_per_series_load() -> Result<(), Stri
     let load = function_body(&page, "loadSeries")?;
     for needle in [
         "vp.presetNotOffered = false;",
-        "const trialToken = storedDefaultTrial(vp, next);",
+        "const trialToken = linked ? null : storedDefaultTrial(vp, next);",
         "vp.paintHold = trialToken == null ? null : vp.loadToken;",
         "chooseWindow(vp, { preset: trialToken }, { propagate: false })",
     ] {
@@ -10901,8 +10901,11 @@ fn the_page_draws_a_series_at_its_automatic_window() -> Result<(), String> {
     if wait > fetch {
         return Err("the main view draws before the series window".to_owned());
     }
-    if !block_from(page, "async function showIndex(")?.contains(
-        "const hit = videoImage(image) || seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));",
+    let show_index = block_from(page, "async function showIndex(")?;
+    if !show_index.contains(
+        "const key = videoImage(image) || seriesWindowWanted(vp, image) ? null : cacheKey(image, vp);",
+    ) || !show_index.contains(
+        "const hit = !key ? null : linked?.key === key ? linked.grey : takeGrey(key);",
     ) {
         return Err("a cached grey is drawn before the series window".to_owned());
     }

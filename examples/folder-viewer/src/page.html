@@ -1297,6 +1297,7 @@
       <button type="button" id="display-open" disabled>Open viewer window</button>
       <button type="button" id="display-save" disabled>Save display layout</button>
       <button type="button" id="display-restore" disabled>Restore viewer window</button>
+      <label><input id="display-link" type="checkbox"> Link viewer windows</label>
       <p id="display-status" role="status"></p>
     </div>
   </div>
@@ -2254,6 +2255,7 @@ let openFiles = new WeakSet();
 // can list, so the restore keeps this list beside it. Nothing but the
 // persisted pageshow reads it, so it is no second liveness fact.
 let restoredSource = null;
+let displayBinding = null;
 const posting = new Map();
 const canvasBuffers = new WeakMap();
 const thumbBitmaps = new Map();
@@ -3905,6 +3907,7 @@ async function remoteDisplay(target, role = null) {
   const attempt = { vp, role: heldOwner?.role || role, studyUid, epoch, loadToken,
     owner: heldOwner, retry: Boolean(heldOwner), cancel: remoteDeferred() };
   remoteDisplayTarget = attempt;
+  if (displayBinding?.vp === vp) closeDisplaySession();
   remoteDisplayBusy = true;
   remoteSyncActions();
   try {
@@ -5525,6 +5528,7 @@ function showRemoteFrame(vp, owner = remoteOwnerAt(vp)) {
     fitView(vp, { remoteActivation: true, propagate: false });
   }
   vp.remoteDisplayed = true;
+  if (displayBinding?.vp === vp) closeDisplaySession();
   syncVolumeBar(vp);
   // F-283 D1. The ownership change is a link-state change: the cell stops
   // being a local source, so the next request must drop it and name the
@@ -7218,6 +7222,7 @@ function markSource() {
 }
 
 async function openSynthetic() {
+  closeDisplaySession();
   remoteRelease();
   const ticket = ++currentGeneration;
   sourceMode = "synthetic";
@@ -7272,7 +7277,8 @@ function numeric(text) {
   return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
 }
 
-async function readFolder(fileList, displaySelection) {
+async function readFolder(fileList, displaySelection, linked) {
+  closeDisplaySession();
   const generation = ++currentGeneration;
   segEditSessions.clear();
   segEditUnavailable.clear();
@@ -7434,8 +7440,15 @@ async function readFolder(fileList, displaySelection) {
   for (let index = 1; index < seriesList.length; index += 1) {
     if (seriesList[index].images.length > seriesList[best].images.length) best = index;
   }
-  startViewports(seriesList[displaySeries < 0 ? best : displaySeries].key);
+  const key = seriesList[displaySeries < 0 ? best : displaySeries].key;
+  const vp = viewports[0];
+  if (linked && !displayStack(vp, seriesByKey.get(key).images[positions.get(key)])) {
+    status.textContent = "The linked frame does not support a scalar window.";
+    return;
+  }
+  const drawing = startViewports(key, linked ? { state: linked.state, index: positions.get(key) } : null);
   loadThumbs();
+  if (linked && await drawing && generation === currentGeneration && opened === openIds) linked.join(vp);
   if (documents.length) await readDocuments(documents.map((row) => row.file), generation, status.textContent);
   // Whether this open drew its series and is still the current one, so a
   // caller writes its follow-up only for its own open. Every earlier return
@@ -8525,7 +8538,7 @@ function validPixelAspectRatio(pair) {
 // The viewport's fit, window and preset start again, as a click on the open
 // series row did before viewports. Only a drop keeps the view of a viewport
 // that already shows the series, which `onCellDrop` decides.
-function loadSeries(vp, key) {
+function loadSeries(vp, key, linked) {
   if (remoteOwns(vp)) {
     remoteState("Show local before opening a local series.");
     remoteSyncViewportChrome(vp);
@@ -8533,14 +8546,14 @@ function loadSeries(vp, key) {
   }
   const series = seriesByKey.get(key);
   if (!vp || !series) return;
-  if (vp.previewReconstructionRetry && vp.seriesKey === key && previewReconstructionRetryCurrent(vp)) {
+  if (!linked && vp.previewReconstructionRetry && vp.seriesKey === key && previewReconstructionRetryCurrent(vp)) {
     if (vp.tileMode) return paintTiles(vp);
     return pumpMain(vp);
   }
   // The shown image, resolved once through the wrap `showIndex` applies, so
   // the stored-default trial is judged on the image the viewport will show.
   const count = series.images.length;
-  const remembered = positions.get(key);
+  const remembered = linked?.index ?? positions.get(key);
   const shownAt = count ? ((Number.isInteger(remembered) ? remembered : 0) % count + count) % count : 0;
   const next = series.images[shownAt] || series.images[0];
   const studyUid = next?.info?.studyUid;
@@ -8584,6 +8597,7 @@ function loadSeries(vp, key) {
   // F-280, round 3. A new series has no retained kind until a drawable
   // destination is shown, declared beside the four-field clear it rides in.
   vp.lastDrawableColour = null;
+  if (linked) installDisplayPresentation(vp, linked.state);
   if (vp.cell === activeCell) {
     windowNotice = "";
     syncWindowList();
@@ -8593,12 +8607,12 @@ function loadSeries(vp, key) {
   // single evaluation here is the apply's eligibility, and a trial sets the
   // first-paint hold under this load's token before the index is shown.
   vp.presetNotOffered = false;
-  const trialToken = storedDefaultTrial(vp, next);
+  const trialToken = linked ? null : storedDefaultTrial(vp, next);
   vp.paintHold = trialToken == null ? null : vp.loadToken;
   syncStage(vp);
   syncSeriesRows();
   if (!vp.paintedImage) clearLine(vp);
-  const drawing = showIndex(vp, shownAt, replaceRaySource);
+  const drawing = showIndex(vp, shownAt, replaceRaySource, linked);
   if (trialToken != null) {
     const loadToken = vp.loadToken;
     // Every outcome releases the hold, and a release whose load was
@@ -8616,6 +8630,7 @@ function loadSeries(vp, key) {
   // until the new image's grey commits, because the drawn gate is closed
   // until then.
   if (vp.cell === activeCell) scheduleHistogram();
+  return drawing;
 }
 
 // Whether this load will try the stored default preset, and the not-offered
@@ -8716,6 +8731,7 @@ function setTileMode(vp, on, silent) {
     leavePointerFor(vp);
   }
   vp.tileMode = next;
+  if (next && displayBinding?.vp === vp) closeDisplaySession();
   syncFilter(vp);
   if (!next) {
     vp.tileToken += 1;
@@ -9178,6 +9194,7 @@ async function showLocalWaveform(vp, image) {
   const request = { image, load: vp.loadToken, index: vp.viewIndex, epoch: vp.signalEpoch,
     abort: new AbortController(), cancel: remoteDeferred(), fileId: null };
   vp.signalRequest = request;
+  if (displayBinding?.vp === vp) closeDisplaySession();
   const current = () => vp.signalRequest === request && vp.signalEpoch === request.epoch
     && vp.loadToken === request.load && vp.viewIndex === request.index && currentImage(vp) === image
     && !remoteOwns(vp) && openFiles.has(image.file) && !changedFiles.has(image.file)
@@ -9299,7 +9316,7 @@ function drawSignal(vp, owner) {
   }
 }
 
-async function showIndex(vp, next, replaceRaySource = false) {
+async function showIndex(vp, next, replaceRaySource = false, linked) {
   if (vp?.mprMode === "solid" || (vp?.mprMode === "ray" && !replaceRaySource)) return;
   // A remote frame owns this cell: no local navigation runs until
   // remoteRelease clears the field, and the release itself clears it before
@@ -9409,6 +9426,7 @@ async function showIndex(vp, next, replaceRaySource = false) {
   vp.viewIndex = wrapped;
   if (!localFrameAxis(vp, series)) positions.set(series.key, vp.viewIndex);
   const image = series.images[vp.viewIndex];
+  if (displayBinding?.vp === vp && !displayStack(vp, image)) closeDisplaySession();
   if (active) histogramSelect({image, note: histogramRegionNote(vp, image)});
   // F-280, round 3. The retained kind is the last drawable destination's,
   // so an unreadable slice preserves the window and the invert, and a
@@ -9495,13 +9513,14 @@ async function showIndex(vp, next, replaceRaySource = false) {
   // schedules when its trial's ending repaints it.
   // A series that is still to get its window is drawn only once it has it,
   // so no grey of this image's own window is taken from the cache first.
-  const hit = videoImage(image) || seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));
+  const key = videoImage(image) || seriesWindowWanted(vp, image) ? null : cacheKey(image, vp);
+  const hit = !key ? null : linked?.key === key ? linked.grey : takeGrey(key);
   if (hit) {
     // A held viewport waits for its trial, and the release repaints from
     // this cached grey. The key is read again at the synchronous adopt, so
     // it is the key the hit was taken under (review pass 6, D1).
     if (!paintHeld(vp)) {
-      const adopted = applyGrey(vp, hit, image, cacheKey(image, vp));
+      const adopted = applyGrey(vp, hit, image, key);
       schedulePrefetch(vp);
       return adopted;
     }
@@ -10099,6 +10118,7 @@ function adoptGrey(vp, grey, image, key) {
     syncKey();
     showSentence();
   }
+  publishDisplayPresentation(vp, image, key);
   return true;
 }
 
@@ -12261,11 +12281,12 @@ function resetViewports() {
 
 // The first series goes to cell 0 and every other visible cell takes the
 // next series in list order that no visible cell shows.
-function startViewports(key) {
+function startViewports(key, linked) {
   renderSeries();
-  loadSeries(viewports[0], key);
+  const drawing = loadSeries(viewports[0], key, linked);
   fillCells();
   syncControls();
+  return drawing;
 }
 
 function fillCells() {
@@ -17427,6 +17448,7 @@ async function loadSelectedDocuments(files) {
     const previous = vp.presentationState;
     vp.dom.cell.append(next.root);
     vp.presentationState = next;
+    if (displayBinding?.vp === vp) closeDisplaySession();
     syncFilter(vp);
     cancelSegGesture();
     hideSegCursor(vp);
@@ -20003,6 +20025,7 @@ function setLayout(columns, rows, mprSource, forReading = false) {
     if (!shown && (remoteOwnerAt(vp) || remotePendingAt(vp))) remoteReleaseCell(vp);
     if (vp.dom.cell.hidden !== !shown) vp.dom.cell.hidden = !shown;
     if (shown) continue;
+    if (displayBinding?.vp === vp) closeDisplaySession();
     volumeFusionSourceLeaving(vp);
     if (vp.pendingCapture) retireCapture(vp);
     releaseVideoCell(vp);
@@ -23071,6 +23094,7 @@ function volumeEnterCell(vp, mode, remoteSource) {
   }
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
+  if (displayBinding?.vp === vp) closeDisplaySession();
   syncFilter(vp);
   if (vp.cell === activeCell) {
     syncAxisControls(null, null);
@@ -25164,9 +25188,120 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
   }
 });
 
-// F-136. The popup gets one source snapshot, then owns its own native
-// page token. Navigation and file cleanup in either window stay local.
-function displaySource() {
+// The room holds presentation deltas, while each page owns its files and draws.
+function closeDisplaySession() {
+  if (!displayBinding) return;
+  displayBinding.apply?.abort();
+  displayBinding.session.close();
+  displayBinding = null;
+  document.getElementById("display-link").checked = false;
+}
+
+function displayStack(vp, image) {
+  return Boolean(vp && cellShown(vp) && image?.info.monochrome && drawable(image.info) && !image.video && !remoteOwns(vp) &&
+    !remotePendingAt(vp) && !mprCell(vp) && !vp.tileMode && !vp.signalDisplayed &&
+    !vp.signalRequest && !vp.presentationState && !windowInfo(image).voiLuts.length);
+}
+
+function displayPresentation(binding, image, paintedKey) {
+  const { vp, files } = binding;
+  if (!displayStack(vp, image) || !vp.shownWindow ||
+      !vp.shownWindow.center || !vp.shownWindow.width) return null;
+  const file = files.indexOf(image.file);
+  if (file < 0) return null;
+  return {
+    file, frame: image.frame,
+    center: Number(vp.shownWindow.center), width: Number(vp.shownWindow.width),
+    fn: vp.shownWindow.fn, invert: paintedKey.split("\0")[3] === "1",
+  };
+}
+
+function displayWindowFields(state) {
+  return {
+    invert: state.invert,
+    overrideWindow: { center: state.center, width: state.width, fn: state.fn, from: "linked" },
+    draftWindow: null, activePreset: null, windowIndex: 0,
+  };
+}
+
+function installDisplayPresentation(vp, state) {
+  Object.assign(vp, displayWindowFields(state));
+  vp.windowChoice = (vp.windowChoice || 0) + 1;
+  if (vp.cell === activeCell) document.getElementById("invert").classList.toggle("active", vp.invert);
+}
+
+async function applyDisplayPresentation(binding, state) {
+  if (displayBinding !== binding || binding.generation !== currentGeneration) return;
+  const { vp, files } = binding;
+  const source = currentImage(vp);
+  if (!displayStack(vp, source)) {
+    closeDisplaySession();
+    return;
+  }
+  const file = files[state.file];
+  if (!file) return;
+  const series = seriesList.find((row) => row.images.some((image) => image.file === file && image.frame === state.frame));
+  if (!series) return;
+  const index = series.images.findIndex((image) => image.file === file && image.frame === state.frame);
+  const image = series.images[index];
+  if (!displayStack(vp, image)) return;
+  binding.apply?.abort();
+  const run = new AbortController();
+  binding.apply = run;
+  const localLoad = vp.loadToken;
+  const localChoice = vp.windowChoice;
+  const replacesSeries = vp.seriesKey !== series.key;
+  const trial = () => ({
+    ...vp, ...displayWindowFields(state), seriesKey: series.key, viewIndex: index,
+    ...(replacesSeries ? {
+      loadToken: vp.loadToken + 1, displayFilter: 0, interpolation: 0, interpTrial: null, zoomMode: "fit",
+    } : {}),
+  });
+  const current = () => !run.signal.aborted && displayBinding === binding && binding.generation === currentGeneration &&
+    binding.session.ticket().revision.presentation === state &&
+    vp.loadToken === localLoad && vp.windowChoice === localChoice && currentImage(vp) === source &&
+    displayStack(vp, source);
+  try {
+    while (current()) {
+      const view = trial();
+      const key = cacheKey(image, view);
+      const grey = await fetchGrey(image, view, { purpose: "trial", owner: vp, signal: run.signal, current });
+      if (!current()) return;
+      // A resize can change the preview's dimensions without changing the
+      // reader's presentation. Prepare at the new extent before committing.
+      if (cacheKey(image, trial()) !== key) continue;
+      const linked = { state, index, key, grey };
+      if (replacesSeries) loadSeries(vp, series.key, linked);
+      else {
+        installDisplayPresentation(vp, state);
+        showIndex(vp, index, false, linked);
+      }
+      return;
+    }
+  } catch {
+    // A failed linked preview leaves the cell's accepted presentation intact.
+  } finally {
+    if (binding.apply === run) binding.apply = null;
+  }
+}
+
+function publishDisplayPresentation(vp, image, key) {
+  const binding = displayBinding;
+  if (!binding || binding.vp !== vp || binding.generation !== currentGeneration) return;
+  const presentation = displayPresentation(binding, image, key);
+  if (presentation) binding.session.publish(presentation);
+}
+
+function bindDisplaySession(module, vp, files, initial) {
+  closeDisplaySession();
+  const binding = { vp, files, generation: currentGeneration, session: null, apply: null };
+  binding.session = module.connectDisplaySession(initial, (state) => applyDisplayPresentation(binding, state));
+  displayBinding = binding;
+  document.getElementById("display-link").checked = true;
+  return binding.session;
+}
+
+function displaySource(module) {
   const vp = activeViewport();
   const image = vp?.paintedImage;
   const generation = currentGeneration;
@@ -25176,17 +25311,33 @@ function displaySource() {
     return "Choose a local stack image before opening a viewer window.";
   }
   if (image && restoredSource?.files.includes(image.file)) {
-    return { current, source: {
-      mode: restoredSource.mode, files: restoredSource.files, selected: { file: image.file, frame: image.frame },
+    const files = restoredSource.files;
+    const source = { mode: restoredSource.mode, files, selected: { file: image.file, frame: image.frame } };
+    if (!displayLink?.checked) return { current, source };
+    if (!window.BroadcastChannel) return "Viewer window linking is unavailable in this browser.";
+    const seed = displayPresentation({ vp, files }, image, vp.paintedKey);
+    if (!seed || !displayStack(vp, currentImage(vp))) return "Choose a grayscale stack with a scalar window before linking viewer windows.";
+    return { current, source, connect: () => {
+      if (!displayLink.checked || !displayStack(vp, currentImage(vp))) return false;
+      const live = displayPresentation({ vp, files }, vp.paintedImage, vp.paintedKey);
+      if (!live) return false;
+      const session = displayBinding?.vp === vp && displayBinding.generation === generation
+        ? displayBinding.session : bindDisplaySession(module, vp, files, live);
+      return session.ticket();
     } };
   }
-  return seriesList.length || restoredSource?.files.length
+  return seriesList.length || restoredSource?.files.length || displayLink?.checked
     ? "Wait for a local stack image to display before opening a viewer window."
     : { current, source: null };
 }
 
 const displayControls = document.getElementById("display-controls");
 const displayPanel = document.getElementById("display-panel");
+const displayLink = document.getElementById("display-link");
+displayLink?.addEventListener("change", () => {
+  if (!displayLink.checked) closeDisplaySession();
+});
+window.addEventListener("pagehide", closeDisplaySession);
 let displayModule;
 displayControls?.addEventListener("click", async () => {
   displayPanel.hidden = !displayPanel.hidden;
@@ -25194,7 +25345,7 @@ displayControls?.addEventListener("click", async () => {
   if (displayPanel.hidden) return;
   try {
     displayModule ??= import("/lib/display-window.js").then((module) => {
-      module.manageDisplays(displayPanel, displaySource);
+      module.manageDisplays(displayPanel, () => displaySource(module));
     }).catch((error) => {
       displayModule = undefined;
       throw error;
@@ -25206,7 +25357,8 @@ displayControls?.addEventListener("click", async () => {
 });
 if (window.location?.hash === "#display-window") {
   const generation = currentGeneration;
-  import("/lib/display-window.js").then((module) => module.takeDisplaySource()).then(async (source) => {
+  import("/lib/display-window.js").then(async (module) => {
+    const source = await module.takeDisplaySource();
     if (generation !== currentGeneration) return;
     if (source === false) {
       status.textContent = "The opener could not confirm placement of this viewer window.";
@@ -25215,7 +25367,17 @@ if (window.location?.hash === "#display-window") {
     if (!source) return;
     sourceMode = source.mode;
     markSource();
-    if (await readFolder(source.files, source.selected) && source.mode === "synthetic") labelSynthetic();
+    const state = source.session?.revision.presentation;
+    const selection = state ? { file: source.files[state.file], frame: state.frame } : source.selected;
+    const linked = state && window.BroadcastChannel ? {
+      state, join: (vp) => {
+        const files = restoredSource.files;
+        const accepted = displayPresentation({ vp, files }, vp.paintedImage, vp.paintedKey);
+        if (accepted) bindDisplaySession(module, vp, files, source.session).publish(accepted);
+      },
+    } : null;
+    if (!await readFolder(source.files, selection, linked)) return;
+    if (source.mode === "synthetic") labelSynthetic();
   }).catch(() => {
     if (generation === currentGeneration) status.textContent = "The viewer window could not start from its opener.";
   });

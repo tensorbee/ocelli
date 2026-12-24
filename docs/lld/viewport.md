@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137
 **Last updated:** 2026-12-24
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -755,6 +755,12 @@ one rectangle per saved display. It stores monitor descriptions and
 geometry. Restoring one window requires a click, permitted popup and a
 matching topology. The persisted rectangle uses CSS screen coordinates
 and the popup's inside dimensions. A user can save a position within
-the display selected for that window. Closing or reloading the source
-viewer leaves existing detached readers independent. F-137 brings
-continuous state updates across the separate window renderers.
+the display selected for that window. Closing or reloading a viewer leaves each detached reader's file ownership
+intact. When Link viewer windows is enabled, F-137 joins admitted local
+grayscale stack viewports to an ephemeral same-origin channel. The F-136
+handoff passes an opaque room name and the latest presentation revision.
+Each window resolves the file ordinal against the shared list it opened.
+Deltas order by logical clock and actor, and a paint equal to the current
+revision is not broadcast. Replacing the source or leaving a page closes
+its port. A fresh popup from a surviving reader takes the live revision.
+Each viewport owns its normal rendering and camera.

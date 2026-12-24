@@ -10872,3 +10872,44 @@ comparison and a measured divergence bound are later milestone stories.
 **LLD updated.** Render graph and on-demand attestation record.
 
 **User-facing documentation.** README and changelog describe the Rust API.
+
+## F-137, linked local viewer windows, completed 2026-12-24
+
+**What was built.** Compare can link the accepted frame, effective scalar
+window and polarity for local grayscale stacks across admitted viewer
+windows. Each window has its own camera and native source ownership.
+Replacing the source, choosing an unsupported cell owner, hiding the
+cell or leaving the page closes that window's binding.
+
+**HLD sections implemented.** Section 33 linked window presentation, using
+the delta ordering and lifecycle boundary in section 37. F-154 through
+F-157 own the general presentation CRDT, annotations, presence and
+remote session transport.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-folder-viewer`.
+
+**Tests added.** Protocol proof for ordering, tie breaks, invalid messages
+and unchanged repaint suppression. Browser proof for bidirectional pixels,
+scalar window, polarity, seeded first pixels, failed incoming preview,
+layout while a peer preview is pending, reopen, retired tiled reader,
+source replacement and unlinked navigation.
+
+**Fixture provenance.** The existing synthetic stack distinguishes air
+and 40 HU on adjacent slices. PS3.3 C.11.2.1.2 defines the LINEAR
+transformation used by the normal window. No patient data.
+
+**Verification.** Pinned Chromium 151 with virtual displays and installed
+Chrome 159 with two physical displays. The visible runs use a disposable
+browser profile and GPU-disabled window tests. WebKit 26.5 confirmed
+the unsupported display path and ordinary stack navigation. The
+repository's CPU canvas browser worker check passed.
+
+**Tier coverage.** Browser messaging and native CPU preview. No tier A, B
+or C renderer changes or additional Wasm boundary.
+
+**LLD updated.** Viewport session ownership, handoff and deltas.
+
+**User-facing documentation.** README, Use, More and changelog describe
+linking local grayscale viewer windows.

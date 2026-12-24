@@ -59,6 +59,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture", "startPromptGesture"])];
   if (names.includes("volumeFlush")) names = [...new Set([...names, "volumeFlushRayCost"])];
   const context = createContext({
+    displayBinding: null,
     promptArm: null, promptGesture: null, promptFlight: null, promptExportFlight: null,
     promptPreview: { hidden: true }, promptNotice: { textContent: "" },
     noteInput: { hidden: true }, modal: { hidden: true }, drag: null, move: null, draft: null,
