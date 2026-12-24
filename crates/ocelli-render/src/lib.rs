@@ -69,6 +69,7 @@
 
 #![doc(test(attr(forbid(unsafe_code))))]
 
+pub mod attestation;
 pub mod brick_upload;
 pub mod caps;
 pub mod clip;

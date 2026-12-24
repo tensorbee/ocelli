@@ -70,7 +70,7 @@ GATES=(
   "errors|no|error codes agree across Rust, TypeScript and the registry (HLD 23)"
   "panic|no|the wasm panic record survives the trap and needs no export (HLD 23)"
   "bench|no|the benchmark harness's registry, refusals and pins (E1.6, HLD 26)"
-  "viewer-browser|YES|the complete folder viewer gate in headless Chromium (F-262, D-04): aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, documents.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, priors.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, mpr.mjs, cursor.mjs, slab.mjs, segmentation.mjs acquired, Tier C MPR and editing, fusion.mjs, volume-ray.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246, F-252, F-253, F-254, F-255, F-251, F-264, F-257, F-258)"
+  "viewer-browser|YES|the complete folder viewer gate in headless Chromium (F-262, D-04): aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, documents.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, priors.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, displays.mjs, mpr.mjs, cursor.mjs, slab.mjs, segmentation.mjs acquired, Tier C MPR and editing, fusion.mjs, volume-ray.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246, F-252, F-253, F-254, F-255, F-251, F-264, F-257, F-258)"
   "provenance|no|source-provenance policy, read-blocked projects (HLD C.2.1)"
   "licences|no|one allowlist over Rust, npm and Python manifests"
   "licences-wheels|no|installed Python wheels and the libraries they bundle"
@@ -364,6 +364,7 @@ viewer_browser_capture() {
   F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-lifecycle.mjs &&
   node examples/folder-viewer/tests/browser/metadata.mjs &&
   node examples/folder-viewer/tests/browser/compare.mjs &&
+  OCELLI_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/displays.mjs &&
   node examples/folder-viewer/tests/browser/launcher.mjs &&
   if [ "${OCELLI_F262_PROFILE:-portable}" = equipped-native ]; then
     OCELLI_VIEWER_BINARY="$viewer_browser_binary" OCELLI_VIDEO_MANIFEST="$ROOT/corpus/manifest.tsv" \

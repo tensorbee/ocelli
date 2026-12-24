@@ -10790,3 +10790,85 @@ unavailable. No change to native manual SEG.
 
 **User-facing documentation.** README, Use, More and changelog explain
 prompted SEG export and the fields to enter before placing a prompt.
+
+## F-136, viewer window placement and restoration, completed 2026-12-24
+
+**What was built.** Compare can request display permission, list connected
+displays, open the selected local stack frame in an independent viewer
+window and save positions and sizes for the browser profile. Restoring the
+layout requires the same topology and one click for each saved display.
+The opener hands the popup only its initial local source and frame.
+Closing either viewer leaves the other's file ownership intact.
+
+**HLD sections implemented.** Section 33 display enumeration, placement and
+persistence.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-folder-viewer`.
+
+**Tests added.** Browser checks for denied and unsupported permission,
+actual secondary placement, browser popup refusal, persisted geometry,
+changed topology, unreadable saved layout, navigation away from Images,
+a child-only source refusal and distinct settled synthetic frames.
+
+**Fixture provenance.** Existing synthetic study, no patient data. The
+ellipses for slices 0 and 1 put air and 40 HU respectively at source
+column 105, row 48. PS3.3 C.11.2.1.2 LINEAR with the fixture's centre 40
+and width 400 maps those samples to 0 and 128.
+
+**Verification.** Headless Chromium 151 with virtual displays and Chrome 159 with two extended physical displays. Both runs
+confirmed placement and restoration. The four independent passes challenged
+selected-frame publication, restored geometry and window ownership. A
+controlled change to use default bounds during Restore failed the
+placement regression.
+
+**Tier coverage.** Browser Window Management is independent of rendering
+tier. The browser probes use the synthetic CPU-rendered stack.
+
+**LLD updated.** Viewport window placement, handoff and layout ownership.
+
+**User-facing documentation.** README, Use, More and changelog describe
+the Compare display controls and browser-profile layout restoration.
+
+## F-151, render attestation, completed 2026-12-24
+
+**What was built.** The Rust stack attestation API produces a settled CPU
+monochrome frame and its version 1 record in the same call. It returns
+pre-display RGBA8 and records the exact UTF-8 viewport snapshot, source
+series and instance UIDs, frame index, extent, device pixel ratio, compiled
+engine version, pipeline descriptor hash and output digest. The existing
+oracle shares the output hash computation with its original identifiers.
+
+**HLD sections implemented.** Section 36 presentation state and pre-display
+output attestation.
+
+**Deviations.** Existing D-07 and D-26, new D-43 for the shared SHA-256
+provider in the render crate.
+
+**Crates / packages modified.** `ocelli-render` and `ocelli-oracle`.
+
+**Tests added.** Literal frame bytes and digest across a source change and
+changed camera and presentation, serialized snapshot replay, output identity
+by instance, device density, and invalid source, video, extent and conflicting polarity
+refusals.
+
+**Fixture provenance.** Synthetic stored samples. PS3.3 C.11.2.1.2 LINEAR
+with centre 128 and width 256 maps the integer samples to their input
+values. The horizontal flip reverses the pair and inversion maps each
+display value to 255 minus its value. Expected framed digests were derived
+independently with Python hashlib.
+
+**Verification.** Native attestation and unchanged F-015 digest fixtures,
+a wasm32 compile of the provider, and the reviewed feature profile. An
+isolated Linear sampling mutation failed the 2x-density pixel check. A
+second mutation bypassed the polarity check and failed the conflicting
+source fixture.
+
+**Tier coverage.** The explicit Tier C pipeline renders the attested
+frame. The Rust API adds no viewer integration. Cross-target output
+comparison and a measured divergence bound are later milestone stories.
+
+**LLD updated.** Render graph and on-demand attestation record.
+
+**User-facing documentation.** README and changelog describe the Rust API.

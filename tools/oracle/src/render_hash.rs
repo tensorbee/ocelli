@@ -11,19 +11,17 @@
 //! inside that framing. The run hash sorts by kind and identifier, then frames
 //! each view's algorithm digest. Report ordering and elapsed time never enter.
 
+pub use ocelli_render::attestation::RGBA8_HASH_ALGORITHM as ALGORITHM;
+use ocelli_render::attestation::rgba8_view_sha256;
 use sha2::{Digest, Sha256};
 
 use crate::frame::Frame;
 use crate::sidecar::ViewKind;
 
-/// The public version token written beside every hash.
-pub const ALGORITHM: &str = "sha256-rgba8-v1";
 /// The public version token whose NUL-terminated form domains the run hash.
 pub const RUN_ALGORITHM: &str = "sha256-rgba8-run-v1";
 
-const VIEW_DOMAIN: &[u8] = b"sha256-rgba8-v1\0";
 const RUN_DOMAIN: &[u8] = b"sha256-rgba8-run-v1\0";
-const FORMAT: &[u8] = b"RGBA8";
 
 /// One view's stable render identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,18 +44,15 @@ fn finish(hasher: Sha256) -> String {
 /// Hash one already validated, tightly packed RGBA8 frame.
 #[must_use]
 pub fn render_hash(kind: ViewKind, id: &str, frame: &Frame) -> RenderHash {
-    let mut hasher = Sha256::new();
-    hasher.update(VIEW_DOMAIN);
-    frame_field(&mut hasher, kind.label().as_bytes());
-    frame_field(&mut hasher, id.as_bytes());
-    frame_field(&mut hasher, &frame.width().to_le_bytes());
-    frame_field(&mut hasher, &frame.height().to_le_bytes());
-    frame_field(&mut hasher, FORMAT);
-    frame_field(&mut hasher, frame.bytes());
     RenderHash {
         kind,
         id: id.to_owned(),
-        sha256: finish(hasher),
+        sha256: rgba8_view_sha256(
+            kind.label(),
+            id,
+            [frame.width(), frame.height()],
+            frame.bytes(),
+        ),
     }
 }
 

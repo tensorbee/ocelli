@@ -510,6 +510,22 @@
       "leaves": [
         "prompted-volume-segmentation"
       ]
+    },
+    {
+      "fid": "F-136",
+      "sprint": "S67",
+      "kind": "workflow",
+      "leaves": [
+        "display-window-placement"
+      ]
+    },
+    {
+      "fid": "F-151",
+      "sprint": "S67",
+      "kind": "foundation",
+      "reason": "Rust render attestation",
+      "authority": "S67 scope review",
+      "locator": "docs/sprints/BACKLOG.md"
     }
   ]
 }

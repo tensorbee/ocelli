@@ -1017,6 +1017,18 @@
     font: 13px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   }
   td:last-child { white-space: pre-wrap; word-break: break-word; }
+  #ribbon-panel-compare { flex-wrap: wrap; }
+  #display-panel {
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 0;
+  }
+  #display-panel[hidden] { display: none; }
+  #display-choice { max-width: min(340px, 100%); }
+  #display-status { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
   #layout-picker {
     position: fixed;
     z-index: 8;
@@ -1277,6 +1289,16 @@
     <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
     <button type="button" class="icon" id="toggle-overlaygrid" aria-label="Overlay grid" aria-pressed="false"><svg class="i"><use href="#i-overlaygrid"/></svg><span class="sr">Overlay grid</span></button>
     <button type="button" class="icon" id="toggle-cursor" aria-label="Linked cursor" aria-pressed="false"><svg class="i"><use href="#i-cursor"/></svg><span class="sr">Linked cursor</span></button>
+    <button type="button" id="display-controls" aria-expanded="false" aria-controls="display-panel">Displays</button>
+    <div id="display-panel" hidden>
+      <button type="button" id="display-detect" disabled>Detect displays</button>
+      <label for="display-choice">Display</label>
+      <select id="display-choice" disabled></select>
+      <button type="button" id="display-open" disabled>Open viewer window</button>
+      <button type="button" id="display-save" disabled>Save display layout</button>
+      <button type="button" id="display-restore" disabled>Restore viewer window</button>
+      <p id="display-status" role="status"></p>
+    </div>
   </div>
   <div role="tabpanel" id="ribbon-panel-inspect" aria-labelledby="ribbon-tab-inspect" class="ribbon-panel" hidden>
     <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
@@ -7250,7 +7272,7 @@ function numeric(text) {
   return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
 }
 
-async function readFolder(fileList) {
+async function readFolder(fileList, displaySelection) {
   const generation = ++currentGeneration;
   segEditSessions.clear();
   segEditUnavailable.clear();
@@ -7383,6 +7405,21 @@ async function readFolder(fileList) {
   const largeText = oversized
     ? " " + oversized + (oversized === 1 ? " file is" : " files are") + " larger than this viewer will open."
     : "";
+  let displaySeries = -1;
+  if (displaySelection) {
+    displaySeries = seriesList.findIndex((series) => {
+      const index = series.images.findIndex((image) =>
+        image.file === displaySelection.file && image.frame === displaySelection.frame);
+      if (index < 0) return false;
+      positions.set(series.key, index);
+      return true;
+    });
+    if (displaySeries < 0) {
+      status.textContent = "The selected local frame could not be opened in this viewer window.";
+      renderSeries();
+      return;
+    }
+  }
   if (!seriesList.length) {
     status.textContent = withBuildNote("No DICOM series in that folder." + skipText + failText + largeText);
     renderSeries();
@@ -7397,7 +7434,7 @@ async function readFolder(fileList) {
   for (let index = 1; index < seriesList.length; index += 1) {
     if (seriesList[index].images.length > seriesList[best].images.length) best = index;
   }
-  startViewports(seriesList[best].key);
+  startViewports(seriesList[displaySeries < 0 ? best : displaySeries].key);
   loadThumbs();
   if (documents.length) await readDocuments(documents.map((row) => row.file), generation, status.textContent);
   // Whether this open drew its series and is still the current one, so a
@@ -25126,6 +25163,63 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
     if (vp.seriesKey === key) volumeSetMode(vp, modes[cell]);
   }
 });
+
+// F-136. The popup gets one source snapshot, then owns its own native
+// page token. Navigation and file cleanup in either window stay local.
+function displaySource() {
+  const vp = activeViewport();
+  const image = vp?.paintedImage;
+  const generation = currentGeneration;
+  const current = () => generation === currentGeneration;
+  if (vp && (remoteOwns(vp) || remotePendingAt(vp) || mprCell(vp) || vp.tileMode ||
+             vp.signalDisplayed || vp.signalRequest || image?.video)) {
+    return "Choose a local stack image before opening a viewer window.";
+  }
+  if (image && restoredSource?.files.includes(image.file)) {
+    return { current, source: {
+      mode: restoredSource.mode, files: restoredSource.files, selected: { file: image.file, frame: image.frame },
+    } };
+  }
+  return seriesList.length || restoredSource?.files.length
+    ? "Wait for a local stack image to display before opening a viewer window."
+    : { current, source: null };
+}
+
+const displayControls = document.getElementById("display-controls");
+const displayPanel = document.getElementById("display-panel");
+let displayModule;
+displayControls?.addEventListener("click", async () => {
+  displayPanel.hidden = !displayPanel.hidden;
+  displayControls.setAttribute("aria-expanded", String(!displayPanel.hidden));
+  if (displayPanel.hidden) return;
+  try {
+    displayModule ??= import("/lib/display-window.js").then((module) => {
+      module.manageDisplays(displayPanel, displaySource);
+    }).catch((error) => {
+      displayModule = undefined;
+      throw error;
+    });
+    await displayModule;
+  } catch {
+    document.getElementById("display-status").textContent = "Display controls could not load.";
+  }
+});
+if (window.location?.hash === "#display-window") {
+  const generation = currentGeneration;
+  import("/lib/display-window.js").then((module) => module.takeDisplaySource()).then(async (source) => {
+    if (generation !== currentGeneration) return;
+    if (source === false) {
+      status.textContent = "The opener could not confirm placement of this viewer window.";
+      return;
+    }
+    if (!source) return;
+    sourceMode = source.mode;
+    markSource();
+    if (await readFolder(source.files, source.selected) && source.mode === "synthetic") labelSynthetic();
+  }).catch(() => {
+    if (generation === currentGeneration) status.textContent = "The viewer window could not start from its opener.";
+  });
+}
 </script>
 </body>
 </html>

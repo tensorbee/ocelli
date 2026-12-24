@@ -23,6 +23,9 @@ configured DICOMweb service.
   **View** from 25% to 100%. The CPU filters windowed grey values before zoom.
   Measurements and stored data stay unchanged. Clear segmentation overlays
   and applied presentation states first. DICOMweb stacks also require confirmed absence of stored padding.
+- Use **Compare → Displays** in Chrome to open the active local stack frame
+  on a second display. Save the window placements and restore them from
+  the same browser profile and viewer address.
 - Explore supported local and DICOMweb series in orthographic or oblique
   multiplanar views. WebGPU reslices eligible planes at full source
   resolution. Other supported routes use the Rust CPU reslice. Choose
@@ -72,6 +75,9 @@ configured DICOMweb service.
   Enter model name, version and operator before placing a prompt to export
   the applied mask as DICOM SEG with provenance. You supply the model
   weights. Tier B and Tier C report prompting unavailable.
+- Rust callers can use `ocelli_render::attestation::render_attested_stack`
+  to render a settled monochrome stack frame and obtain its pre-display
+  RGBA8 bytes, exact presentation snapshot and output digest.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

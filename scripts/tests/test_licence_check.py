@@ -845,14 +845,10 @@ class Binaries(unittest.TestCase):
         records, members = L._rust_shipped()
         third = [package for ident, package in records.items()
                  if ident not in members]
-        # Measured on this tree with the tool's own walk: 159. The render
-        # half is a cargo tree walk at the shipped render build's own
-        # feature set and target, the way the decode half already walks, so
-        # a dev-dependency's feature unification in cargo metadata's resolve
-        # cannot add a crate that is not built. The previous literal 161
-        # counted zlib-rs 0.6.7 and termcolor 1.4.1, which the metadata
-        # walk's unified resolve named but no shipped graph compiles.
-        self.assertEqual(len(third), 159)
+        # The render and decode walks use their shipped target and feature
+        # sets. F-151 brings SHA-256 and six supporting crates into this
+        # normal dependency closure, increasing the count from 159 to 166.
+        self.assertEqual(len(third), 166)
         blob = L.generate_third_party_licenses()
         text = blob.decode("utf-8")
         names = []
@@ -867,6 +863,10 @@ class Binaries(unittest.TestCase):
             (str(package["name"]), str(package["version"]))
             for package in third)
         self.assertEqual(got, expected)
+        self.assertTrue({
+            "block-buffer", "cpufeatures", "crypto-common", "digest",
+            "generic-array", "sha2", "typenum",
+        }.issubset(names))
         self.assertNotIn("proptest", names)
         self.assertNotIn("Tensorbee", text)
         # cargo metadata lists every workspace member. The closure record map

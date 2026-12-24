@@ -82,6 +82,11 @@ wgpu = { workspace = true, default-features = false, features = ["std", "parking
 # than restated. `ocelli-compute` already takes it the same way for
 # `ComputeError`.
 thiserror = { workspace = true }
+# F-151. Attestation records the exact presentation snapshot and stable
+# pre-display output identity.
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 # F-041. HLD section 18 says to implement the LUT chain once in `ocelli-pixel`
 # and "let the shader read the parameters", so the renderer has to be able to
 # see them. `VoiParams::from_chain` reads a resolved `LutChain` and computes

@@ -2,6 +2,7 @@
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { displayCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
 import { isChecksCase, isChecksWitness } from "./checks-case-receipts.mjs";
 import { isDocumentsCase, isDocumentsWitness } from "./documents-case-receipts.mjs";
@@ -115,7 +116,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -406,6 +407,13 @@ function validate({
         isDocumentsCase(key, item.invocation, item.case, item.source)), key,
         "document evidence belongs to its named local SR/KOS action");
     }
+    const displayPlacement = key === displayCase.workflow;
+    if (displayPlacement) {
+      requireFact(row.control === displayCase.control && row.cases.length === 1 &&
+        Object.entries(displayCase).every(([field, value]) =>
+          ["workflow", "control"].includes(field) || row.cases[0][field] === value),
+      key, "display placement needs its named local browser case");
+    }
     const preferencesOnly = row.cases.some(item => item.providerScope === "preferences-ui");
     if (preferencesOnly) {
       requireFact(row.control === preferencesControl && row.cases.every(item => item.providerScope === "preferences-ui" &&
@@ -633,7 +641,7 @@ function validate({
           item.script === nativeVideoScript && item.providerScope === nativeVideoScope && !Object.hasOwn(item, "provider")),
       key, "expected both approved equipped native Folder Scrubber cases");
     }
-    const scopedCase = nativeVideo || mpeg2Scrubber || betweenLifecycle || hierarchyOnly || queryOnly || checksOnly || documentsOnly || preferencesOnly ||
+    const scopedCase = displayPlacement || nativeVideo || mpeg2Scrubber || betweenLifecycle || hierarchyOnly || queryOnly || checksOnly || documentsOnly || preferencesOnly ||
       waveformOnly || headerCompareOnly || stackCanvas || linkedGeometry || histogramOnly || headersReadOnly || annotationHistory || etdrs || dragProbe;
     const selected = new Map();
     const pending = new Set();
@@ -792,6 +800,12 @@ function validate({
         } else {
           requireFact(isDocumentsWitness(receipt.routeWitness), key, "missing exact SR/KOS actions, source or fresh reopen");
         }
+      } else if (displayPlacement) {
+        requireFact(route && action && receipt.providerScope === displayCase.providerScope &&
+          receipt.forced === false && !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider"),
+        key, "display placement needs observed browser placement and restoration");
+        try { verifyDisplayWitness(receipt.routeWitness); }
+        catch (error) { throw new Error(`${key}: invalid display placement witness`, { cause: error }); }
       } else if (preferencesOnly) {
         requireFact(route && action && receipt.providerScope === "preferences-ui" && receipt.forced === false &&
           !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider") &&
@@ -952,6 +966,8 @@ function validate({
         `Checks workflow needs tier ${tier} to be not applicable`);
       requireFact(!documentsOnly || disposition.state === "not-applicable", key,
         `SR/KOS interchange needs tier ${tier} to be not applicable`);
+      requireFact(!displayPlacement || disposition.state === "not-applicable", key,
+        `display placement needs tier ${tier} to be not applicable`);
       requireFact(!preferencesOnly || disposition.state === "not-applicable", key,
         `Preferences workflow needs tier ${tier} to be not applicable`);
       requireFact(!nativeVideo || unresolvedTiers.has(disposition.state), key,

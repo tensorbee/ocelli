@@ -43,6 +43,7 @@ export default defineConfig({
         "viewer-select": "src/viewer-select.tsx",
         "rendered-capture": "src/rendered-capture.ts",
         "gpu-inference": "src/gpu-inference.ts",
+        "display-window": "src/display-window.ts",
       },
       preserveEntrySignatures: "strict",
       // F-330 retired the dcmjs provider. The rendered capture imports the

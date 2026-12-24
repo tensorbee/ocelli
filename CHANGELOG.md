@@ -8,6 +8,14 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Rust callers can render a settled monochrome stack frame with an
+  attestation containing its source, exact presentation state, engine
+  version, pipeline identity and pre-display output digest.
+
+- Compare can open a local stack in a viewer window on another display
+  in Chrome. Save window positions and sizes and restore them from the
+  same browser profile when the display setup matches.
+
 - The Folder viewer can download the applied prompted mask as DICOM SEG
   with source references, model details, prompt coordinates and operator
   provenance. Enter the export details before placing a prompt.
