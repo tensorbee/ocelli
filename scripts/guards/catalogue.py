@@ -4236,7 +4236,10 @@ def _mark_allocated_backlog_done(box: Sandbox, fids: list[str]) -> None:
     found: set[str] = set()
     new_lines: list[str] = []
     for line in text.splitlines():
-        matched = next((fid for fid in fids if line.startswith(f"| {fid} |")), None)
+        # Imported-defect notes also start with F-IDs and have three columns.
+        matched = next((fid for fid in fids
+                        if line.count("|") == 9 and line.startswith(f"| {fid} |")),
+                       None)
         if matched is None:
             new_lines.append(line)
             continue
@@ -4478,6 +4481,20 @@ def _close_carried(box: Sandbox, *, recorded: bool) -> None:
         box.stage_all()
         box.git("commit", "-q", "-m", "probe recorded carry")
         candidates = [fid]
+    if not recorded and not candidates and section is not None:
+        # A fully carried sprint already has a reason for every allocation.
+        fid = allocated_fids[0]
+        body, removed = re.subn(
+            rf"^- \*\*{re.escape(fid)}\*\*\s+\S[^\n]*\n?",
+            "", section.group(1), flags=re.M,
+        )
+        if removed:
+            start, end = section.span(1)
+            box.write("docs/sprints/CURRENT_SPRINT.md",
+                      current_sprint[:start] + body + current_sprint[end:])
+            box.stage_all()
+            box.git("commit", "-q", "-m", "probe removed carry reason")
+            candidates = [fid]
     if not candidates:
         kind = "recorded" if recorded else "unrecorded"
         raise AssertionError(f"sprint has no {kind} carry-forward candidate")
@@ -4542,7 +4559,7 @@ def _close_pending_backlog(box: Sandbox) -> None:
     flipped = False
     lines: list[str] = []
     for line in text.splitlines():
-        if not flipped and line.startswith(f"| {fid} |"):
+        if not flipped and line.count("|") == 9 and line.startswith(f"| {fid} |"):
             parts = line.split("|")
             if parts[-2].strip() != "done":
                 raise AssertionError(

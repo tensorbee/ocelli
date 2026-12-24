@@ -1,38 +1,44 @@
-# Current sprint, S69
+# Current sprint, S70
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s69`
+**Branch**: `sprint/s70`
 **Opened**: 2026-12-24
-**Goal**: Audit sources of variance in the rendering pipeline and pin the inputs that can be controlled.
+**Goal**: Build a reproducibility harness for browser, desktop and server rendering.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-150 | E36.1 | Deterministic pipeline audit: pin every source of variance | Rust | 10w | done |
+| F-152 | E36.3 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w | carried |
 
 ## What this sprint is
 
-Audit shader compilation, LUT rounding, texture filtering, driver behaviour
-and the point at which render output is hashed. Record how each can affect
-an attestation under HLD section 36.
+Use the same source frame and presentation to exercise the production
+render targets. Record the applied state, engine and pipeline identities,
+and pre-display output for each target.
 
 ## What is carried in
 
-S68 closed locally at tag `s68` with F-137 and F-138 complete.
+S69 closed locally at tag `s69` with F-150 complete.
 No stories carried forward.
 
 ## Dependency order
 
-F-150 depends on F-037, which is complete.
+F-152 needs the F-169 headless wgpu server render target and the native
+desktop render route scheduled with F-186. Both are pending. F-153,
+originally allocated to S71, follows F-152.
+
+## Carried forward from S70
+
+- **F-152** The operator approved deferral until production server and desktop render routes are available. Schedule F-153 after F-152 is delivered.
 
 ## The defect class this sprint is exposed to
 
-An implicit rounding or filtering rule can produce different pixels for the
-same presentation. Hashing the composited canvas can also make the result
-depend on the display's colour profile.
+A harness can compare a stale frame or a browser canvas after display
+compositing. It can also misattribute a native fallback to the server
+target when there is no server render result.
 
 ## What done means
 
-Identify the rendering inputs that determine pipeline identity and verify
-the controls for sources of variance that can be pinned. Record driver
-behaviour as measured evidence within the scope of the audit. The
-cross-target harness and divergence reporting follow in S70 and S71.
+Exercise the declared production targets on the same inputs. Verify that
+each result identifies its actual target and applied presentation, and
+capture the pre-display output for the comparison. A missing target stays
+visible as an unmet acquisition requirement.
