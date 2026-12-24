@@ -93,6 +93,8 @@ use web_sys::OffscreenCanvas;
 pub(crate) mod inference;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod lod;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod prompt_sources;
 #[cfg(target_arch = "wasm32")]
 mod ray;
 mod ray_appearance;
@@ -869,6 +871,8 @@ struct Residency {
     seg_sources: Option<Vec<segmentation::SourcePlane>>,
     /// Bounded export references from the very slices placed in this residency.
     capture_sources: Option<ocelli_dicom::VolumeCaptureSources>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    prompt_export_sources: Option<Vec<prompt_sources::ExportSource>>,
     /// The series' Frame of Reference UID, PS3.3 C.7.4.1.1.1, from the
     /// grouped candidate. A missing UID already refuses the construct, so
     /// a residency always carries one, and the cursor's UID rule compares
@@ -896,12 +900,28 @@ impl Residency {
     }
 
     fn required_bytes(&self) -> u64 {
-        self.bytes - self.capture_source_bytes()
+        let required = self.bytes - self.capture_source_bytes();
+        #[cfg(any(test, target_arch = "wasm32"))]
+        let required = required - self.prompt_export_bytes();
+        required
     }
 
     fn drop_capture_sources(&mut self) {
-        self.bytes = self.required_bytes();
+        self.bytes -= self.capture_source_bytes();
         self.capture_sources = None;
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn prompt_export_bytes(&self) -> u64 {
+        self.prompt_export_sources
+            .as_ref()
+            .map_or(0, prompt_sources::prompt_source_bytes)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn drop_prompt_export_sources(&mut self) {
+        self.bytes -= self.prompt_export_bytes();
+        self.prompt_export_sources = None;
     }
 }
 
@@ -2368,7 +2388,7 @@ impl VolumeWorker {
         }
         let staged_bytes = self.temporal_staged_bytes(None);
         let budget = self.residency_budget.saturating_sub(staged_bytes);
-        let mut built = self.build_residency(series, budget, retain_seg_sources)?;
+        let mut built = self.build_residency_at(series, budget, retain_seg_sources, 0, 1, true)?;
         // Choose all victims before dropping any. Refusal keeps the old
         // residency and staged bodies. Only the required volume and its
         // segmentation geometry can displace another residency.
@@ -2377,6 +2397,10 @@ impl VolumeWorker {
             viewport,
         )
         .map_err(VolumeRefusal::Volume)?;
+        #[cfg(any(test, target_arch = "wasm32"))]
+        if self.resident_bytes().saturating_add(built.bytes) > budget {
+            built.drop_prompt_export_sources();
+        }
         if self.resident_bytes().saturating_add(built.bytes) > budget {
             built.drop_capture_sources();
         }
@@ -2391,7 +2415,7 @@ impl VolumeWorker {
         budget: u64,
         retain_seg_sources: bool,
     ) -> Result<Residency, VolumeRefusal> {
-        self.build_residency_at(series, budget, retain_seg_sources, 0, 1)
+        self.build_residency_at(series, budget, retain_seg_sources, 0, 1, false)
     }
 
     fn build_residency_at(
@@ -2401,7 +2425,10 @@ impl VolumeWorker {
         retain_seg_sources: bool,
         time: u32,
         times: u32,
+        allow_prompt_export: bool,
     ) -> Result<Residency, VolumeRefusal> {
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        let _ = allow_prompt_export;
         let staged = self
             .staged
             .iter()
@@ -2602,6 +2629,21 @@ impl VolumeWorker {
             .ok_or(VolumeRefusal::Decode)?;
         let capture_budget = usize::try_from(budget.saturating_sub(required)).unwrap_or(usize::MAX);
         let mut capture_sources: Option<ocelli_dicom::VolumeCaptureSources> = None;
+        #[cfg(any(test, target_arch = "wasm32"))]
+        let mut prompt_export_sources =
+            if allow_prompt_export && !staged.is_remote() && !has_multiframe_source && times == 1 {
+                let available = capture_budget.saturating_sub(
+                    ocelli_dicom::VolumeCaptureSources::reservation_bytes(slices),
+                );
+                prompt_sources::prompt_source_storage(slices, available)
+            } else {
+                None
+            };
+        #[cfg(any(test, target_arch = "wasm32"))]
+        let capture_budget =
+            capture_budget.saturating_sub(prompt_export_sources.as_ref().map_or(0, |sources| {
+                usize::try_from(prompt_sources::prompt_source_bytes(sources)).unwrap_or(usize::MAX)
+            }));
         // F-120. One pyramid descriptor per slice in spatial order: the
         // slice's own rescale pair and form, PS3.3 C.11.1, and its own
         // Pixel Padding Value range, PS3.3 C.7.5.1.1.2, through the same
@@ -2719,6 +2761,16 @@ impl VolumeWorker {
                     seg_sources = None;
                 }
             }
+            #[cfg(any(test, target_arch = "wasm32"))]
+            if let Some(sources) = &mut prompt_export_sources {
+                if let Some(source) =
+                    prompt_sources::ExportSource::read(parsed, metadata, frame_index, *frame_count)
+                {
+                    sources.push(source);
+                } else {
+                    prompt_export_sources = None;
+                }
+            }
             let containers = decode_slice_frame(
                 parsed,
                 &description,
@@ -2789,6 +2841,14 @@ impl VolumeWorker {
                     .map_or(0, |sources| sources.heap_bytes() as u64),
             )
             .ok_or(VolumeRefusal::Decode)?;
+        #[cfg(any(test, target_arch = "wasm32"))]
+        let bytes = bytes
+            .checked_add(
+                prompt_export_sources
+                    .as_ref()
+                    .map_or(0, prompt_sources::prompt_source_bytes),
+            )
+            .ok_or(VolumeRefusal::Decode)?;
         let dims = volume.dims;
         // The plane's initial window, PS3.3 C.11.2: sorted slice 0's file
         // window with its VOI LUT Function when present, LINEAR when that
@@ -2833,6 +2893,8 @@ impl VolumeWorker {
             stack_slice,
             seg_sources,
             capture_sources,
+            #[cfg(any(test, target_arch = "wasm32"))]
+            prompt_export_sources,
             // The series' Frame of Reference UID, from the grouped
             // candidate the construct already refuses a missing UID of.
             frame_of_reference: candidate.frame_of_reference.clone(),
@@ -3084,7 +3146,7 @@ impl VolumeWorker {
             .map(Residency::required_bytes)
             .fold(0, u64::saturating_add);
         if required.saturating_add(needed) <= self.residency_budget {
-            self.reclaim_optional_capture_sources(needed);
+            self.reclaim_optional_export_sources(needed);
             return Ok(());
         }
         // The candidates, least recently used first. A stable sort keeps
@@ -3140,13 +3202,24 @@ impl VolumeWorker {
             self.release_atlas_bricks(&member, viewport);
             self.push_evicted(id);
         }
-        self.reclaim_optional_capture_sources(needed);
+        self.reclaim_optional_export_sources(needed);
         Ok(())
     }
 
-    fn reclaim_optional_capture_sources(&mut self, needed: u64) {
+    fn reclaim_optional_export_sources(&mut self, needed: u64) {
         let mut total = self.resident_bytes().saturating_add(needed);
         while total > self.residency_budget {
+            #[cfg(any(test, target_arch = "wasm32"))]
+            if let Some(oldest) = self
+                .residencies
+                .iter_mut()
+                .filter(|residency| residency.prompt_export_sources.is_some())
+                .min_by_key(|residency| residency.last_used)
+            {
+                total -= oldest.prompt_export_bytes();
+                oldest.drop_prompt_export_sources();
+                continue;
+            }
             let Some(oldest) = self
                 .residencies
                 .iter_mut()
@@ -12509,6 +12582,48 @@ mod tests {
                     .iter()
                     .all(|volume| volume.capture_sources.is_none())
             );
+            Ok(())
+        })
+        .ok_or(VolumeRefusal::TableBusy)??;
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_volume_admission_reclaims_prompt_export_before_held_capture_metadata()
+    -> Result<(), VolumeRefusal> {
+        reset();
+        stage_v(61);
+        stage_v(62);
+        with_worker(|worker| -> Result<(), VolumeRefusal> {
+            worker.set_residency_budget(64 * 1024);
+            worker.bind_gpu_cell(0, 640.0, 480.0, 1.0)?;
+            worker.bind_gpu_cell(1, 640.0, 480.0, 1.0)?;
+            let first = worker.construct(61, 0)?;
+            let resident = worker.residencies.first().ok_or(VolumeRefusal::Decode)?;
+            let facts = resident
+                .prompt_export_sources
+                .as_ref()
+                .ok_or(VolumeRefusal::Decode)?;
+            assert_eq!(facts.len(), 5);
+            let source = facts.first().ok_or(VolumeRefusal::Decode)?;
+            assert!(ocelli_dicom::is_valid_uid(source.study.text()));
+            assert!(ocelli_dicom::is_valid_uid(source.series.text()));
+            assert!(ocelli_dicom::is_valid_uid(source.class.text()));
+            assert!(ocelli_dicom::is_valid_uid(source.instance.text()));
+            assert_eq!(source.geometry.plane().dimensions().rows(), 4);
+            assert!(!source.explicit_frame);
+            assert!(!source.lossy);
+            assert!(source.ratio.is_none() && source.method.is_none());
+            let budget = 160 + resident.capture_source_bytes();
+            worker.set_residency_budget(budget);
+
+            let next = worker.construct(62, 1)?;
+            assert_eq!(worker.cell_residency(0), Some(u64::from(first)));
+            assert_eq!(worker.cell_residency(1), Some(u64::from(next)));
+            let resident = worker.residencies.first().ok_or(VolumeRefusal::Decode)?;
+            assert!(resident.capture_sources.is_some());
+            assert!(resident.prompt_export_sources.is_none());
+            assert_eq!(worker.resident_bytes(), budget);
             Ok(())
         })
         .ok_or(VolumeRefusal::TableBusy)??;

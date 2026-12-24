@@ -37,7 +37,6 @@ mod provider;
 mod rendered_capture;
 mod rt_structure_set;
 mod seg_registration;
-#[cfg(not(target_arch = "wasm32"))]
 mod seg_writer;
 mod segmentation;
 mod series_open;
@@ -146,10 +145,9 @@ pub use rt_structure_set::{
 pub use seg_registration::{
     BinarySegRegistrationError, BinarySegSourceFrame, resolve_binary_seg_sources,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use seg_writer::{
     BinarySegExport, BinarySegExportFrame, BinarySegExportSegment, BinarySegWriteError,
-    BinarySegWritten, write_binary_seg,
+    BinarySegWritten, PromptedSegProvenance, write_binary_seg, write_prompted_binary_seg,
 };
 pub use segmentation::{
     BinarySeg, BinarySegDerivation, BinarySegError, BinarySegFrame, BinarySegReference,

@@ -63,8 +63,10 @@ Reuse held original single-frame source identities and per-slice geometry
 in spatial order. The seed is resolved with the same stack-to-spatial
 mapping used by inference. A single-slice texture layer always maps to its
 seed's source frame. Propagated layers map to their respective source
-slices. Refuse incomplete or inconsistent source evidence and propagate
-the admitted source compression history. Use the existing writer's
+slices. The common references and compression history cover the entire
+inference volume, including slices without emitted masks. Refuse incomplete
+or inconsistent source evidence. Source metadata is optional under the
+residency budget and can be reclaimed before ordinary MPR data. Use the existing writer's
 geometry, budget, BINARY packing, and source-reference validation.
 
 ## Consumer and provider map
@@ -104,7 +106,7 @@ trigger browser download. Release all temporary bytes on refusal.
 | AC2 | One SEG contains the accepted prompt and captured model name, version, exact model digest and operator | Independently parse standard algorithm and creator tags from the downloaded bytes, vary current controls after the successful prompt | Implementation |
 | AC3 | A stale, replaced, released or incomplete result does not download a mismatched SEG. A supported retry downloads current content | Actual worker or browser lifecycle control and a positive retry | Implementation |
 | AC4 | Preview-only prompts, the native manual writer and Tier B/C refusal retain their contract | Existing browser and native cases plus inspection of expected legacy DICOM bytes | Implementation |
-| AC5 | Size and malformed metadata cutoffs refuse before an unbounded allocation or publication | Native writer test and generated release wasm worker boundary controls | Implementation |
+| AC5 | Size and malformed metadata cutoffs refuse before an unbounded allocation or publication. Ordinary MPR retains priority over prompted export metadata | Native writer and residency tests and generated release wasm worker boundary controls | Implementation |
 
 ## Approach
 

@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-135 | E32.4 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | pending |
+| F-135 | E32.4 | Result to DICOM SEG with model and prompt provenance | Rust+TS | 6w | done |
 
 ## What this sprint is
 

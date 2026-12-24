@@ -69,7 +69,9 @@ configured DICOMweb service.
   place a point or box in Acquired MPR. Apply the model's mask to the current
   slice or across acquired slices. The viewer reads the file on the first
   prompt and keeps the volume tensors and mask on the renderer device.
-  You supply the model weights. Tier B and Tier C report prompting unavailable.
+  Enter model name, version and operator before placing a prompt to export
+  the applied mask as DICOM SEG with provenance. You supply the model
+  weights. Tier B and Tier C report prompting unavailable.
 - Open supported JPEG XL JPEG Recompression images from a local folder or
   DICOMweb. The viewer restores the original baseline JPEG for decoding.
 - Show supported DICOM overlays and display shutters, play supported video

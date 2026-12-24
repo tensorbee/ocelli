@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142
-**Last updated:** 2026-12-23
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135
+**Last updated:** 2026-12-24
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -79,6 +79,19 @@ Grouped Part 10 and Ocelli bulk codecs retain those children with the
 group's tracking identity, measurements and source references. The legacy
 basic TID 1500 API provides a measurement-only projection. Its report-level
 observer follows the existing first-operator rule.
+
+## Prompted SEG export
+
+The BINARY SEG writer accepts a source-bound prompted mask from the
+local volume worker. Its standard Algorithm Identification Sequence
+records the specified model name and release. Algorithm Parameters
+holds a versioned payload for zero-based spatial prompt coordinates,
+the seed's SOP Instance UID, propagation, engine version and the model
+file's SHA-256. Content Creator's Name records the operator identifier.
+The writer validates original source geometry and records common
+references and loss history for the entire inference volume. Per-frame
+references identify the acquired planes carrying emitted masks. The
+manual native route uses the same binary writer.
 
 ## Bulk annotation storage
 

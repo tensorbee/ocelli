@@ -1633,9 +1633,14 @@
     <p class="note-text" id="seg-prompt-plane">Open a local volume in Acquired MPR to place a prompt.</p>
     <label class="profile-row">Compatible ONNX model <input id="seg-prompt-model" type="file" accept=".onnx"></label>
     <a href="/use#prompted-segmentation" target="_blank" rel="noopener">Model requirements</a>
+    <label class="profile-row">Model name <input id="seg-prompt-name" type="text" maxlength="128" autocomplete="off"></label>
+    <label class="profile-row">Model version <input id="seg-prompt-version" type="text" maxlength="128" autocomplete="off"></label>
+    <label class="profile-row">Operator identifier <input id="seg-prompt-operator" type="text" maxlength="128" autocomplete="off"></label>
+    <p class="note-text">Fill in these fields before applying a prompt you want to export.</p>
     <label><input id="seg-prompt-propagate" type="checkbox"> Propagate through volume</label>
     <button id="seg-prompt-point" type="button" aria-pressed="false" disabled>Point</button>
     <button id="seg-prompt-box" type="button" aria-pressed="false" disabled>Box</button>
+    <button id="seg-prompt-export" type="button" disabled>Export prompted DICOM SEG</button>
     <p id="seg-prompt-status" role="status"></p>
   </details>
   <details id="seg-editor" hidden>
@@ -2160,6 +2165,10 @@ let acquiredSeg = null;
 let acquiredSegJob = null;
 const segEditor = document.getElementById("seg-editor");
 const promptModel = document.getElementById("seg-prompt-model");
+const promptName = document.getElementById("seg-prompt-name");
+const promptVersion = document.getElementById("seg-prompt-version");
+const promptOperator = document.getElementById("seg-prompt-operator");
+const promptExportButton = document.getElementById("seg-prompt-export");
 const promptPointButton = document.getElementById("seg-prompt-point");
 const promptBoxButton = document.getElementById("seg-prompt-box");
 const promptPropagate = document.getElementById("seg-prompt-propagate");
@@ -2169,6 +2178,7 @@ const promptPreview = document.getElementById("seg-prompt-preview");
 let promptArm = null;
 let promptGesture = null;
 let promptFlight = null;
+let promptExportFlight = null;
 const segToolSelect = document.getElementById("seg-edit-tool");
 const segNotice = document.getElementById("seg-edit-status");
 const segEditSessions = new Map();
@@ -13300,14 +13310,24 @@ function promptVolumeReady(vp) {
   return promptVolumeEligible(vp) && settledVolumeCapture(vp);
 }
 
+function promptExportOwnerCurrent(vp, result) {
+  return result && activeViewport() === vp && promptVolumeReady(vp) &&
+    volumeSpawn === result.spawn && vp.mprGeneration === result.generation &&
+    vp.mprResidency === result.residency && vp.mprCaptureSent === result.attempt &&
+    vp.promptExportResult === result;
+}
+
 function syncPromptControls() {
-  const ready = promptVolumeEligible(activeViewport());
+  const vp = activeViewport();
+  const ready = promptVolumeEligible(vp);
   const disabled = !ready || !promptModel.files.length;
   promptPointButton.disabled = disabled;
   promptBoxButton.disabled = disabled;
   promptPointButton.setAttribute("aria-pressed", String(promptArm?.kind === 0));
   promptBoxButton.setAttribute("aria-pressed", String(promptArm?.kind === 1));
   promptNeedPlane.hidden = ready;
+  promptExportButton.disabled = Boolean(promptExportFlight) ||
+    !promptExportOwnerCurrent(vp, vp?.promptExportResult);
 }
 
 function cancelPromptFlight() {
@@ -13336,10 +13356,18 @@ function armPrompt(kind) {
   }
   if (!promptModel.files.length) return;
   stopPlay();
+  const fields = [promptName.value.trim(), promptVersion.value.trim(), promptOperator.value.trim()];
+  const complete = fields.every(value => value.length > 0);
+  if (complete && (!fields.every(value => [...value].length <= 64 && !/[\p{Cc}\\]/u.test(value)) ||
+      fields[2].includes("=") || fields[2].split("^").length > 5)) {
+    promptNotice.textContent = "Check the model and operator fields before placing the prompt.";
+    return;
+  }
   promptArm = {
     kind, vp, shown: vp.mprShownSnap, generation: vp.mprGeneration, residency: vp.mprResidency,
     revision: vp.mprCaptureSent, spawn: volumeSpawn, rotation: vp.rotation, model: promptModel.files[0],
     propagate: promptPropagate.checked,
+    authorship: complete ? fields : undefined,
   };
   promptNotice.textContent = kind === 0 ? "Click a point on the image." : "Drag a box on the image.";
   syncPromptControls();
@@ -13429,6 +13457,14 @@ const PROMPT_REFUSALS = {
   "gpu-inference-runtime": "The WebGPU model runtime could not load.",
   "prompt-model-size": "Choose a nonempty ONNX file up to 128 MiB.",
   "prompt-model-read": "The selected ONNX file could not be read.",
+  "prompt-export-busy": "A prompted export is already running.",
+  "prompt-export-readback": "The applied mask could not be read for export.",
+  "prompt-export-source": "The applied mask lacks supported DICOM source geometry or references.",
+  "seg-export-budget": "The prompted mask exceeds the SEG export memory limit.",
+  "seg-export-empty": "The applied mask has no foreground voxels.",
+  "seg-export-provenance": "The applied mask has invalid export details.",
+  "seg-export-source-loss-history": "The source compression history cannot be carried into a SEG.",
+  "seg-export-content-time": "The export time is invalid.",
 };
 
 function sendPrompt(arm, first, last) {
@@ -13444,6 +13480,7 @@ function sendPrompt(arm, first, last) {
     series: volumeViewportSeries(vp), residencyId: residency, revision: arm.revision,
     index: arm.shown.index,
     promptKind: arm.kind, propagate: arm.propagate, model,
+    ...(arm.authorship ? { authorship: arm.authorship } : {}),
     coordinates: [first.column, first.row, last.column, last.row],
   }, null, reply => {
     const sameSource = volumeSpawn === arm.spawn && vp.mprGeneration === generation &&
@@ -13451,6 +13488,7 @@ function sendPrompt(arm, first, last) {
     if (reply.ok && sameSource && vp.mprCaptureSent === arm.revision) {
       vp.mprCaptureSent = id;
       vp.mprCaptureReplied = id;
+      vp.promptExportResult = reply.exportable ? { attempt: id, spawn: arm.spawn, generation, residency } : null;
     }
     if (promptFlight !== flight) return;
     promptFlight = null;
@@ -13472,10 +13510,46 @@ function sendPrompt(arm, first, last) {
 promptPointButton.addEventListener("click", () => armPrompt(0));
 promptBoxButton.addEventListener("click", () => armPrompt(1));
 promptModel.addEventListener("change", () => {
+  promptName.value = (promptModel.files[0]?.name || "").replace(/\.onnx$/iu, "");
+  promptVersion.value = "";
   cancelPromptFlight();
   promptArm = null;
   promptNotice.textContent = "";
   syncPromptControls();
+});
+
+promptExportButton.addEventListener("click", () => {
+  const vp = activeViewport();
+  const result = vp?.promptExportResult;
+  if (promptExportFlight || !promptExportOwnerCurrent(vp, result)) return;
+  const id = volumeNextId++;
+  const flight = { id, result };
+  promptExportFlight = flight;
+  promptNotice.textContent = "Preparing prompted SEG…";
+  syncPromptControls();
+  const sent = volumeSend({ kind: "prompt-export", id, viewport: vp.cell,
+    generation: result.generation, series: volumeViewportSeries(vp),
+    residencyId: result.residency, attempt: result.attempt,
+    outputUids: [newUid(), newUid(), newUid()], createdSeconds: Math.floor(Date.now() / 1000),
+  }, null, reply => {
+    if (promptExportFlight !== flight) return;
+    promptExportFlight = null;
+    if (!promptExportOwnerCurrent(vp, result)) {
+      promptNotice.textContent = "The viewed prompt changed during export.";
+    } else if (reply.ok && reply.attempt === result.attempt && reply.generation === result.generation &&
+        reply.residencyId === result.residency && reply.bytes instanceof Uint8Array) {
+      downloadDocument({ bytes: reply.bytes, name: "ocelli-prompted-seg.dcm" });
+      promptNotice.textContent = "Prompted DICOM SEG downloaded.";
+    } else {
+      promptNotice.textContent = PROMPT_REFUSALS[reply.name] || "The prompted mask could not be exported.";
+    }
+    syncPromptControls();
+  });
+  if (!sent && promptExportFlight === flight) {
+    promptExportFlight = null;
+    promptNotice.textContent = "The volume worker is unavailable.";
+    syncPromptControls();
+  }
 });
 
 function onPointerDown(event) {
@@ -24817,8 +24891,9 @@ function volumeEnsure() {
 // every file, re-stage and trap again without end. The next entry, mode
 // change or scroll on a cell respawns through volumeEnsure.
 function volumeTrap() {
-  if (promptFlight) {
+  if (promptFlight || promptExportFlight) {
     promptFlight = null;
+    promptExportFlight = null;
     promptNotice.textContent = "The volume worker reset. Select a new prompt after the image returns.";
   }
   promptArm = null;

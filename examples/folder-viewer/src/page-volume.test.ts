@@ -59,7 +59,8 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture", "startPromptGesture"])];
   if (names.includes("volumeFlush")) names = [...new Set([...names, "volumeFlushRayCost"])];
   const context = createContext({
-    promptArm: null, promptGesture: null, promptFlight: null, promptPreview: { hidden: true },
+    promptArm: null, promptGesture: null, promptFlight: null, promptExportFlight: null,
+    promptPreview: { hidden: true }, promptNotice: { textContent: "" },
     noteInput: { hidden: true }, modal: { hidden: true }, drag: null, move: null, draft: null,
     syncFilter: vi.fn(), syncAxisControls: () => false, remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, Error, AbortController, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, viewports: [], activeCell: -1, retireSegFile: vi.fn(), segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), cancelSegGesture: vi.fn(), hideSegCursor: vi.fn(), acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, remoteConfigSettled: true, remoteStagedMeta: null, remoteStagedReading: null, rayCostProposal: null, volumeClearRayCost: vi.fn(), volumeSyncRayCost: vi.fn(), seriesOf: () => null, ...globals });
   for (const [name, text] of constants) {
@@ -2022,7 +2023,9 @@ describe("F203 slice D page halves", () => {
       dom: { mprWrap: { hidden: false }, fault: { hidden: true, textContent: "" } },
     };
     (p.context.viewports as Array<unknown>).push(shown, hidden, stack, ray);
+    p.context.promptExportFlight = { id: 8 };
     p.call("volumeTrap");
+    expect(p.context.promptExportFlight).toBeNull();
     expect(prepared).toBe(0);
     expect(p.context.volumeWorker).toBeNull();
     expect((p.context.volumeStagedKeys as Map<string, string>).size).toBe(0);

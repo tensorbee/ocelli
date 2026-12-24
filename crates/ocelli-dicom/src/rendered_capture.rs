@@ -175,6 +175,18 @@ pub struct VolumeCaptureSources {
 }
 
 impl VolumeCaptureSources {
+    /// Upper bound reserved for capture metadata before lower-priority
+    /// callers admit their own optional metadata for the same volume.
+    #[must_use]
+    pub fn reservation_bytes(slices: usize) -> usize {
+        if slices == 0 || slices > MAX_VOLUME_REFERENCES {
+            return 0;
+        }
+        slices * (size_of::<CaptureReference>() + SLICE_UID_BYTES)
+            + FIRST_SLICE_TEXT_BYTES
+            + SLICE_UID_SCRATCH_BYTES
+    }
+
     /// Start a provenance set with the first admitted single-frame slice.
     pub fn start(parsed: &ParsedDicom, slices: usize, budget: usize) -> Option<Self> {
         if slices == 0

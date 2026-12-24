@@ -3766,7 +3766,8 @@
       "workflow": "prompted-volume-segmentation",
       "moreRow": "prompted-segmentation",
       "features": [
-        "F-134"
+        "F-134",
+        "F-135"
       ],
       "delivery": "partial",
       "sources": [
@@ -3775,7 +3776,7 @@
       "tiers": {
         "A": {
           "state": "available",
-          "reason": "A compatible local ONNX model applied point and box masks to acquired slices on the renderer WebGPU device.",
+          "reason": "Tier A applies point and box masks and exports the applied result with model, prompt and operator details in a DICOM SEG.",
           "evidence": {
             "invocation": "prompted-segmentation/device",
             "case": "local-onnx-point-box-propagation",

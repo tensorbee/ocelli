@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- The Folder viewer can download the applied prompted mask as DICOM SEG
+  with source references, model details, prompt coordinates and operator
+  provenance. Enter the export details before placing a prompt.
+
 - Rust callers can set and read per-annotation tool, engine version, operator,
   and optional algorithm name and version in grouped DICOM SR and Ocelli
   bulk annotation storage.

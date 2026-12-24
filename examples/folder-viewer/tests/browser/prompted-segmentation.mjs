@@ -82,7 +82,30 @@ async function addSeries(folder, series) {
     const at = bytes.indexOf(instanceNumber);
     assert.ok(at >= 0 && bytes.indexOf(instanceNumber, at + 1) === -1);
     bytes[at + instanceNumber.length] = 0x31 + stackAtZ[z];
-    await writeFile(join(folder, `${series}-${2 - z}.dcm`), bytes);
+    // PS3.3 C.7.6.16.2.1.1, preserve the declared 2 mm slice thickness in the SEG.
+    const studyTag = bytes.indexOf(Buffer.from([0x20, 0, 0x0d, 0, 0x55, 0x49]));
+    assert.ok(studyTag > 132);
+    const thickness = Buffer.from([0x18, 0, 0x50, 0, 0x44, 0x53, 2, 0, 0x32, 0x20]);
+    const pixelTag = bytes.indexOf(Buffer.from([0xe0, 0x7f, 0x10, 0, 0x4f, 0x57]));
+    assert.ok(pixelTag > studyTag);
+    const textTag = (element, vr, value) => {
+      const padded = value.length % 2 ? value + " " : value;
+      const header = Buffer.alloc(8);
+      header.writeUInt16LE(0x0028);
+      header.writeUInt16LE(element, 2);
+      header.write(vr, 4);
+      header.writeUInt16LE(padded.length, 6);
+      return Buffer.concat([header, Buffer.from(padded)]);
+    };
+    // PS3.3 C.8.20.2.2: z=0 retains earlier lossy history despite the
+    // explicit lossless transfer syntax and its absence from a seed-only mask.
+    const loss = z === 0 ? [
+      textTag(0x2110, "CS", "01"), textTag(0x2112, "DS", "5"),
+      textTag(0x2114, "CS", "ISO_10918_1"),
+    ] : [];
+    await writeFile(join(folder, `${series}-${2 - z}.dcm`),
+      Buffer.concat([bytes.subarray(0, studyTag), thickness,
+        bytes.subarray(studyTag, pixelTag), ...loss, bytes.subarray(pixelTag)]));
   }
 }
 
@@ -360,6 +383,100 @@ async function lifecycle(page, url, folder, assets) {
   return { newer: true, queuedRevision: true, gpuError: true, released: true, replaced: true, retry: true };
 }
 
+const exportControl = "#seg-prompt-export";
+const cargoManifest = await readFile(new URL("../../../../Cargo.toml", import.meta.url), "utf8");
+const engineVersion = /^version = "([^"]+)"$/mu.exec(cargoManifest)?.[1];
+assert.ok(engineVersion, "workspace package version");
+const modelDigest = createHash("sha256").update(Buffer.from(model, "base64")).digest("hex");
+
+async function authorExport(page) {
+  await page.locator("#seg-prompt-name").fill("Fixture model");
+  await page.locator("#seg-prompt-version").fill("2.4");
+  await page.locator("#seg-prompt-operator").fill("Operator fixture");
+}
+
+// Independent Explicit VR Little Endian fixture inspection. The known tag
+// and VR prefixes are independent of the product's DICOM decoder.
+function values(bytes, group, element, vr) {
+  const wide = vr === "OB";
+  const header = Buffer.alloc(wide ? 8 : 6);
+  header.writeUInt16LE(group);
+  header.writeUInt16LE(element, 2);
+  header.write(vr, 4, "ascii");
+  const out = [];
+  for (let offset = bytes.indexOf(header, 132); offset !== -1; offset = bytes.indexOf(header, offset + 1)) {
+    const at = offset + header.length;
+    const length = wide ? bytes.readUInt32LE(at) : bytes.readUInt16LE(at);
+    const start = at + (wide ? 4 : 2);
+    assert.ok(start + length <= bytes.length);
+    out.push(bytes.subarray(start, start + length));
+  }
+  return out;
+}
+
+async function assertPromptExport(page, expected, coordinates, propagated) {
+  const path = page.waitForEvent("download");
+  await page.locator(exportControl).click();
+  const download = await path;
+  assert.equal(download.suggestedFilename(), "ocelli-prompted-seg.dcm");
+  await status(page, "Prompted DICOM SEG downloaded.");
+  const bytes = await readFile(await download.path());
+  assert.equal(bytes.subarray(128, 132).toString("ascii"), "DICM");
+  const text = (group, element, vr) => values(bytes, group, element, vr)
+    .map(value => value.toString("utf8").replace(/[ \0]+$/u, ""));
+  assert.deepEqual(text(0x0066, 0x0036, "LO"), ["Fixture model"]);
+  assert.deepEqual(text(0x0066, 0x0031, "LO"), ["2.4"]);
+  assert.deepEqual(text(0x0070, 0x0084, "PN"), ["Operator fixture"]);
+  const [parameters] = text(0x0066, 0x0032, "LT").map(value => JSON.parse(value));
+  assert.deepEqual(parameters, {
+    schema: 1, kind: propagated ? "Box" : "Point",
+    seed: [coordinates[0], coordinates[1], 1], end: coordinates.slice(2),
+    seedSource: "2.25.255064.2", propagate: propagated,
+    engineVersion, modelSha256: modelDigest,
+  });
+  const [pixels] = values(bytes, 0x7fe0, 0x0010, "OB");
+  const [count] = text(0x0028, 0x0008, "IS");
+  assert.equal(Number(count), expected.length);
+  const bits = expected.flat().join("");
+  const actual = Array.from(bits, (_, i) => String((pixels[i >> 3] >> (i % 8)) & 1)).join("");
+  assert.equal(actual, bits);
+  assert.deepEqual(text(0x0028, 0x2110, "CS"), ["01"]);
+  assert.deepEqual(text(0x0028, 0x2112, "DS"), ["5"]);
+  assert.deepEqual(text(0x0028, 0x2114, "CS"), ["ISO_10918_1"]);
+  const sourceUids = text(0x0008, 0x1155, "UI");
+  assert.deepEqual(sourceUids.slice(0, 3), ["2.25.255064.1", "2.25.255064.2", "2.25.255064.3"]);
+  assert.deepEqual(sourceUids.slice(-expected.length),
+    propagated ? ["2.25.255064.1", "2.25.255064.2", "2.25.255064.3"] : ["2.25.255064.2"]);
+  return { count: Number(count), seedSource: parameters.seedSource };
+}
+
+async function staleExport(page) {
+  const stamp = await page.evaluate(() => {
+    const vp = viewports[activeCell];
+    return { series: volumeViewportSeries(vp), viewport: vp.cell,
+      generation: vp.mprGeneration, residencyId: vp.mprResidency, attempt: vp.mprCaptureSent };
+  });
+  const malformed = await page.evaluate(source => new Promise(resolve => {
+    volumeSend({ kind: "prompt-export", id: volumeNextId++, ...source,
+      outputUids: ["2.25.6501", "2.25.6501", "2.25.6503"], createdSeconds: 1767225600,
+    }, null, resolve);
+  }), stamp);
+  assert.equal(malformed.ok, false);
+  assert.equal(malformed.bytes, undefined);
+  assert.equal(await page.locator(exportControl).isEnabled(), true);
+  await slice(page, 0);
+  assert.equal(await page.locator(exportControl).isEnabled(), false);
+  const refusal = await page.evaluate(source => new Promise(resolve => {
+    volumeSend({ kind: "prompt-export", id: volumeNextId++, ...source,
+      outputUids: ["2.25.6501", "2.25.6502", "2.25.6503"], createdSeconds: 1767225600,
+    }, null, resolve);
+  }), stamp);
+  assert.deepEqual([refusal.ok, refusal.name], [false, "gpu-inference-stale"]);
+  assert.equal(refusal.bytes, undefined);
+  await slice(page, 1);
+  return true;
+}
+
 async function prove(chromium, url, folder, tier, assets) {
   const approved = process.env.OCELLI_F262_CHROME_VERSION;
   const cpuArgs = approved ? ["--disable-3d-apis", "--disable-gpu", "--disable-webgl"] : TIER_C_ARGS;
@@ -410,6 +527,7 @@ async function prove(chromium, url, folder, tier, assets) {
       assert.deepEqual([reply.ok, reply.name, reply.tier], [false, "gpu-inference-unavailable", tier]);
       assert.deepEqual([observed.reads.length, observed.runtime.length], [0, 0]);
       await mask(page, noMask);
+      assert.equal(await page.locator(exportControl).isEnabled(), false);
       assert.deepEqual(errors, []);
       return { action, witness: { tier, backend, refused: reply.name, reads: 0, runtime: 0 } };
     }
@@ -418,13 +536,23 @@ async function prove(chromium, url, folder, tier, assets) {
     assert.equal(observed.reads.length, 1);
     assert.ok(observed.runtime.length > 0);
     const point = [null, await mask(page, expectedPoint[1]), null];
+    assert.equal(await page.locator(exportControl).isEnabled(), false);
+    await authorExport(page);
+    await prompt(page, [[3, 2]]);
+    await status(page, "Slice mask applied.");
+    await page.locator("#seg-prompt-version").fill("Edited after apply");
+    await page.locator("#seg-prompt-operator").fill("Different operator");
+    const singleExport = await assertPromptExport(page, [expectedPoint[1]], [3, 2, 3, 2], false);
+    const obsolete = await staleExport(page);
     await slice(page, 0);
     point[0] = await mask(page, noMask);
     await slice(page, 2);
     point[2] = await mask(page, noMask);
     await slice(page, 1);
+    await authorExport(page);
     await prompt(page, [[5, 4], [1, 0]], true);
     await status(page, "Volume mask applied.");
+    const volumeExport = await assertPromptExport(page, expectedBox, [1, 0, 5, 4], true);
     const box = [null, await mask(page, expectedBox[1]), null];
     await slice(page, 0);
     box[0] = await mask(page, expectedBox[0]);
@@ -448,7 +576,7 @@ async function prove(chromium, url, folder, tier, assets) {
     const lifecycleProof = await lifecycle(page, url, folder, assets);
     assert.deepEqual(errors, []);
     return { action, witness: { tier, backend, point, box, lifecycle: lifecycleProof,
-      modelSha256: createHash("sha256").update(Buffer.from(model, "base64")).digest("hex") } };
+      export: { single: singleExport, volume: volumeExport, obsolete }, modelSha256: modelDigest } };
   } finally {
     await browser.close();
   }
@@ -537,7 +665,12 @@ export function normalizePromptedSegmentation(stdout, { before, after, status, s
       assert.deepEqual(witness.point, [noMask, expectedPoint[1], noMask]);
       assert.deepEqual(witness.box, expectedBox);
       assert.deepEqual(witness.lifecycle, { newer: true, queuedRevision: true, gpuError: true, released: true, replaced: true, retry: true });
-      assert.equal(witness.modelSha256, createHash("sha256").update(Buffer.from(model, "base64")).digest("hex"));
+      assert.deepEqual(witness.export, {
+        single: { count: 1, seedSource: "2.25.255064.2" },
+        volume: { count: 3, seedSource: "2.25.255064.2" },
+        obsolete: true,
+      });
+      assert.equal(witness.modelSha256, modelDigest);
     } else {
       assert.deepEqual([witness.refused, witness.reads, witness.runtime], ["gpu-inference-unavailable", 0, 0]);
     }

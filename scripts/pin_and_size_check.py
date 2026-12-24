@@ -1033,6 +1033,8 @@ VOLUME_EXPORTS = (
     "preparePromptVolume",
     "preparePromptLabelmap",
     "publishPromptLabelmap",
+    # F-135 returns a complete BINARY SEG document from the applied mask.
+    "exportPromptLabelmap",
     "volume_bulk_ticket",
     "volume_release_bulk",
     "volume_stage",
@@ -1174,9 +1176,9 @@ def check_volume_exports(pkg: Path = VOLUME_PKG) -> list[str]:
     """The volume bindings export exactly the declared surface, AC14.
 
     The d.ts must name every export VOLUME_EXPORTS declares, nothing else,
-    and no pixel getter: the volume module's bindings expose no pixel
-    readback, so a `getImageData`- or `readPixels`-shaped export, or any
-    function outside the declared tuple, is refused by name. The glue is
+    and no pixel getter. F-135 returns a complete DICOM document.
+    A `getImageData`- or `readPixels`-shaped export or a function outside
+    the declared tuple is refused by name. The glue is
     scanned beside the d.ts for the render-only cpu_resize export the
     `not(feature = "volume-worker")` cfg arm keeps out of the build.
     """
@@ -1201,9 +1203,7 @@ def check_volume_exports(pkg: Path = VOLUME_PKG) -> list[str]:
         if f"export function {name}(" in text:
             problems.append(
                 f"volume bindings export the pixel getter {name}. The "
-                f"volume module's bindings expose no pixel readback: "
-                f"bytes go in through the bulk channel and planes go out "
-                f"onto canvases.")
+                f"volume module's bindings do not expose raw pixel arrays.")
     problems.extend(_volume_render_only_in(pkg))
     return problems
 
