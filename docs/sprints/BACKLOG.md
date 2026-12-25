@@ -92,6 +92,10 @@ quietly repointed is a planning error that reappears at implementation.
 | F-145 | E35.3 | declared dependency E4.9 does not exist, E4 ends at E4.8 |
 | F-152 | E36.3 | declared dependency E23.1 is a Phase 2 story, so this Phase 1.5 story cannot start inside Phase 1.5 as written |
 
+The S70 operator decision carries F-152 until F-169 and the native desktop
+render route scheduled with F-186 are available. F-153 is deferred from S71
+until F-152 is delivered. The sprint column records the original allocation.
+
 ### M1, Foundations and the differential oracle
 
 The workspace builds to wasm and to native, and the oracle renders the corpus through cornerstone3D before any port code exists.
