@@ -45,6 +45,9 @@ mod canvas;
 #[cfg(all(target_arch = "wasm32", feature = "presentation-worker"))]
 mod display_replica;
 
+#[cfg(all(target_arch = "wasm32", feature = "presentation-worker"))]
+mod annotation_replica;
+
 // F-265. Pure future-extent preview belongs only to the render module.
 // The separate video/decode modules do not acquire this export or record.
 // F-203. The volume module does not either: `volume-worker` implies

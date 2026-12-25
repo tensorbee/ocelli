@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-155 | E37.2 | Shared annotation editing with conflict resolution | Rust+TS | 14w | pending |
+| F-155 | E37.2 | Shared annotation editing with conflict resolution | Rust+TS | 14w | done |
 
 ## What this sprint is
 

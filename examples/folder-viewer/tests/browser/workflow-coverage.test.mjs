@@ -1,11 +1,22 @@
 /* global structuredClone */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { displayCase } from "./displays.mjs";
 import { headerCompareCases, headerCompareInvocation, headerCompareProviderScope } from "./header-compare-inventory.mjs";
 import { preferencesControl, preferencesInvocation } from "./preferences-case-receipts.mjs";
 import { ecgCase, ecgControl } from "./waveform-case-receipts.mjs";
+import { receiptPrefix } from "./workflow-case-receipts.mjs";
 import { validateCatalogueDeclarations, validateInventory } from "./workflow-coverage.mjs";
+
+test("the display capture recipe seals one packet per registered workflow", () => {
+  const records = (name) => JSON.parse(readFileSync(new URL(name, import.meta.url), "utf8"));
+  const { workflows } = records("./workflows.json");
+  const recipe = records("./workflow-recipes.json")[displayCase.invocation];
+  const cases = workflows.flatMap((workflow) => workflow.cases.filter((entry) => entry.invocation === displayCase.invocation));
+  assert.equal(recipe.prefixes[receiptPrefix], cases.length);
+});
 
 // Unit fixtures describe a standing command shape and synthetic outcomes.
 const tree = "a".repeat(40);

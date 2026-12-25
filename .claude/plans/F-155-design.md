@@ -51,8 +51,8 @@ actor winner. A deletion is retained as a tombstone for the room lifetime.
 A subsequent intentional recreation gets a fresh identity. Keep Undo and
 Redo on the existing private history. Display shared marks as an overlay of
 content groups over those private records. Use the existing Remove control
-for a shared deletion. Imported reports and Save marks keep their own
-document lifecycle. Leaving sharing hides the room's marks in that window.
+for a shared deletion. Imported reports and Save marks use private marks
+for the document lifecycle. Leaving sharing hides the room's marks in that window.
 
 Use `SharedAnnotations` in the Rust viewport crate and `AnnotationReplica`
 in the F-154 metadata-only Wasm package. `publish` stamps a put or remove
@@ -73,7 +73,7 @@ tracking identity before merge.
 | Annotations controls and overlays | `commitMarks`, F-284 `annotation-state.ts`, existing content group adapters | Successful local mark edits can become one shared operation |
 | Linked peer | Rust annotation replica through `ocelli-wasm` | A duplicate or reordered message produces the same map and tombstones |
 | Local history | F-284 editorial history and the current per-mark revision | Undo preserves intervening peer edits and selection resolves to the live mark |
-| Documents | Existing Save marks and Load document APIs | Explicit document I/O uses the established SR groups |
+| Documents | Existing Save marks and Load document APIs | Document I/O stays on the private SR store across sharing changes |
 
 ## State transitions and ownership
 
@@ -94,21 +94,35 @@ and make a stale commit visibly refuse.
 |----|-------------------------------|-------------|-------------------------------|
 | AC1 | Concurrent additions or edits to different marks converge | Native reducer permutations, then two real linked windows with messages held until both local edits commit | Whole-frame last writer erases the other mark |
 | AC2 | Concurrent changes to the same group choose one whole group | Reordered native deltas and Annotations edit controls in the two windows | Arrival-order resolution or a mixed group with incompatible points |
-| AC3 | Remove a mark while an update is delayed | Native tombstone test and browser removal with a delayed message or stale draft | Ghost annotation reappears or receives a stale measurement |
+| AC3 | Remove a mark while an update is delayed | Native tombstone test and browser removal with a delayed message and stale draft | Ghost annotation reappears or receives a stale measurement |
 | AC4 | Join, leave or replace the admitted source | Real popup lifecycle and UI in both windows | Sharing before opt-in, wrong-source overlays, or late paints and echoes |
 | AC5 | Existing annotations stay local | Begin with a local mark before enabling sharing, then add and edit a shared mark | Silent copying of pre-existing content or lost shared edit |
 | AC6 | Undo following a peer edit preserves surviving group state | Earlier local edit, intervening peer edit and Undo from Annotations | Local history snapshot overwrites newer peer edits |
 
-## Verification and documentation
+## Tests
+
+| Test | Evidence |
+|------|----------|
+| Native ordering, duplicate refusal, malformed operations and delete | `crates/ocelli-viewport/tests/shared_annotations.rs`, synthetic content groups and tracking UIDs |
+| Privacy, alignment, concurrent edits, delayed delete, opt-in and Undo through the built viewer | `examples/folder-viewer/tests/browser/displays.mjs`, real Chromium with the existing synthetic stack. Frame identity follows the source file and frame, using the DICOM PS3.3 C.7.6.2 image-plane context opened locally. |
+
+## Verification
 
 Use the same equipped Mac and the real Chromium virtual-display workflow
 already used by `displays.mjs`. Reuse its synthetic local stack. Observe
 group content, visible marks, selection and outbound message counts after
 settled application. Use native tests for duplicate, older, malformed and
 bounded state. Run the release Wasm size and equipped sprint gates. Register
-the actual Annotations workflow in the capability matrix and update README,
-Use, More and `docs/lld/viewport.md`. Appendix B has no cross-window conflict
-comparator.
+the actual Annotations workflow in the capability matrix. Appendix B has
+no cross-window conflict comparator.
+
+## LLD impact
+
+- `docs/lld/viewport.md`, annotation admission, replica ordering and private history.
+
+## User-facing documentation impact
+
+- README, Use and More, how to join and which marks are shared.
 
 ## Boundary and tier
 
