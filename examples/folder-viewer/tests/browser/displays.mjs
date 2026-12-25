@@ -32,6 +32,9 @@ export const displayReportCase = {
 export const displayAnnotationCase = {
   ...displayCase, workflow: "display-annotation-sharing", case: "local-linked-annotation-editing", control: "#share-annotations",
 };
+export const displayPresenceCase = {
+  ...displayCase, workflow: "display-participant-follow", case: "local-linked-presence-follow", control: "#display-presence",
+};
 const PHOTO = '.cell[data-cell="0"] canvas.view';
 
 async function setPermission(cdp, origin, setting) {
@@ -332,6 +335,172 @@ async function sharedAnnotations(page, target, url) {
   return { action, witness: { private: "Private", converged: ["Opener mark", "Popup mark"], edit: winningText,
     retainedAfterDelayedEdit: ["Opener mark", "Popup mark"], sourceReplacement: [], optedOut: ["Imported private"],
     documentGroups: 1, refusedRetiredSource: true } };
+}
+
+async function presencePanel(page) {
+  await page.locator("#ribbon-tab-compare").click();
+  if (await page.locator("#presence-panel").isHidden()) await page.locator("#presence-controls").click();
+}
+
+async function presenceRoster(page, count) {
+  await page.waitForFunction((expected) => document.querySelectorAll("#presence-list li").length === expected, count);
+}
+
+async function observePresenceWire(page) {
+  await page.evaluate(() => {
+    const send = window.BroadcastChannel.prototype.postMessage;
+    window.BroadcastChannel.prototype.postMessage = function (message) {
+      if (this.name.startsWith("ocelli.presence.") && message.kind === "state") {
+        window.ocelliPresenceSnapshot = { room: this.name, message };
+      }
+      send.call(this, message);
+    };
+  });
+}
+
+async function replayPresence(page, packet) {
+  await page.evaluate(({ room, message }) => {
+    const channel = new window.BroadcastChannel(room);
+    channel.postMessage(message);
+    channel.close();
+  }, packet);
+}
+
+async function displayPresence(page, primary, target, url) {
+  const link = page.locator("#display-link");
+  if (await link.isHidden()) await displays(page);
+  await link.check();
+  const { child } = await popup(page, "Open viewer window", target, 1);
+  await displays(child);
+  await child.getByRole("button", { name: "Detect displays", exact: true }).click();
+  await status(child, "displays detected");
+  const picker = child.getByLabel("Display", { exact: true });
+  const primaryOption = await picker.locator("option").evaluateAll((entries) =>
+    entries.find((entry) => entry.textContent.endsWith(" · Primary"))?.value);
+  assert.ok(primaryOption, "the popup can place a third linked viewer on the primary display");
+  await picker.selectOption(primaryOption);
+  const { child: third } = await popup(child, "Open viewer window", primary, 1);
+
+  for (const viewer of [page, child, third]) {
+    await presencePanel(viewer);
+    await observePresenceWire(viewer);
+    assert.equal(await viewer.locator(displayPresenceCase.control).isChecked(), false);
+  }
+  const action = await observeImagesControl(page, url, page, displayPresenceCase.control);
+  await page.locator(displayPresenceCase.control).check();
+  await presenceRoster(page, 1);
+  await child.locator(displayPresenceCase.control).check();
+  await presenceRoster(page, 2);
+  const followedId = await page.locator("#presence-follow option").nth(1).getAttribute("value");
+  assert.ok(followedId);
+  await third.locator(displayPresenceCase.control).check();
+  for (const viewer of [page, child, third]) await presenceRoster(viewer, 3);
+
+  const sender = await child.evaluate(() => imageToClient(activeViewport(), { x: 60, y: 34 }));
+  await child.locator(PHOTO).dispatchEvent("pointermove", { clientX: sender.x, clientY: sender.y, pointerId: 1 });
+  const marker = page.locator('.presence-cursors [data-participant="' + followedId + '"]');
+  await marker.waitFor({ state: "visible" });
+  const waitForCursor = () => page.waitForFunction((id) => {
+    const node = document.querySelector('.presence-cursors [data-participant="' + id + '"]');
+    if (!node) return false;
+    const dot = node.querySelector("circle").getBoundingClientRect();
+    const at = imageToClient(activeViewport(), { x: 60, y: 34 });
+    return Math.abs(dot.x + dot.width / 2 - at.x) < 1 && Math.abs(dot.y + dot.height / 2 - at.y) < 1;
+  }, followedId);
+  await waitForCursor();
+
+  const area = await page.locator(PHOTO).boundingBox();
+  assert.ok(area);
+  await page.locator(PHOTO).dispatchEvent("wheel", {
+    deltaY: -10, ctrlKey: true, clientX: area.x + area.width / 3, clientY: area.y + area.height / 3,
+  });
+  const camera = () => page.evaluate(() => {
+    const { zoomMode, scale, panX, panY, rotation, flipH, flipV } = activeViewport();
+    return { zoomMode, scale, panX, panY, rotation, flipH, flipV };
+  });
+  const ownCamera = await camera();
+  assert.equal(ownCamera.zoomMode, "free");
+  await waitForCursor();
+  await page.locator("#presence-follow").selectOption(followedId);
+
+  // The other participant changes the room's frame. The followed viewer
+  // receives the ordinary link but does not author a presence edit.
+  await third.locator("#scrub").fill("0");
+  await frame(child, 0);
+  await page.waitForFunction(() => displayBinding.session.current().file !== displayBinding.lastPainted.file);
+  await frame(page, 1);
+  await marker.waitFor({ state: "hidden" });
+  await page.locator("#presence-follow").selectOption("");
+  await frame(page, 0);
+  await page.locator("#presence-follow").selectOption(followedId);
+  await frame(page, 1);
+
+  const wrong = await child.evaluate(() => window.ocelliPresenceSnapshot);
+  wrong.message.sequence += 1000;
+  wrong.message.presentation.file = 0xffffffff;
+  await replayPresence(third, wrong);
+  await child.locator("#ribbon-tab-image").click();
+  const rejectPreview = async (route) => {
+    if (route.request().headers()["x-ocelli-invert"] === "1") {
+      await route.fulfill({ status: 503, body: "Synthetic presence follow preview refused." });
+    } else await route.continue();
+  };
+  await page.route("**/preview", rejectPreview);
+  const refusal = page.waitForResponse((response) => new URL(response.url()).pathname === "/preview" && response.status() === 503);
+  await child.locator("#invert").click();
+  await refusal;
+  await page.waitForFunction(() => !displayBinding.apply);
+  await frame(page, 1);
+  await page.unroute("**/preview", rejectPreview);
+  await child.locator("#invert").click();
+  await frame(page, 0);
+  await child.locator("#invert").click();
+  await frame(page, 0, true);
+  assert.deepEqual(await camera(), ownCamera);
+  assert.equal(await page.evaluate(() => window.ocelliPresenceSnapshot.message.presentation.invert), false,
+    "following paints without advertising the selected participant's edit as the follower's own");
+
+  const departed = await child.evaluate(() => window.ocelliPresenceSnapshot);
+  await presencePanel(child);
+  await child.locator(displayPresenceCase.control).uncheck();
+  await presenceRoster(page, 2);
+  assert.equal(await page.locator("#presence-follow").inputValue(), "");
+  await replayPresence(third, departed);
+  // A later message from the surviving peer supplies a delivery barrier.
+  await page.evaluate(({ room, marker }) => {
+    const channel = new window.BroadcastChannel(room);
+    window.ocelliPresenceBarrier = false;
+    channel.onmessage = ({ data }) => {
+      if (data?.marker !== marker) return;
+      window.ocelliPresenceBarrier = true;
+      channel.close();
+    };
+  }, { room: departed.room, marker: "after-leave" });
+  await replayPresence(third, { room: departed.room, message: { marker: "after-leave" } });
+  await page.waitForFunction(() => window.ocelliPresenceBarrier);
+  await presenceRoster(page, 2);
+  assert.equal(await marker.count(), 0);
+
+  await child.locator(displayPresenceCase.control).check();
+  await presenceRoster(page, 3);
+  assert.equal(await page.locator('#presence-follow option[value="' + followedId + '"]').count(), 0);
+  assert.equal(await page.locator("#presence-follow").inputValue(), "");
+  await child.locator("#source-synthetic").click();
+  await frame(child, 0);
+  assert.equal(await child.locator(displayPresenceCase.control).isDisabled(), true);
+  await presenceRoster(page, 2);
+  await child.close();
+  await third.close();
+  await presenceRoster(page, 1);
+  if (await link.isHidden()) await displays(page);
+  await link.uncheck();
+  await page.locator("#source-synthetic").click();
+  await frame(page, 0);
+  await page.locator("#scrub").fill("1");
+  await frame(page, 1);
+  return { action, witness: { roster: [1, 2, 3], frameWithoutThirdPeer: 1, followedFrame: 0,
+    followedInvert: true, localCamera: true, cursorAligned: true, afterLeave: 2, freshIdentity: true,
+    sourceReplaced: true, refusedWrongSource: true, resumedRoomFrame: 0, recoveredPreview: true } };
 }
 
 async function refuseMovedLinkedRestore(page) {
@@ -853,6 +1022,7 @@ async function run() {
     await frame(page, 1);
     const linked = await linkedDisplay(page, target, server.url, physical);
     const annotations = await sharedAnnotations(page, target, server.url);
+    const presence = await displayPresence(page, screenInfos.find((screen) => screen.isPrimary), target, server.url);
     if (!physical) {
       const failedFrame = Buffer.from(await (await fetch(new URL("/synthetic/1", server.url))).arrayBuffer());
       const rejectSelected = async (route) => {
@@ -936,12 +1106,14 @@ async function run() {
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayLinkCase.workflow, ...linked }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayReportCase.workflow, ...report }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayAnnotationCase.workflow, ...annotations }));
+        console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayPresenceCase.workflow, ...presence }));
       }
     }
     console.log(`F-136 ${physical ? "physical displays" : "virtual displays"}: permission, enumeration, opening, placement and restoration passed in Chromium ${browser.version()}.`);
     console.log(`F-138 current-screen report and movement passed in Chromium ${browser.version()}.`);
     console.log(`F-137 linked window frame, window and polarity checks passed in Chromium ${browser.version()}.`);
     console.log(`F-155 annotation privacy, merge, removal and room checks passed in Chromium ${browser.version()}.`);
+    console.log(`F-156 participant, cursor and Follow checks passed in Chromium ${browser.version()}.`);
   } finally {
     await browser?.close();
     stopByPid(server.pid);
@@ -949,6 +1121,12 @@ async function run() {
 }
 
 export function verifyDisplayWitness(witness, workflow = displayCase.workflow) {
+  if (workflow === displayPresenceCase.workflow) {
+    assert.deepEqual(witness, { roster: [1, 2, 3], frameWithoutThirdPeer: 1, followedFrame: 0,
+      followedInvert: true, localCamera: true, cursorAligned: true, afterLeave: 2, freshIdentity: true,
+      sourceReplaced: true, refusedWrongSource: true, resumedRoomFrame: 0, recoveredPreview: true });
+    return;
+  }
   if (workflow === displayAnnotationCase.workflow) {
     assert.ok(["Opener edit", "Popup edit"].includes(witness.edit));
     assert.deepEqual(witness, { private: "Private", converged: ["Opener mark", "Popup mark"], edit: witness.edit,
@@ -992,7 +1170,7 @@ export function normalizeDisplays(stdout, { before, after, status: exit, signal 
   assert.equal(before.invocation, displayCase.invocation);
   assert.equal(before.script, displayCase.script);
   const packets = stdout.split(/\r?\n/u).filter((line) => line.startsWith(receiptPrefix));
-  const definitions = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase];
+  const definitions = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase, displayPresenceCase];
   assert.equal(packets.length, definitions.length);
   const viewerEvidence = packets.map((packet, index) => {
     const { workflow, action, witness, ...identity } = JSON.parse(packet.slice(receiptPrefix.length));

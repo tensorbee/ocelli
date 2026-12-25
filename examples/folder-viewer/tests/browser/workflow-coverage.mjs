@@ -2,7 +2,7 @@
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { displayAnnotationCase, displayCase, displayLinkCase, displayReportCase, verifyDisplayWitness } from "./displays.mjs";
+import { displayAnnotationCase, displayCase, displayLinkCase, displayPresenceCase, displayReportCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
 import { isChecksCase, isChecksWitness } from "./checks-case-receipts.mjs";
 import { isDocumentsCase, isDocumentsWitness } from "./documents-case-receipts.mjs";
@@ -116,7 +116,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -407,7 +407,7 @@ function validate({
         isDocumentsCase(key, item.invocation, item.case, item.source)), key,
         "document evidence belongs to its named local SR/KOS action");
     }
-    const displayDefinition = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase].find((entry) => entry.workflow === key);
+    const displayDefinition = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase, displayPresenceCase].find((entry) => entry.workflow === key);
     const displayPlacement = Boolean(displayDefinition);
     if (displayDefinition) {
       requireFact(row.control === displayDefinition.control && row.cases.length === 1 &&

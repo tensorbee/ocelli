@@ -11090,3 +11090,47 @@ and the separation of shared marks from the private store.
 
 **User-facing documentation.** README, Use, More and the changelog name
 the opt-in control and explain which marks are shared.
+
+## F-156, presence in linked viewers, completed 2026-12-25
+
+**What was built.** Compare's Participants panel lets each linked local
+viewer opt into presence, see the participant list, and share a cursor.
+Follow copies one participant's authored slice, scalar window and polarity.
+Each window controls its own pan, zoom, rotation and flips. Ending Follow
+through its control or a departing peer resumes ordinary linked presentation.
+Presence is scoped to the current connection and uses neither replica for
+history.
+
+**HLD sections implemented.** Section 37, ephemeral participant, cursor and
+follow state outside the CRDT. Existing stack placement supplies the
+coordinate conversions. Remote transport and authentication remain
+scheduled separately under F-157.
+
+**Deviations.** None new.
+
+**Crates / packages modified.** The folder viewer and its browser proof.
+
+**Tests added.** Five unit cases check challenge admission, independent
+cursor and view updates, duplicates, expiry, native window validity and
+reconnect. The Chromium proof exercises three live participants, cursor
+tracking after recipient zoom, ordinary room and Follow precedence,
+preview refusal and recovery, stale packets after leave, and source
+replacement. Coverage tests require the five registered display receipts.
+
+**Fixture provenance.** The existing synthetic local grayscale stack
+used by the display suite. No pixel or geometry formula was added.
+
+**Verification.** Chromium 151.0.7922.34 with virtual displays exercised
+the built viewer. The lazy display JavaScript grew from 11.22 kB to 14.27
+kB in the release Vite output. Presentation Wasm measured 128,845 bytes,
+equal to the S73 measurement.
+
+**Tier coverage.** Presence messages and overlays do not depend on the
+GPU tier. Acceptance uses the existing local CPU stack in real browser
+windows.
+
+**LLD updated.** Viewport presence admission, lifecycle, cursor
+projection and Follow ownership.
+
+**User-facing documentation.** README, Use, More and changelog explain the
+Participants control, independent camera and opting into presence.

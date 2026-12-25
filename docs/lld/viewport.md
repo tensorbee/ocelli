@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155, F-156
 **Last updated:** 2026-12-25
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -790,6 +790,22 @@ drawing. Undo, Redo and the Save marks and Load document lifecycle use the
 private state. Leaving or replacing the source closes
 the channel and removes the shared overlay. The shared replica exists in
 memory while a window participates.
+
+F-156 adds opt-in presence to Compare's linked local room. An independent
+browser channel carries a participant's latest locally authored
+presentation and acquired-frame cursor. A receiver admits a peer through
+a fresh reply, then accepts ordered snapshots while the peer is live.
+A participant ID is scoped to one enablement. The roster expires silent
+peers and does not use the presentation or annotation replicas for history.
+
+The cursor uses the same image projection as the local mark tools. Its
+position is visible only while the receiver displays the admitted frame
+from the cursor record. Follow uses a selected participant's painted frame,
+window and polarity. The receiver's camera remains local. While following,
+the usual presentation replica still merges room changes, and its paint
+is suppressed. A followed paint does not become an authored presence edit.
+Stopping Follow aborts its pending preview. Leaving the room or replacing
+the source removes the overlay and closes the presence channel.
 
 F-138's Inspect report reads ScreenDetails on request in each window. It
 reports the current display label, CSS dimensions, pixel ratio, colour

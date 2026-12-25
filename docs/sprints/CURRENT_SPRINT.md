@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-156 | E37.3 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | pending |
+| F-156 | E37.3 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | done |
 
 ## What this sprint is
 
