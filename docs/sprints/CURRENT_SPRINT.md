@@ -1,44 +1,40 @@
-# Current sprint, S70
+# Current sprint, S71
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s70`
-**Opened**: 2026-12-24
-**Goal**: Build a reproducibility harness for browser, desktop and server rendering.
+**Branch**: `sprint/s71`
+**Opened**: 2026-12-25
+**Goal**: Divergence measurement and reporting for attested rendering.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-152 | E36.3 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w | carried |
+| F-153 | E36.4 | Divergence measurement and reporting | Rust | 6w | carried |
 
 ## What this sprint is
 
-Use the same source frame and presentation to exercise the production
-render targets. Record the applied state, engine and pipeline identities,
-and pre-display output for each target.
+F-153 will measure and report divergence using matched browser, desktop and
+server results from the F-152 reproducibility harness. The operator approved
+holding F-153 until that harness is delivered.
 
 ## What is carried in
 
-S69 closed locally at tag `s69` with F-150 complete.
-No stories carried forward.
+S70 closed locally at tag `s70` with F-152 carried until the production
+server target F-169 and the native desktop render route scheduled with F-186
+are available. F-152 keeps its original S70 allocation.
 
 ## Dependency order
 
-F-152 needs the F-169 headless wgpu server render target and the native
-desktop render route scheduled with F-186. Both are pending. F-153,
-originally allocated to S71, follows F-152.
+F-153 depends on F-152, which remains pending in the backlog.
 
-## Carried forward from S70
+## Carried forward from S71
 
-- **F-152** The operator approved deferral until production server and desktop render routes are available. Schedule F-153 after F-152 is delivered.
+- **F-153** The operator approved deferral from S71 until F-152 delivers the production cross-target reproducibility harness.
 
 ## The defect class this sprint is exposed to
 
-A harness can compare a stale frame or a browser canvas after display
-compositing. It can also misattribute a native fallback to the server
-target when there is no server render result.
+A report can understate divergence if it silently drops a missing target or
+combines outputs from different inputs or presentations.
 
 ## What done means
 
-Exercise the declared production targets on the same inputs. Verify that
-each result identifies its actual target and applied presentation, and
-capture the pre-display output for the comparison. A missing target stays
-visible as an unmet acquisition requirement.
+Measure divergence across the three production targets on matched workloads
+and publish the observed bound with its coverage.
