@@ -29,6 +29,7 @@ crates/ocelli-wasm/pkg/
 crates/ocelli-wasm/pkg-decode/
 crates/ocelli-wasm/pkg-checks/
 crates/ocelli-wasm/pkg-waveform/
+crates/ocelli-wasm/pkg-presentation/
 crates/ocelli-wasm/pkg-document/
 # F-203. The volume worker's pack, built by bin/ocelli.sh wasm-volume.
 crates/ocelli-wasm/pkg-volume/

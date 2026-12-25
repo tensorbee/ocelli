@@ -1,5 +1,5 @@
 import type { DisplaySessionTicket } from "./display-session.js";
-export { connectDisplaySession } from "./display-session.js";
+export { connectDisplaySession, loadDisplayReplica } from "./display-session.js";
 export { manageDisplayReport } from "./display-report.js";
 
 export type ManagedScreen = Screen & EventTarget & {
@@ -27,7 +27,7 @@ type Layout = { version: 1; screens: string[]; windows: Placement[] };
 type Pending = {
   source: Source | null;
   current: () => boolean;
-  connect?: () => DisplaySessionTicket | false;
+  connect?: (current: () => boolean) => Promise<DisplaySessionTicket | false>;
   screen: string;
   requiredBounds: Bounds | null;
   timer: number;
@@ -37,7 +37,7 @@ declare global {
   interface Window {
     getScreenDetails?: () => Promise<Details>;
     ocelliDisplayHandoff?: {
-      take(child: Window, screen: string, bounds: Bounds): Source | null | false;
+      take(child: Window, screen: string, bounds: Bounds): Promise<Source | null | false>;
     };
   }
 }
@@ -116,7 +116,7 @@ function readLayout(): Layout | null | false {
 
 export function manageDisplays(
   panel: HTMLElement,
-  readSource: () => { source: Source | null; current: () => boolean; connect?: () => DisplaySessionTicket | false } | string,
+  readSource: () => { source: Source | null; current: () => boolean; connect?: (current: () => boolean) => Promise<DisplaySessionTicket | false> } | string,
 ): void {
   const select = panel.querySelector<HTMLSelectElement>("#display-choice");
   const detect = panel.querySelector<HTMLButtonElement>("#display-detect");
@@ -224,8 +224,9 @@ export function manageDisplays(
     }
   });
 
+  let handoffEpoch = 0;
   window.ocelliDisplayHandoff = {
-    take(child, key, actual) {
+    async take(child, key, actual) {
       const launch = pending.get(child);
       if (!launch) return false;
       pending.delete(child);
@@ -244,12 +245,21 @@ export function manageDisplays(
         note("The source changed before the viewer window opened. Open it again.");
         return false;
       }
-      const session = launch.connect?.();
-      if (session === false) {
-        note("The linked stack changed before the viewer window opened. Open it again.");
+      windows.set(key, child);
+      const epoch = handoffEpoch;
+      const current = () => {
+        const now = viewerBounds(child);
+        return handoffEpoch === epoch && launch.current() && windows.get(key) === child &&
+          now !== null && bounded(screen, now) && (!required || sameBounds(now, required)) &&
+          details?.screens.some((entry) => screenKey(entry) === key) === true;
+      };
+      const session = await launch.connect?.(current);
+      if (session === false || !current()) {
+        if (windows.get(key) === child) windows.delete(key);
+        syncButtons();
+        note("The linked stack changed or could not start. Open the viewer window again.");
         return false;
       }
-      windows.set(key, child);
       syncButtons();
       note("Viewer window placed on " + label(screen) + ".");
       return session && launch.source ? { ...launch.source, session } : launch.source;
@@ -330,6 +340,7 @@ export function manageDisplays(
     }
   });
   window.addEventListener("pagehide", () => {
+    handoffEpoch += 1;
     for (const launch of pending.values()) window.clearTimeout(launch.timer);
     pending.clear();
   });
@@ -344,7 +355,7 @@ export async function takeDisplaySource(): Promise<Source | null | false> {
     const details = await window.getScreenDetails?.();
     if (!details) return false;
     const handoff = (window.opener as Window | null)?.ocelliDisplayHandoff;
-    return handoff ? handoff.take(window, screenKey(details.currentScreen), windowBounds(window)) : false;
+    return handoff ? await handoff.take(window, screenKey(details.currentScreen), windowBounds(window)) : false;
   } catch {
     return false;
   } finally {

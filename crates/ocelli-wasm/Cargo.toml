@@ -117,6 +117,8 @@ default = ["render-worker"]
 # Lazy browser conformance. The decode worker keeps remote source ownership.
 conformance-worker = ["dep:ocelli-dicom"]
 waveform-worker = ["dep:ocelli-dicom"]
+# F-154. The Compare linked-window adapter loads this metadata-only module.
+presentation-worker = ["dep:ocelli-viewport"]
 render-worker = [
   "dep:ocelli-render",
   "dep:ocelli-viewport",

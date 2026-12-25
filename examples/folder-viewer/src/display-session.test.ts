@@ -25,47 +25,65 @@ class Port {
 }
 
 const base: DisplayPresentation = {
-  file: 0, frame: 0, center: 40, width: 400, fn: "LINEAR", invert: false,
+  file: 0, frame: 0, series: { file: 0, frame: 0 }, center: 40, width: 400, fn: "LINEAR", invert: false,
 };
-const earlierActor = "00000000-0000-4000-8000-000000000001";
-const laterActor = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+
+const state = (record: string) => ({ version: 2, kind: "state", state: record });
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("applies the greatest valid revision, breaks simultaneous ties, and suppresses an equal paint", () => {
+it("routes bounded peer state through the reducer and does not republish a peer paint", () => {
   vi.stubGlobal("BroadcastChannel", Port);
+  const applied = { ...base, invert: true };
+  const local = { ...applied, frame: 1 };
+  const admission = { selection: { file: 0, frame: 0 }, series: base.series,
+    window_series: base.series, invert_series: base.series };
+  const replica = {
+    admission: vi.fn().mockReturnValue(JSON.stringify(admission)),
+    state: vi.fn().mockReturnValue("seed"),
+    presentation: vi.fn().mockReturnValue(JSON.stringify(base)),
+    merge: vi.fn().mockReturnValue(false),
+    publish: vi.fn().mockReturnValue(true),
+    free: vi.fn(),
+  };
   const apply = vi.fn();
-  const founder = connectDisplaySession(base, vi.fn());
-  const child = connectDisplaySession(founder.ticket(), apply);
+  const session = connectDisplaySession(() => replica, {
+    room: "test-room", state: "seed", presentation: base,
+  }, (source) => source.selection.file === 0, apply);
+  if (!session) throw new Error("expected linked room");
   const port = Port.latest;
-  expect(port.name).toBe("ocelli.display." + founder.ticket().room);
-  expect(port.sent).toEqual([{ version: 1, kind: "join" }]);
-  const next = { ...base, frame: 1 };
-  const newest = { ...base, frame: 2 };
-  function update(clock: number, actor: string, presentation: unknown) {
-    port.receive({ version: 1, kind: "state", revision: { clock, actor, presentation } });
-  }
-  update(2, earlierActor, next);
-  update(2, laterActor, newest);
-  update(2, earlierActor, base);
-  update(1, laterActor, base);
-  update(3, laterActor, { ...base, width: 0 });
-  update(3, laterActor, { ...base, width: Number.MIN_VALUE, fn: "LINEAR_EXACT" });
-  update(2, laterActor, base);
-  expect(apply.mock.calls).toEqual([[next], [newest]]);
-  // A layout repaint can repeat the previous local image while an incoming
-  // draw is still pending. It has no new intent to publish.
-  child.publish(base);
-  expect(child.ticket().revision.presentation).toEqual(newest);
+  expect(port.name).toBe("ocelli.display.test-room");
+  expect(port.sent).toEqual([{ version: 2, kind: "join" }]);
+  port.receive({ version: 1, kind: "state", state: "legacy" });
+  port.receive(state("x".repeat(4097)));
+  expect(replica.merge).not.toHaveBeenCalled();
+
+  replica.admission.mockReturnValueOnce(JSON.stringify({ ...admission, selection: { file: 99, frame: 0 } }));
+  port.receive(state("wrong-source"));
+  expect(replica.merge).not.toHaveBeenCalled();
+  port.receive(state("invalid"));
+  expect(apply).not.toHaveBeenCalled();
+  replica.merge.mockReturnValueOnce(true);
+  replica.presentation.mockReturnValue(JSON.stringify(applied));
+  port.receive(state("valid"));
+  expect(apply).toHaveBeenCalledExactlyOnceWith(applied);
+  expect(session.current()).toEqual(applied);
+  session.publish(base);
+  session.publish(applied, true);
+  expect(replica.publish).not.toHaveBeenCalled();
   expect(port.sent).toHaveLength(1);
-  child.publish(newest);
-  expect(port.sent).toHaveLength(1);
-  child.publish(next);
-  expect(child.ticket().revision.clock).toBe(3);
-  expect(port.sent).toHaveLength(2);
-  child.close();
-  update(4, laterActor, base);
-  expect(apply.mock.calls).toEqual([[next], [newest]]);
+
+  replica.state.mockReturnValue("local-record");
+  replica.presentation.mockReturnValue(JSON.stringify(local));
+  session.publish(local);
+  expect(replica.publish).toHaveBeenCalledExactlyOnceWith(JSON.stringify(applied), JSON.stringify(local));
+  expect(port.sent.at(-1)).toEqual(state("local-record"));
+  expect(session.ticket()).toEqual({ room: "test-room", state: "local-record", presentation: local });
+  session.close();
+  session.close();
+  port.receive(state("late"));
+  expect(replica.merge).toHaveBeenCalledTimes(2);
+  expect(replica.free).toHaveBeenCalledTimes(1);
+  expect(session.ticket()).toBe(false);
   expect(port.closed).toBe(true);
-  founder.close();
 });

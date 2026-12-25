@@ -1,40 +1,38 @@
-# Current sprint, S71
+# Current sprint, S72
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s71`
+**Branch**: `sprint/s72`
 **Opened**: 2026-12-25
-**Goal**: Divergence measurement and reporting for attested rendering.
+**Goal**: CRDT over viewport presentation state.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-153 | E36.4 | Divergence measurement and reporting | Rust | 6w | carried |
+| F-154 | E37.1 | CRDT over viewport presentation state | Rust+TS | 12w | done |
 
 ## What this sprint is
 
-F-153 will measure and report divergence using matched browser, desktop and
-server results from the F-152 reproducibility harness. The operator approved
-holding F-153 until that harness is delivered.
+Synchronise viewport presentation state through the presentation deltas
+exposed by the Rust viewport crate. Exercise the changed state through the
+showcase viewer's existing Navigate, Image and Compare controls.
 
 ## What is carried in
 
-S70 closed locally at tag `s70` with F-152 carried until the production
-server target F-169 and the native desktop render route scheduled with F-186
-are available. F-152 keeps its original S70 allocation.
+S71 closed locally at tag `s71` with F-153 carried until F-152 delivers the
+cross-target reproducibility harness. F-152 remains carried from S70, pending
+the production server and desktop render routes.
 
 ## Dependency order
 
-F-153 depends on F-152, which remains pending in the backlog.
-
-## Carried forward from S71
-
-- **F-153** The operator approved deferral from S71 until F-152 delivers the production cross-target reproducibility harness.
+F-154 depends on F-050 presentation-state serialisation, which is done.
 
 ## The defect class this sprint is exposed to
 
-A report can understate divergence if it silently drops a missing target or
-combines outputs from different inputs or presentations.
+Concurrent edits, duplicate delivery and different delivery orders can leave
+participants with different presentation state for the same viewport. Applying
+a received delta can also cause the viewer to send the same change back.
 
 ## What done means
 
-Measure divergence across the three production targets on matched workloads
-and publish the observed bound with its coverage.
+Demonstrate that participants given the same presentation deltas converge and
+that the showcase controls display the resulting viewport state. Keep session
+transport and authentication outside the Rust viewport crate.

@@ -3884,7 +3884,8 @@
       "workflow": "display-window-session",
       "moreRow": "display-calibration",
       "features": [
-        "F-137"
+        "F-137",
+        "F-154"
       ],
       "delivery": "partial",
       "sources": [

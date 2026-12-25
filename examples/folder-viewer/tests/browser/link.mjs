@@ -110,7 +110,7 @@ function slice({ sop, series, number, instance, position, orientation }) {
 }
 
 /** Series 1 and 3 axial at z = 0 to 3, series 2 coronal at y = 0 to 24, rows covering z 31 to 0. */
-function writeFolder(folder) {
+export function writeFolder(folder) {
   const series = [
     { number: 1, orientation: "1\\0\\0\\0\\1\\0", position: (k) => `0\\0\\${k}` },
     { number: 2, orientation: "1\\0\\0\\0\\0\\-1", position: (k) => `0\\${k * 8}\\31` },

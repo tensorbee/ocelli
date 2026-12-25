@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { observeImagesControl } from "./rendered-workflows.mjs";
 import { observeServedAssets, receiptPrefix } from "./workflow-case-receipts.mjs";
 import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { writeFolder } from "./link.mjs";
 
 /* global localStorage */
 
@@ -90,7 +93,12 @@ async function popup(page, button, target, index) {
     page.getByRole("button", { name: button, exact: true }).click(),
   ]);
   child.setDefaultTimeout(15000);
-  await frame(child, index);
+  try {
+    await frame(child, index);
+  } catch (error) {
+    throw new Error(`Popup stalled. Opener: ${await page.locator("#display-status").textContent()}. ` +
+      `Child: ${await child.locator("#status").textContent()}`, { cause: error });
+  }
   const childScreen = await child.evaluate(async () => {
     const { currentScreen } = await window.getScreenDetails();
     return { left: currentScreen.left, top: currentScreen.top };
@@ -98,6 +106,104 @@ async function popup(page, button, target, index) {
   assert.deepEqual(childScreen, { left: target.left, top: target.top }, "child occupies the requested display");
   await status(page, "Viewer window placed on");
   return { child, childScreen };
+}
+
+async function holdPresentationMessages(page) {
+  await page.evaluate(() => {
+    const send = window.BroadcastChannel.prototype.postMessage;
+    const held = [];
+    let blocking = true;
+    let sent = 0;
+    window.BroadcastChannel.prototype.postMessage = function (message) {
+      if (this.name.startsWith("ocelli.display.") && message.kind === "state") {
+        sent += 1;
+        if (blocking) {
+          held.push([this, message]);
+          return;
+        }
+      }
+      send.call(this, message);
+    };
+    window.ocelliPresentationMessages = held;
+    window.ocelliReleasePresentation = () => {
+      blocking = false;
+      for (const [port, message] of held) send.call(port, message);
+      return held.length;
+    };
+    window.ocelliStopPresentationObservation = () => {
+      window.BroadcastChannel.prototype.postMessage = send;
+      return sent;
+    };
+    window.ocelliInjectWrongSeries = () => {
+      const [port, message] = held[0];
+      const wrong = JSON.parse(message.state);
+      wrong.selection.version.clock += 1000;
+      wrong.selection.value.file = 0xffffffff;
+      send.call(port, { ...message, state: JSON.stringify(wrong) });
+    };
+  });
+}
+
+async function refuseMovedLinkedRestore(page) {
+  const pattern = "**/lib/ocelli-presentation/ocelli_wasm.js";
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const delay = async (route) => {
+    await held;
+    await route.continue();
+  };
+  await page.route(pattern, delay);
+  try {
+    const [child] = await Promise.all([
+      page.waitForEvent("popup"), page.waitForRequest((request) => request.url().endsWith("/ocelli-presentation/ocelli_wasm.js")),
+      page.getByRole("button", { name: "Restore viewer window", exact: true }).click(),
+    ]);
+    await shiftWindow(page.context(), child, 18);
+    release();
+    await child.waitForFunction(() =>
+      document.getElementById("status").textContent === "The opener could not confirm placement of this viewer window.");
+    assert.equal(await child.locator("#scrub").isDisabled(), true);
+    await child.close();
+  } finally {
+    release();
+    await page.unroute(pattern, delay);
+  }
+}
+
+async function cameraAcrossSeries(page) {
+  const folder = await mkdtemp(join(tmpdir(), "ocelli-linked-camera-"));
+  const waitForSeries = (peer, prefix) => peer.waitForFunction((name) =>
+    activeViewport()?.paintedFile?.name.startsWith(name), prefix);
+  let child;
+  try {
+    writeFolder(folder);
+    await page.locator("#folder").setInputFiles(folder);
+    await waitForSeries(page, "s1-");
+    await page.getByRole("checkbox", { name: "Link viewer windows", exact: true }).check();
+    [child] = await Promise.all([
+      page.waitForEvent("popup"),
+      page.getByRole("button", { name: "Open viewer window", exact: true }).click(),
+    ]);
+    await waitForSeries(child, "s1-");
+    const point = await child.locator(PHOTO).boundingBox();
+    assert.ok(point);
+    await child.locator(PHOTO).dispatchEvent("wheel", {
+      deltaY: -10, ctrlKey: true, clientX: point.x + point.width / 3, clientY: point.y + point.height / 3,
+    });
+    const camera = (peer) => peer.evaluate(() => {
+      const { zoomMode, scale, panX, panY } = activeViewport();
+      return { zoomMode, scale, panX, panY };
+    });
+    const before = await camera(child);
+    assert.equal(before.zoomMode, "free");
+    assert.notEqual(before.panX, 0);
+    await page.locator("#series-list button", { hasText: "#3" }).click();
+    await waitForSeries(child, "s3-");
+    assert.deepEqual(await camera(child), before);
+  } finally {
+    await child?.close();
+    await rm(folder, { recursive: true, force: true });
+  }
 }
 
 async function linkedDisplay(page, target, url, physical) {
@@ -124,6 +230,7 @@ async function linkedDisplay(page, target, url, physical) {
   });
   const link = page.getByRole("checkbox", { name: "Link viewer windows", exact: true });
   await link.check({ timeout: 4000 });
+  if (!physical) await refuseMovedLinkedRestore(page);
   const { child } = await popup(page, "Open viewer window", target, 1);
   await page.locator("#scrub").fill("0");
   await frame(child, 0);
@@ -171,7 +278,39 @@ async function linkedDisplay(page, target, url, physical) {
   await frame(page, 1, false, 236);
   await child.keyboard.press("1");
   await frame(page, 1);
+  let concurrentPresentation = false;
+  let independentCamera = false;
   if (!physical) {
+    await page.locator("#scrub").fill("0");
+    await frame(child, 0);
+    await Promise.all([holdPresentationMessages(page), holdPresentationMessages(child)]);
+    await page.locator("#scrub").fill("1");
+    await frame(page, 1);
+    await child.keyboard.press("2");
+    // Wait for a committed message from each actual window before either
+    // receives the other's update. The first frame's watched pixel is air.
+    for (const peer of [page, child]) {
+      await peer.waitForFunction(() => window.ocelliPresentationMessages.length === 1);
+    }
+    await page.evaluate(() => window.ocelliInjectWrongSeries());
+    const released = await Promise.all([page, child].map((peer) =>
+      peer.evaluate(() => window.ocelliReleasePresentation())));
+    assert.deepEqual(released, [1, 1]);
+    await frame(child, 1, false, 236);
+    await frame(page, 1, false, 236);
+    const sent = await Promise.all([page, child].map((peer) =>
+      peer.evaluate(() => window.ocelliStopPresentationObservation())));
+    assert.deepEqual(sent, [1, 1], "both peer paints complete without publishing an echo");
+    concurrentPresentation = true;
+    await child.locator("#ribbon-tab-image").click();
+    await child.locator("#flip-h").click();
+    assert.equal(await child.locator("#flip-h.active").count(), 1);
+    assert.equal(await page.locator("#flip-h.active").count(), 0);
+    await child.locator("#flip-h").click();
+    independentCamera = true;
+    await child.keyboard.press("1");
+    await frame(page, 1);
+
     let observed;
     const refused = new Promise((resolve) => { observed = resolve; });
     const reject = async (route) => {
@@ -191,7 +330,10 @@ async function linkedDisplay(page, target, url, physical) {
     await frame(child, 0);
     await child.unroute("**/preview", reject);
     await child.locator("#scrub").fill("1");
-    await frame(child, 1);
+    await frame(child, 1, true);
+    await child.locator("#ribbon-tab-image").click();
+    await child.locator("#invert").click();
+    await frame(page, 1);
     await page.locator("#ribbon-tab-compare").click();
     if (await page.locator("#display-panel").isHidden()) await page.locator("#display-controls").click();
   }
@@ -251,7 +393,14 @@ async function linkedDisplay(page, target, url, physical) {
     await frame(page, 1);
   }
   await link.uncheck();
-  return { action, witness: { forward, reverse, reopenedFrame, replacedFrame, inverted: true, windowChanged: true } };
+  if (!physical) {
+    await cameraAcrossSeries(page);
+    await page.locator("#source-synthetic").click();
+    await frame(page, 0);
+    await page.locator("#scrub").fill("1");
+    await frame(page, 1);
+  }
+  return { action, witness: { forward, reverse, reopenedFrame, replacedFrame, inverted: true, windowChanged: true, concurrentPresentation, independentCamera, cameraAcrossSeries: !physical, refusedMovedRestore: !physical } };
 }
 
 async function enableDisplayReport(page) {
@@ -608,7 +757,7 @@ async function run() {
 
 export function verifyDisplayWitness(witness, workflow = displayCase.workflow) {
   if (workflow === displayLinkCase.workflow) {
-    assert.deepEqual(witness, { forward: 0, reverse: 1, reopenedFrame: 1, replacedFrame: 0, inverted: true, windowChanged: true });
+    assert.deepEqual(witness, { forward: 0, reverse: 1, reopenedFrame: 1, replacedFrame: 0, inverted: true, windowChanged: true, concurrentPresentation: true, independentCamera: true, cameraAcrossSeries: true, refusedMovedRestore: true });
     return;
   }
   if (workflow === displayReportCase.workflow) {

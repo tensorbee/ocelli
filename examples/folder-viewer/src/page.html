@@ -8604,7 +8604,7 @@ function loadSeries(vp, key, linked) {
   vp.displayFilter = 0;
   vp.seriesKey = key;
   if (!vp.paintedImage) { vp.shownWindow = null; vp.paletteFallback = false; }
-  vp.zoomMode = "fit";
+  if (!linked?.grey) vp.zoomMode = "fit";
   vp.layoutDirty = true;
   vp.overrideWindow = null;
   vp.draftWindow = null;
@@ -9542,7 +9542,7 @@ async function showIndex(vp, next, replaceRaySource = false, linked) {
     // this cached grey. The key is read again at the synchronous adopt, so
     // it is the key the hit was taken under (review pass 6, D1).
     if (!paintHeld(vp)) {
-      const adopted = applyGrey(vp, hit, image, key);
+      const adopted = applyGrey(vp, hit, image, key, linked?.grey === hit);
       schedulePrefetch(vp);
       return adopted;
     }
@@ -10000,7 +10000,7 @@ function chooseInterpolation(vp, mode) {
   pumpMain(vp);
 }
 
-function applyGrey(vp, grey, image, key) {
+function applyGrey(vp, grey, image, key, fromPeer = false) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (image !== currentImage(vp)) return false;
   // A remote frame owns the cell: no local grey is adopted over it, and an
@@ -10010,7 +10010,7 @@ function applyGrey(vp, grey, image, key) {
   // is adopted over it, however late the fetch returns.
   if (mprCell(vp)) return false;
   if (!drawGrey(vp, grey)) return false;
-  const adopted = adoptGrey(vp, grey, image, key);
+  const adopted = adoptGrey(vp, grey, image, key, fromPeer);
   // F-283 slice B, review D1. The lens renders here, after adoptGrey wrote
   // vp.grey, because the disc re-renders from the image's own bytes when
   // the frame or window changes. Rendered from drawGrey instead, it read
@@ -10025,7 +10025,7 @@ function applyGrey(vp, grey, image, key) {
 // grid tile zero was actually written. Preparing a hidden raster is no commit.
 // `key` is the cache key the request that produced this grey was built under,
 // captured at the send.
-function adoptGrey(vp, grey, image, key) {
+function adoptGrey(vp, grey, image, key, fromPeer = false) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (remoteOwns(vp)) return false;
   if (image !== currentImage(vp)) return false;
@@ -10140,7 +10140,7 @@ function adoptGrey(vp, grey, image, key) {
     syncKey();
     showSentence();
   }
-  publishDisplayPresentation(vp, image, key);
+  publishDisplayPresentation(vp, image, key, fromPeer);
   return true;
 }
 
@@ -25230,12 +25230,42 @@ function displayPresentation(binding, image, paintedKey) {
   if (!displayStack(vp, image) || !vp.shownWindow ||
       !vp.shownWindow.center || !vp.shownWindow.width) return null;
   const file = files.indexOf(image.file);
-  if (file < 0) return null;
+  const series = displaySeriesIdentity(files, seriesByKey.get(image.seriesKey));
+  if (file < 0 || !series) return null;
   return {
-    file, frame: image.frame,
+    file, frame: image.frame, series,
     center: Number(vp.shownWindow.center), width: Number(vp.shownWindow.width),
     fn: vp.shownWindow.fn, invert: paintedKey.split("\0")[3] === "1",
   };
+}
+
+function displaySeriesIdentity(files, series) {
+  const first = series?.images[0];
+  const file = first ? files.indexOf(first.file) : -1;
+  return file < 0 ? null : { file, frame: first.frame };
+}
+
+function displaySelection(files, frame) {
+  const file = files[frame.file];
+  if (!file) return null;
+  for (const series of seriesList) {
+    const index = series.images.findIndex((image) => image.file === file && image.frame === frame.frame);
+    if (index >= 0) return { series, index, image: series.images[index] };
+  }
+  return null;
+}
+
+function sameDisplaySeries(left, right) {
+  return left?.file === right.file && left.frame === right.frame;
+}
+
+function admitsDisplaySource(vp, files, state) {
+  const selected = displaySelection(files, state.selection);
+  if (!selected || !displayStack(vp, selected.image) ||
+      !sameDisplaySeries(displaySeriesIdentity(files, selected.series), state.series)) return false;
+  return [state.window_series, state.invert_series].every((scope) =>
+    sameDisplaySeries(state.series, scope) || seriesList.some((series) =>
+      sameDisplaySeries(displaySeriesIdentity(files, series), scope)));
 }
 
 function displayWindowFields(state) {
@@ -25260,13 +25290,10 @@ async function applyDisplayPresentation(binding, state) {
     closeDisplaySession();
     return;
   }
-  const file = files[state.file];
-  if (!file) return;
-  const series = seriesList.find((row) => row.images.some((image) => image.file === file && image.frame === state.frame));
-  if (!series) return;
-  const index = series.images.findIndex((image) => image.file === file && image.frame === state.frame);
-  const image = series.images[index];
-  if (!displayStack(vp, image)) return;
+  const selected = displaySelection(files, state);
+  if (!selected) return;
+  const { series, index, image } = selected;
+  if (!sameDisplaySeries(displaySeriesIdentity(files, series), state.series) || !displayStack(vp, image)) return;
   binding.apply?.abort();
   const run = new AbortController();
   binding.apply = run;
@@ -25276,11 +25303,11 @@ async function applyDisplayPresentation(binding, state) {
   const trial = () => ({
     ...vp, ...displayWindowFields(state), seriesKey: series.key, viewIndex: index,
     ...(replacesSeries ? {
-      loadToken: vp.loadToken + 1, displayFilter: 0, interpolation: 0, interpTrial: null, zoomMode: "fit",
+      loadToken: vp.loadToken + 1, displayFilter: 0, interpolation: 0, interpTrial: null,
     } : {}),
   });
   const current = () => !run.signal.aborted && displayBinding === binding && binding.generation === currentGeneration &&
-    binding.session.ticket().revision.presentation === state &&
+    binding.session.current() === state &&
     vp.loadToken === localLoad && vp.windowChoice === localChoice && currentImage(vp) === source &&
     displayStack(vp, source);
   try {
@@ -25307,17 +25334,19 @@ async function applyDisplayPresentation(binding, state) {
   }
 }
 
-function publishDisplayPresentation(vp, image, key) {
+function publishDisplayPresentation(vp, image, key, fromPeer) {
   const binding = displayBinding;
   if (!binding || binding.vp !== vp || binding.generation !== currentGeneration) return;
   const presentation = displayPresentation(binding, image, key);
-  if (presentation) binding.session.publish(presentation);
+  if (presentation) binding.session.publish(presentation, fromPeer);
 }
 
-function bindDisplaySession(module, vp, files, initial) {
+function bindDisplaySession(module, create, vp, files, initial) {
   closeDisplaySession();
   const binding = { vp, files, generation: currentGeneration, session: null, apply: null };
-  binding.session = module.connectDisplaySession(initial, (state) => applyDisplayPresentation(binding, state));
+  binding.session = module.connectDisplaySession(create, initial,
+    (state) => admitsDisplaySource(vp, files, state), (state) => applyDisplayPresentation(binding, state));
+  if (!binding.session) return null;
   displayBinding = binding;
   document.getElementById("display-link").checked = true;
   return binding.session;
@@ -25339,13 +25368,18 @@ function displaySource(module) {
     if (!window.BroadcastChannel) return "Viewer window linking is unavailable in this browser.";
     const seed = displayPresentation({ vp, files }, image, vp.paintedKey);
     if (!seed || !displayStack(vp, currentImage(vp))) return "Choose a grayscale stack with a scalar window before linking viewer windows.";
-    return { current, source, connect: () => {
-      if (!displayLink.checked || !displayStack(vp, currentImage(vp))) return false;
-      const live = displayPresentation({ vp, files }, vp.paintedImage, vp.paintedKey);
-      if (!live) return false;
-      const session = displayBinding?.vp === vp && displayBinding.generation === generation
-        ? displayBinding.session : bindDisplaySession(module, vp, files, live);
-      return session.ticket();
+    return { current, source, connect: async (admitted) => {
+      try {
+        const create = await module.loadDisplayReplica();
+        if (!admitted() || !displayLink.checked || !displayStack(vp, currentImage(vp))) return false;
+        const live = displayPresentation({ vp, files }, vp.paintedImage, vp.paintedKey);
+        if (!live) return false;
+        const session = displayBinding?.vp === vp && displayBinding.generation === generation
+          ? displayBinding.session : bindDisplaySession(module, create, vp, files, live);
+        return session?.ticket() ?? false;
+      } catch {
+        return false;
+      }
     } };
   }
   return seriesList.length || restoredSource?.files.length || displayLink?.checked
@@ -25407,15 +25441,17 @@ if (window.location?.hash === "#display-window") {
       return;
     }
     if (!source) return;
+    const create = source.session && window.BroadcastChannel ? await module.loadDisplayReplica() : null;
+    if (generation !== currentGeneration) return;
     sourceMode = source.mode;
     markSource();
-    const state = source.session?.revision.presentation;
+    const state = source.session?.presentation;
     const selection = state ? { file: source.files[state.file], frame: state.frame } : source.selected;
-    const linked = state && window.BroadcastChannel ? {
+    const linked = state && create ? {
       state, join: (vp) => {
         const files = restoredSource.files;
         const accepted = displayPresentation({ vp, files }, vp.paintedImage, vp.paintedKey);
-        if (accepted) bindDisplaySession(module, vp, files, source.session).publish(accepted);
+        if (accepted) bindDisplaySession(module, create, vp, files, source.session)?.publish(accepted, true);
       },
     } : null;
     if (!await readFolder(source.files, selection, linked)) return;

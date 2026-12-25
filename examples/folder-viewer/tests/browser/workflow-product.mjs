@@ -33,7 +33,8 @@ function assetsFor(profile) {
     ].map(name => [`/lib/ocelli-core/${name}.js`, `packages/core/dist/${name}.js`]),
   ];
   const packages = [["ocelli-wasm", "pkg"], ["ocelli-wasm-decode", "pkg-decode"],
-    ["ocelli-volume", "pkg-volume"], ["ocelli-wasm-checks", "pkg-checks"]];
+    ["ocelli-volume", "pkg-volume"], ["ocelli-wasm-checks", "pkg-checks"],
+    ["ocelli-presentation", "pkg-presentation"]];
   if (profile === "equipped-native") {
     for (const name of ["video.worker", "video-folder-page", "video-folder", "video-folder.worker",
       "video-protocol", "video-outcome", "video-query", "viewport", "dicomweb"]) {
