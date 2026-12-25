@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155
 **Last updated:** 2026-12-25
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -774,6 +774,22 @@ when a peer preview is refused. A later local change can prompt a retry of
 compatible peer state. Replacing the source or leaving a page frees the
 replica and closes its channel. A fresh popup takes the live replica from a
 surviving reader. Each viewport owns its normal rendering and camera.
+
+F-155 adds a separate, opt-in annotation channel keyed by the admitted
+local room. New manual marks that the annotation codec can serialize
+send the tracking UID, file and frame ordinals and their SR content
+group. The receiving window admits the frame against its own source,
+validates the group and rebuilds its own geometry and measurements. The
+32 KiB operation limit includes the group and its version. The metadata
+Wasm replica orders edits to each tracking UID by logical clock and actor.
+An accepted removal defeats later or delayed puts for that UID. Joining
+replays individual winning operations and removals from live participants.
+
+The viewer overlays shared groups onto the private annotation state for
+drawing. Undo, Redo and the Save marks and Load document lifecycle use the
+private state. Leaving or replacing the source closes
+the channel and removes the shared overlay. The shared replica exists in
+memory while a window participates.
 
 F-138's Inspect report reads ScreenDetails on request in each window. It
 reports the current display label, CSS dimensions, pixel ratio, colour

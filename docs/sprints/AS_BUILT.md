@@ -11047,3 +11047,46 @@ ownership and join lifecycle.
 
 **User-facing documentation.** README, Use, More and changelog describe the
 existing Compare control, concurrent edits and camera independence.
+
+## F-155, shared annotation editing, completed 2026-12-25
+
+**What was built.** Annotations offers Share new marks to each member of
+a linked local viewer room. New manual marks that fit the existing SR
+group codec and operation size limit use a separate annotation channel.
+The Rust replica merges at tracking UID granularity, resolves concurrent
+edits to the same mark by logical clock and actor, and retains removals
+to stop delayed edits reviving a mark. Entering a room replays accepted
+operations from live participants. Existing and imported marks, Undo and
+Redo, and document Save and Load use the private store.
+
+**HLD sections implemented.** Section 37, annotation changes for an
+admitted local linked viewer session, using the section 14 SR content
+tree. Remote session transport and presence remain scheduled.
+
+**Deviations.** None new.
+
+**Crates / packages modified.** `ocelli-viewport`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** Native reducer cases cover reorder, duplicate delivery,
+logical-clock ties, terminal deletion, malformed input and invalid frames.
+Real linked Chromium windows exercise opt-in, concurrent creates and
+text edits, stale draft dismissal, delayed puts, frame scope, file
+retirement, private Undo, and private SR save and load.
+
+**Fixture provenance.** The existing synthetic local stack supplied both
+windows' source frames. No pixel or geometry arithmetic was added.
+
+**Verification.** Chromium 151.0.7922.34 with virtual displays drove the
+built viewer and the release presentation Wasm. The lazy presentation
+Wasm measured 128,845 bytes. The existing release render Wasm budget
+applies to the separate render module.
+
+**Tier coverage.** The merge path is renderer-independent. The showcase
+evidence uses the local CPU stack and actual linked browser windows.
+
+**LLD updated.** Viewport annotation source admission, conflict resolution
+and the separation of shared marks from the private store.
+
+**User-facing documentation.** README, Use, More and the changelog name
+the opt-in control and explain which marks are shared.

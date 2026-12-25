@@ -11,7 +11,7 @@ import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/vie
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
 import { writeFolder } from "./link.mjs";
 
-/* global localStorage */
+/* global displayBinding, localStorage, markChanged, sharedMarks */
 
 const STORAGE = "ocelli.display-layout.v1";
 export const displayCase = {
@@ -28,6 +28,9 @@ export const displayLinkCase = {
 };
 export const displayReportCase = {
   ...displayCase, workflow: "display-screen-report", case: "local-display-screen-report", control: "#display-report",
+};
+export const displayAnnotationCase = {
+  ...displayCase, workflow: "display-annotation-sharing", case: "local-linked-annotation-editing", control: "#share-annotations",
 };
 const PHOTO = '.cell[data-cell="0"] canvas.view';
 
@@ -142,6 +145,193 @@ async function holdPresentationMessages(page) {
       send.call(port, { ...message, state: JSON.stringify(wrong) });
     };
   });
+}
+
+async function observeAnnotationMessages(page) {
+  await page.evaluate(() => {
+    const send = window.BroadcastChannel.prototype.postMessage;
+    const held = [];
+    let blocking = false;
+    let sent = 0;
+    window.BroadcastChannel.prototype.postMessage = function (message) {
+      if (this.name.startsWith("ocelli.annotations.") && message.kind === "operation") {
+        sent += 1;
+        if (blocking) {
+          held.push([this, message]);
+          return;
+        }
+      }
+      send.call(this, message);
+    };
+    window.ocelliAnnotationWire = {
+      hold() { blocking = true; },
+      count() { return sent; },
+      pending() { return { room: held[0][0].name, record: JSON.parse(held[0][1].operation) }; },
+      release(barrier) {
+        blocking = false;
+        const length = held.length;
+        const port = held[0]?.[0];
+        for (const [port, message] of held.splice(0)) send.call(port, message);
+        if (barrier && port) send.call(port, { barrier });
+        return length;
+      },
+    };
+  });
+}
+
+async function markText(page, text, point) {
+  if (point) {
+    await page.locator("#tool-text").click();
+    const { x, y } = await page.evaluate((at) => imageToClient(activeViewport(), at), point);
+    await page.mouse.click(x, y);
+  } else {
+    await page.locator("#marks .mark-main").filter({ hasText: text.from }).click();
+    await page.locator("#edit-text").click();
+  }
+  const input = page.locator("#note");
+  await input.fill(point ? text : text.to);
+  await input.press("Enter");
+}
+
+async function waitForMarks(page, labels) {
+  await page.waitForFunction((expected) => {
+    const actual = Array.from(document.querySelectorAll("#marks .mark-main"), (node) => node.textContent).sort();
+    return JSON.stringify(actual) === JSON.stringify(expected);
+  }, labels.map((label) => "Text " + label).sort());
+}
+
+async function deliverDelayedAnnotation(sender, receiver) {
+  const room = await sender.evaluate(() => window.ocelliAnnotationWire.pending().room);
+  const barrier = "annotation-delivery";
+  await receiver.evaluate(({ room, barrier }) => {
+    const monitor = new window.BroadcastChannel(room);
+    window.ocelliAnnotationBarrier = false;
+    monitor.onmessage = ({ data }) => {
+      if (data?.barrier !== barrier) return;
+      window.ocelliAnnotationBarrier = true;
+      monitor.close();
+    };
+  }, { room, barrier });
+  assert.equal(await sender.evaluate((barrier) => window.ocelliAnnotationWire.release(barrier), barrier), 1);
+  await receiver.waitForFunction(() => window.ocelliAnnotationBarrier);
+}
+
+async function sharedAnnotations(page, target, url) {
+  const link = page.getByRole("checkbox", { name: "Link viewer windows", exact: true });
+  if (await link.isHidden()) await displays(page);
+  await link.check();
+  const { child } = await popup(page, "Open viewer window", target, 1);
+  const sharing = (viewer) => viewer.locator(displayAnnotationCase.control);
+  const enable = async (viewer) => {
+    await sharing(viewer).check();
+    await viewer.getByRole("status").filter({ hasText: "New marks are shared." }).waitFor();
+  };
+  for (const viewer of [page, child]) {
+    await viewer.locator("#sidebar-tab-annotations").click();
+    assert.equal(await sharing(viewer).isChecked(), false);
+    await observeAnnotationMessages(viewer);
+  }
+  const action = await observeImagesControl(page, url, page, displayAnnotationCase.control);
+  await markText(page, "Private", { x: 25, y: 25 });
+  await enable(page);
+  await markText(page, "Shared first", { x: 65, y: 40 });
+  await markText(page, { from: "Private", to: "Private edited" });
+  await waitForMarks(child, []);
+  assert.equal(await page.evaluate(() => window.ocelliAnnotationWire.count()), 1, "only the new mark went out");
+  await enable(child);
+  await waitForMarks(child, ["Shared first"]);
+  await frame(child, 1);
+  await child.locator("#scrub").fill("0");
+  await frame(page, 0);
+  await waitForMarks(page, []);
+  await waitForMarks(child, []);
+  await page.locator("#scrub").fill("1");
+  await frame(child, 1);
+  await waitForMarks(child, ["Shared first"]);
+
+  const hold = (viewer) => viewer.evaluate(() => window.ocelliAnnotationWire.hold());
+  const release = (viewer) => viewer.evaluate(() => window.ocelliAnnotationWire.release());
+  await hold(page);
+  await hold(child);
+  await markText(page, "Opener mark", { x: 75, y: 65 });
+  await markText(child, "Popup mark", { x: 40, y: 70 });
+  await waitForMarks(page, ["Private edited", "Shared first", "Opener mark"]);
+  await waitForMarks(child, ["Shared first", "Popup mark"]);
+  assert.equal(await release(page), 1);
+  assert.equal(await release(child), 1);
+  await waitForMarks(page, ["Private edited", "Shared first", "Opener mark", "Popup mark"]);
+  await waitForMarks(child, ["Shared first", "Opener mark", "Popup mark"]);
+
+  await hold(page);
+  await hold(child);
+  await markText(page, { from: "Shared first", to: "Opener edit" });
+  await markText(child, { from: "Shared first", to: "Popup edit" });
+  const pending = (viewer) => viewer.evaluate(() => window.ocelliAnnotationWire.pending().record);
+  const left = await pending(page);
+  const right = await pending(child);
+  assert.equal(left.id, right.id);
+  assert.equal(left.clock, right.clock);
+  const winningText = left.actor > right.actor ? "Opener edit" : "Popup edit";
+  assert.equal(await release(page), 1);
+  assert.equal(await release(child), 1);
+  await waitForMarks(page, ["Private edited", winningText, "Opener mark", "Popup mark"]);
+  await waitForMarks(child, [winningText, "Opener mark", "Popup mark"]);
+  assert.equal(await page.evaluate(() => window.ocelliAnnotationWire.count()), 4, "incoming marks do not echo");
+  assert.equal(await child.evaluate(() => window.ocelliAnnotationWire.count()), 2, "incoming marks do not echo");
+  await page.locator("#undo-button").click();
+  await waitForMarks(page, ["Private", winningText, "Opener mark", "Popup mark"]);
+  await waitForMarks(child, [winningText, "Opener mark", "Popup mark"]);
+
+  const [download] = await Promise.all([page.waitForEvent("download"), page.locator("#save-marks").click()]);
+  await page.waitForFunction(() => document.getElementById("status").textContent.startsWith("Saved 1 mark "));
+  await child.locator("#marks-file").setInputFiles({
+    name: download.suggestedFilename(), mimeType: "application/dicom", buffer: await readFile(await download.path()),
+  });
+  await waitForMarks(child, ["Private", winningText, "Opener mark", "Popup mark"]);
+  await markText(child, { from: "Private", to: "Imported private" });
+  await waitForMarks(page, ["Private", winningText, "Opener mark", "Popup mark"]);
+  assert.equal(await child.evaluate(() => window.ocelliAnnotationWire.count()), 2, "loaded marks and their edits stay private");
+
+  await hold(page);
+  await markText(page, { from: winningText, to: "Delayed edit" });
+  await page.locator("#marks .mark-main").filter({ hasText: "Delayed edit" }).click();
+  await page.locator("#edit-text").click();
+  await page.locator("#note").fill("Stale draft");
+  await child.locator("#marks .mark").filter({ hasText: winningText }).getByRole("button", { name: "Remove Text" }).click();
+  await waitForMarks(page, ["Private", "Opener mark", "Popup mark"]);
+  await page.locator("#note").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#status").textContent(), "A linked viewer changed the mark you were editing.");
+  await deliverDelayedAnnotation(page, child);
+  await waitForMarks(child, ["Imported private", "Opener mark", "Popup mark"]);
+  await sharing(child).uncheck();
+  await waitForMarks(child, ["Imported private"]);
+  await enable(child);
+  await waitForMarks(child, ["Imported private", "Opener mark", "Popup mark"]);
+
+  await hold(page);
+  await markText(page, "Retired source", { x: 85, y: 50 });
+  const { id, file } = await pending(page);
+  await page.locator("#scrub").fill("0");
+  await frame(child, 0);
+  // Run the same source retirement entry as the file-change probe. The
+  // second synthetic frame is a separate File that is now off screen.
+  await child.evaluate((ordinal) => markChanged(displayBinding.files[ordinal]), file);
+  await deliverDelayedAnnotation(page, child);
+  assert.equal(await child.evaluate((uid) => sharedMarks.records.has(uid), id), false, "a retired frame refuses a late operation");
+  await child.locator("#source-synthetic").click();
+  await frame(child, 0);
+  assert.equal(await sharing(child).isDisabled(), true);
+  await waitForMarks(child, []);
+  await child.close();
+  if (await link.isHidden()) await displays(page);
+  await link.uncheck();
+  await page.locator("#scrub").fill("1");
+  await frame(page, 1);
+  await page.locator("#sidebar-tab-annotations").click();
+  await waitForMarks(page, ["Private"]);
+  return { action, witness: { private: "Private", converged: ["Opener mark", "Popup mark"], edit: winningText,
+    retainedAfterDelayedEdit: ["Opener mark", "Popup mark"], sourceReplacement: [], optedOut: ["Imported private"],
+    documentGroups: 1, refusedRetiredSource: true } };
 }
 
 async function refuseMovedLinkedRestore(page) {
@@ -662,6 +852,7 @@ async function run() {
     await child.close();
     await frame(page, 1);
     const linked = await linkedDisplay(page, target, server.url, physical);
+    const annotations = await sharedAnnotations(page, target, server.url);
     if (!physical) {
       const failedFrame = Buffer.from(await (await fetch(new URL("/synthetic/1", server.url))).arrayBuffer());
       const rejectSelected = async (route) => {
@@ -744,11 +935,13 @@ async function run() {
         }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayLinkCase.workflow, ...linked }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayReportCase.workflow, ...report }));
+        console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayAnnotationCase.workflow, ...annotations }));
       }
     }
     console.log(`F-136 ${physical ? "physical displays" : "virtual displays"}: permission, enumeration, opening, placement and restoration passed in Chromium ${browser.version()}.`);
     console.log(`F-138 current-screen report and movement passed in Chromium ${browser.version()}.`);
     console.log(`F-137 linked window frame, window and polarity checks passed in Chromium ${browser.version()}.`);
+    console.log(`F-155 annotation privacy, merge, removal and room checks passed in Chromium ${browser.version()}.`);
   } finally {
     await browser?.close();
     stopByPid(server.pid);
@@ -756,6 +949,13 @@ async function run() {
 }
 
 export function verifyDisplayWitness(witness, workflow = displayCase.workflow) {
+  if (workflow === displayAnnotationCase.workflow) {
+    assert.ok(["Opener edit", "Popup edit"].includes(witness.edit));
+    assert.deepEqual(witness, { private: "Private", converged: ["Opener mark", "Popup mark"], edit: witness.edit,
+      retainedAfterDelayedEdit: ["Opener mark", "Popup mark"], sourceReplacement: [], optedOut: ["Imported private"],
+      documentGroups: 1, refusedRetiredSource: true });
+    return;
+  }
   if (workflow === displayLinkCase.workflow) {
     assert.deepEqual(witness, { forward: 0, reverse: 1, reopenedFrame: 1, replacedFrame: 0, inverted: true, windowChanged: true, concurrentPresentation: true, independentCamera: true, cameraAcrossSeries: true, refusedMovedRestore: true });
     return;
@@ -792,7 +992,7 @@ export function normalizeDisplays(stdout, { before, after, status: exit, signal 
   assert.equal(before.invocation, displayCase.invocation);
   assert.equal(before.script, displayCase.script);
   const packets = stdout.split(/\r?\n/u).filter((line) => line.startsWith(receiptPrefix));
-  const definitions = [displayCase, displayLinkCase, displayReportCase];
+  const definitions = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase];
   assert.equal(packets.length, definitions.length);
   const viewerEvidence = packets.map((packet, index) => {
     const { workflow, action, witness, ...identity } = JSON.parse(packet.slice(receiptPrefix.length));

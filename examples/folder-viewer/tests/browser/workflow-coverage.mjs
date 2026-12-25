@@ -2,7 +2,7 @@
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { displayCase, displayLinkCase, displayReportCase, verifyDisplayWitness } from "./displays.mjs";
+import { displayAnnotationCase, displayCase, displayLinkCase, displayReportCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
 import { isChecksCase, isChecksWitness } from "./checks-case-receipts.mjs";
 import { isDocumentsCase, isDocumentsWitness } from "./documents-case-receipts.mjs";
@@ -116,7 +116,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -407,13 +407,13 @@ function validate({
         isDocumentsCase(key, item.invocation, item.case, item.source)), key,
         "document evidence belongs to its named local SR/KOS action");
     }
-    const displayDefinition = [displayCase, displayLinkCase, displayReportCase].find((entry) => entry.workflow === key);
+    const displayDefinition = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase].find((entry) => entry.workflow === key);
     const displayPlacement = Boolean(displayDefinition);
     if (displayDefinition) {
       requireFact(row.control === displayDefinition.control && row.cases.length === 1 &&
         Object.entries(displayDefinition).every(([field, value]) =>
           ["workflow", "control"].includes(field) || row.cases[0][field] === value),
-      key, "display placement needs its named local browser case");
+      key, "linked viewer features need their named local browser case");
     }
     const preferencesOnly = row.cases.some(item => item.providerScope === "preferences-ui");
     if (preferencesOnly) {
@@ -804,9 +804,9 @@ function validate({
       } else if (displayPlacement) {
         requireFact(route && action && receipt.providerScope === displayCase.providerScope &&
           receipt.forced === false && !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider"),
-        key, "display placement needs observed browser placement and restoration");
+        key, "linked viewer features need their observed browser action and result");
         try { verifyDisplayWitness(receipt.routeWitness, key); }
-        catch (error) { throw new Error(`${key}: invalid display placement witness`, { cause: error }); }
+        catch (error) { throw new Error(`${key}: invalid linked viewer witness`, { cause: error }); }
       } else if (preferencesOnly) {
         requireFact(route && action && receipt.providerScope === "preferences-ui" && receipt.forced === false &&
           !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider") &&

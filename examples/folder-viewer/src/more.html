@@ -1302,7 +1302,23 @@
       </details>
     </td><td class="delivery">S50: F-258<br>S62: F-139<br>S63: F-140<br>S64: F-141<br>S65: F-142</td></tr>
     <tr data-features="F-150 F-151 F-152 F-153" data-workflow="render-attestation"><th scope="row">Cross-target render attestation</th><td>No equivalent guarantee verified</td><td>Deterministic foundations</td><td><span class="viewer-state none">Planned</span>Output hashes and measured divergence reports</td><td class="delivery">S69: F-150<br>S67: F-151<br>S70: F-152<br>S71: F-153</td></tr>
-    <tr data-features="F-154 F-155 F-156 F-157" data-workflow="collaborative-reading"><th scope="row">Live collaborative reading</th><td>Host application integration</td><td>Serializable state foundation</td><td><span class="viewer-state none">Planned</span>Shared viewports, annotations, presence and transport</td><td class="delivery">S72: F-154<br>S73: F-155<br>S74: F-156<br>S75: F-157</td></tr>
+    <tr data-features="F-154 F-155 F-156 F-157" data-workflow="collaborative-reading"><th scope="row">Live collaborative reading</th><td>Host application integration</td><td>Shared presentation and annotation replicas</td><td><span class="viewer-state part">Partial</span>Linked local viewers can share new marks. User presence and remote sessions are planned.
+      <details data-workflow-details>
+        <summary>Annotation sharing</summary>
+        <ul>
+          <li data-workflow-leaf="display-annotation-sharing" data-delivery="partial">
+            <strong data-workflow-name>Merge edits to new marks shared between linked local viewers</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
+            <p>Source <span data-workflow-source="local">Local</span>. Link the viewers in Compare, then choose Share new marks in Annotations in each window.</p>
+            <ul>
+              <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Annotation edits merge through browser session messages.</span></li>
+              <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Annotation edits merge through browser session messages.</span></li>
+              <li data-workflow-tier="C" data-state="not-applicable">Tier C <span data-tier-label>Not applicable</span>. <span data-tier-reason>Annotation edits merge through browser session messages.</span></li>
+            </ul>
+            <p data-reference-method="unverified">Cornerstone <span data-reference-version>5.8.2</span> · <span data-reference-label>Unverified</span>. <span data-reference-claim>Merge edits to new marks shared between linked local viewers</span>. <span data-reference-reason>No paired result is qualified for this route.</span></p>
+          </li>
+        </ul>
+      </details>
+    </td><td class="delivery">S72: F-154<br>S73: F-155<br>S74: F-156<br>S75: F-157</td></tr>
     <tr data-features="F-143 F-144 F-145 F-146 F-147 F-148 F-149" data-workflow="whole-slide-viewing"><th scope="row">Whole-slide microscopy and unified scene</th><td>WSI viewport exists</td><td>Pyramid and scene groundwork</td><td><span class="viewer-state none">Planned</span>Tiled retrieval, colour management and cross-modality scenes</td><td class="delivery">S76: F-143<br>S77: F-144<br>S78: F-145<br>S79: F-146<br>S80: F-147<br>S81: F-148<br>S82: F-149</td></tr>
   </tbody>
   </table>

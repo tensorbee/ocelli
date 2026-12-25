@@ -7,7 +7,7 @@ use ocelli_pixel::{VoiFunction, VoiTransform};
 use serde::{Deserialize, Serialize};
 
 const MAX_RECORD_BYTES: usize = 4096;
-const MAX_CLOCK: u64 = (1 << 53) - 1;
+pub(crate) const MAX_CLOCK: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +22,7 @@ impl Version {
     }
 }
 
-fn valid_actor(actor: &str) -> bool {
+pub(crate) fn valid_actor(actor: &str) -> bool {
     actor.len() == 36
         && actor.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {

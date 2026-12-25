@@ -1,3 +1,5 @@
+import type { AnnotationFactory } from "./shared-annotations.js";
+
 type DisplayFrame = {
   readonly file: number;
   readonly frame: number;
@@ -37,23 +39,32 @@ export type ReplicaFactory = (actor: string, record: string, join: boolean) => R
 type ReplicaGlue = {
   default(): Promise<unknown>;
   createDisplayReplica: ReplicaFactory;
+  createAnnotationReplica: AnnotationFactory;
 };
 
 const GLUE_URL = "/lib/ocelli-presentation/ocelli_wasm.js";
 const PROTOCOL_VERSION = 2;
 const MAX_RECORD_CHARS = 4096;
-let loading: Promise<ReplicaFactory> | undefined;
+let loading: Promise<ReplicaGlue> | undefined;
 
-export function loadDisplayReplica(): Promise<ReplicaFactory> {
+function loadReplicaGlue(): Promise<ReplicaGlue> {
   loading ??= (async () => {
     const glue = await import(/* @vite-ignore */ GLUE_URL) as ReplicaGlue;
     await glue.default();
-    return glue.createDisplayReplica;
+    return glue;
   })().catch((error: unknown) => {
     loading = undefined;
     throw error;
   });
   return loading;
+}
+
+export async function loadDisplayReplica(): Promise<ReplicaFactory> {
+  return (await loadReplicaGlue()).createDisplayReplica;
+}
+
+export async function loadAnnotationReplica(): Promise<AnnotationFactory> {
+  return (await loadReplicaGlue()).createAnnotationReplica;
 }
 
 function samePresentation(a: DisplayPresentation, b: DisplayPresentation): boolean {

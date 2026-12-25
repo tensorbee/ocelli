@@ -1,38 +1,37 @@
-# Current sprint, S72
+# Current sprint, S73
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s72`
+**Branch**: `sprint/s73`
 **Opened**: 2026-12-25
-**Goal**: CRDT over viewport presentation state.
+**Goal**: Shared annotation editing with conflict resolution.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-154 | E37.1 | CRDT over viewport presentation state | Rust+TS | 12w | done |
+| F-155 | E37.2 | Shared annotation editing with conflict resolution | Rust+TS | 14w | done |
 
 ## What this sprint is
 
-Synchronise viewport presentation state through the presentation deltas
-exposed by the Rust viewport crate. Exercise the changed state through the
-showcase viewer's existing Navigate, Image and Compare controls.
+Synchronise shared annotation edits and resolve concurrent changes. Exercise
+editing and conflict resolution through Annotations in the showcase viewer.
 
 ## What is carried in
 
-S71 closed locally at tag `s71` with F-153 carried until F-152 delivers the
-cross-target reproducibility harness. F-152 remains carried from S70, pending
-the production server and desktop render routes.
+S72 closed locally at tag `s72` with F-154 complete. The earlier attestation
+stories F-152 and F-153 remain deferred pending production render targets
+and the cross-target harness.
 
 ## Dependency order
 
-F-154 depends on F-050 presentation-state serialisation, which is done.
+F-155 depends on F-154, the shared viewport presentation replica, which is done.
 
 ## The defect class this sprint is exposed to
 
-Concurrent edits, duplicate delivery and different delivery orders can leave
-participants with different presentation state for the same viewport. Applying
-a received delta can also cause the viewer to send the same change back.
+A delayed update can resurrect an annotation after a peer removes it. Concurrent
+edits can also resolve differently in separate windows if ordering depends on
+which edit reaches each window first.
 
 ## What done means
 
-Demonstrate that participants given the same presentation deltas converge and
-that the showcase controls display the resulting viewport state. Keep session
-transport and authentication outside the Rust viewport crate.
+Show that peers converge after concurrent edits and that the Annotations
+controls and overlays reflect the resolved state. Verify the behavior through
+the showcase workflow, including duplicate and out-of-order delivery.

@@ -581,7 +581,7 @@ Real multi-monitor, a published divergence bound, and a CRDT over state that is 
 | F-152 | E36.3 | S70 | Cross-target reproducibility harness: browser, desktop, server | Rust | 10w | F-169 | pending |
 | F-153 | E36.4 | S71 | Divergence measurement and reporting | Rust | 6w | F-152 | pending |
 | F-154 | E37.1 | S72 | CRDT over viewport presentation state | Rust+TS | 12w | F-050 | done |
-| F-155 | E37.2 | S73 | Shared annotation editing with conflict resolution | Rust+TS | 14w | F-154 | pending |
+| F-155 | E37.2 | S73 | Shared annotation editing with conflict resolution | Rust+TS | 14w | F-154 | done |
 | F-156 | E37.3 | S74 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | F-154 | pending |
 | F-157 | E37.4 | S75 | Transport, auth and session lifecycle | Rust+TS | 11w | F-154 | pending |
 

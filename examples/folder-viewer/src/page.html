@@ -1626,7 +1626,9 @@
     <button type="button" class="icon" id="tool-sculpt" aria-label="Sculptor"><svg class="i"><use href="#i-sculpt"/></svg><span class="sr">Sculptor</span></button>
     <button type="button" class="icon" id="tool-text" aria-label="Text" data-key="T"><svg class="i"><use href="#i-text"/></svg><span class="sr">Text</span></button>
     </div>
-    <p class="note-text">Marks stay in this browser until you save them. Save marks downloads a DICOM SR TID 1500 file, and a Key Object Selection file for key images. Nothing is written into the opened folder. Put the downloaded files in the folder and open it again to see the marks. Colour and text size are not saved.</p>
+    <label><input type="checkbox" id="share-annotations" aria-describedby="share-annotations-status" disabled> Share new marks</label>
+    <p class="note-text" id="share-annotations-status" role="status">Link a viewer window in Compare to share new marks.</p>
+    <p class="note-text">Save marks downloads local marks in a DICOM SR TID 1500 file, and a Key Object Selection file for key images. Nothing is written into the opened folder. Put the downloaded files in the folder and open it again to see the marks. Colour and text size are not saved.</p>
     <div class="row" id="marks-files">
       <button type="button" id="undo-button" disabled>Undo</button>
       <button type="button" id="redo-button" disabled>Redo</button>
@@ -2278,6 +2280,8 @@ let openFiles = new WeakSet();
 // persisted pageshow reads it, so it is no second liveness fact.
 let restoredSource = null;
 let displayBinding = null;
+let sharedMarks = null;
+let sharingRequest = null;
 const posting = new Map();
 const canvasBuffers = new WeakMap();
 const thumbBitmaps = new Map();
@@ -14041,7 +14045,6 @@ function onPointerUp(event) {
     if (note && pointsMoved(note, origin)) {
       // A moved point is no longer the searched path the anchors produced.
       if (note.type === "livewire") delete note.anchors;
-      markStudyChanged(noteKey(displayedImage(vp)));
       renderInkAll();
       // The put rebuilds the changed group and re-measures it through
       // `remeasure`, one history entry for the handle move.
@@ -14062,7 +14065,6 @@ function onPointerUp(event) {
     move = null;
     if (pointsMoved(note, origin)) {
       if (note && note.type === "livewire") delete note.anchors;
-      markStudyChanged(noteKey(displayedImage(vp)));
       renderInkAll();
       if (note && !commitMarks(noteKey(displayedImage(vp)), note.tracking)) {
         remeasure(note, noteKey(displayedImage(vp)), displayedImage(vp));
@@ -14472,7 +14474,6 @@ async function splineGesture(vp, event) {
         ? nearestEdgeIndex(ring, onRing, point)
         : Math.floor(onRing / 21);
       note.points.splice(segment + 1, 0, { x: point.x, y: point.y });
-      markStudyChanged(key);
       renderInkAll();
       if (!commitMarks(key, note.tracking)) remeasure(note, key, displayedImage(vp));
       paintMarks();
@@ -14485,7 +14486,6 @@ async function splineGesture(vp, event) {
       return;
     }
     note.points.splice(index, 1);
-    markStudyChanged(key);
     renderInkAll();
     if (!commitMarks(key, note.tracking)) remeasure(note, key, displayedImage(vp));
     paintMarks();
@@ -14663,7 +14663,6 @@ function eraseNear(vp, event) {
   for (const note of near) cancelVideoMeasurement(note);
   notes.set(key, (notes.get(key) || []).filter((note) => !gone.has(note)));
   if (near.some((note) => note.id === selected)) selected = null;
-  markStudyChanged(key);
   commitMarks(key);
 }
 
@@ -14792,7 +14791,6 @@ function sculptMove(event) {
   }
   note.points = back;
   sculpt.moved = true;
-  markStudyChanged(sculpt.key);
   const node = vp.dom.ink.querySelector('[data-id="' + note.id + '"]');
   if (node) repaintNote(vp, node, note);
   paintSelection(vp);
@@ -14809,7 +14807,6 @@ function sculptEnd() {
   if (!done) return;
   const note = (notes.get(done.key) || []).find((item) => item.tracking === done.tracking);
   if (!note || !done.moved) return;
-  markStudyChanged(done.key);
   renderInkAll();
   commitMarks(done.key, done.tracking);
 }
@@ -15695,16 +15692,36 @@ function noteFromGroup(group, key) {
   return note;
 }
 
+/** Compose live shared groups for drawing without changing private history. */
+function annotationOverlay() {
+  if (!sharedMarks) return annState.records;
+  const records = new Map(annState.records.map((record) => [record.id, record]));
+  const sharedTrees = new Map();
+  for (const id of Array.from(sharedMarks.records.keys()).sort()) {
+    const { key, group } = sharedMarks.records.get(id);
+    if (!group) continue;
+    if (!sharedTrees.has(key)) {
+      const tree = records.get(key)?.tree || marksModule.marksToRecord([]);
+      sharedTrees.set(key, { ...tree, children: [...tree.children] });
+    }
+    sharedTrees.get(key).children.push(group);
+  }
+  for (const [id, tree] of sharedTrees) records.set(id, { id, tree });
+  return Array.from(records.values());
+}
+
+function privateMarks(key) {
+  const list = notes.get(key) || [];
+  return sharedMarks ? list.filter((note) => {
+    const record = sharedMarks.records.get(note.tracking);
+    return !record?.group || record.key !== key;
+  }) : list;
+}
+
 /**
- * Rebuild the notes view from the store. Only the notes whose per-mark
- * group differs structurally from the same tracking UID's group in the
- * record list the view was last derived from are rebuilt and re-measured,
- * and a rebuilt note takes a fresh id from `nextNote` with its revision
- * from the page-wide counter. A note carried over keeps its runtime
- * fields and is not re-measured. Selection is remapped through the
- * tracking UID. The baseline moves to the store's current record list,
- * which every put, batch put, removal, refresh, undo, redo and folder
- * reset replaces.
+ * Rebuild notes from the current private records and shared overlay.
+ * Only changed groups are rebuilt and re-measured. A rebuilt note
+ * gets a fresh id and revision. Selection follows its tracking UID.
  */
 function rebuildNotes() {
   if (!historyReady()) return null;
@@ -15712,7 +15729,8 @@ function rebuildNotes() {
   const selectedTracking = trackingOfNoteId(selected);
   const rebuilt = [];
   const nextNotes = new Map();
-  for (const record of annState.records) {
+  const records = annotationOverlay();
+  for (const record of records) {
     const before = baseline.get(record.id);
     const diff = marksModule.changedGroups(before ? before.tree : null, record.tree);
     const changed = new Set(diff.changed);
@@ -15736,16 +15754,11 @@ function rebuildNotes() {
   for (const [key, list] of nextNotes) notes.set(key, list);
   // A rebuilt note's fresh id takes the selection with it, remapped
   // through its tracking UID.
-  if (selected != null && !findNote(selected) && selectedTracking) {
-    for (const [, list] of notes) {
-      const found = list.find((note) => note.tracking === selectedTracking);
-      if (found) {
-        selected = found.id;
-        break;
-      }
-    }
+  if (selected != null && !findNote(selected)) {
+    const list = notes.get(noteKey(displayedImage(activeViewport()))) || [];
+    selected = list.find((note) => selectedTracking && note.tracking === selectedTracking)?.id ?? null;
   }
-  notesBaseline = annState.records;
+  notesBaseline = records;
   const imageByKey = new Map(allImages().map((image) => [noteKey(image), image]));
   for (const { note, key } of rebuilt) {
     const image = imageByKey.get(key);
@@ -15764,15 +15777,20 @@ function rebuildNotes() {
  * names the note this commit is about, the rebuilt live note is returned,
  * so a caller that holds the pre-put note can follow its fresh id.
  */
-function commitMarks(key, tracking) {
-  if (!historyReady()) return null;
+function commitMarks(key, tracking, { added = false, documentEdit = true } = {}) {
+  if (!historyReady()) {
+    if (documentEdit) markStudyChanged(key);
+    return null;
+  }
   const image = imageForKey(key);
   if (!image) return null;
-  const list = notes.get(key) || [];
+  const sharedChanged = publishMarks(key, image, tracking, added);
+  const list = privateMarks(key);
+  const previous = annState.records.find((record) => record.id === key);
   const frameOfReference = (image.info || {}).frameOfReferenceUid || key;
   let next = null;
   if (!list.length) {
-    if (annState.records.some((record) => record.id === key)) {
+    if (previous) {
       next = coreModule.removeAnnotation(annState, key);
     }
   } else {
@@ -15790,10 +15808,16 @@ function commitMarks(key, tracking) {
     }));
     const tree = marksModule.marksToRecord(marks, markImage(image));
     if (!tree) return null;
-    next = coreModule.putAnnotation(annState, key, frameOfReference, tree);
+    if (!sharedChanged || previous?.tree.children.length !== tree.children.length ||
+        marksModule.changedGroups(previous.tree, tree).changed.length) {
+      next = coreModule.putAnnotation(annState, key, frameOfReference, tree);
+    }
   }
-  if (!next) return null;
-  commitAnnotationHistory(next);
+  if (!next && !sharedChanged) return null;
+  if (next) {
+    if (documentEdit) markStudyChanged(key);
+    commitAnnotationHistory(next);
+  }
   rebuildNotes();
   if (!tracking) return null;
   for (const note of notes.get(key) || []) {
@@ -15891,7 +15915,6 @@ function addNote(note, key, image) {
   const list = notes.get(key) || [];
   note.id = nextNote;
   nextNote += 1;
-  markStudyChanged(key);
   // TID 1410 row 3. Kept when the mark moves or is recoloured.
   if (!note.tracking) note.tracking = newUid();
   if (note.type === "text") note.size = currentSize;
@@ -15902,7 +15925,7 @@ function addNote(note, key, image) {
   // `remeasure`. Without the library build the commit is skipped and the
   // mark draws and measures through today's path, so the commit is not in
   // history.
-  const live = commitMarks(key, note.tracking) || note;
+  const live = commitMarks(key, note.tracking, { added: true }) || note;
   if (!historyReady() && source && noteKey(source) === key) remeasure(note, key, source);
   if (key !== noteKey(displayedImage(vp))) {
     renderInkAll();
@@ -16590,7 +16613,6 @@ function deleteSelected() {
   const key = noteKey(displayedImage(activeViewport()));
   const list = notes.get(key);
   if (!list || selected == null) return;
-  markStudyChanged(key);
   for (const note of list) if (note.id === selected) cancelVideoMeasurement(note);
   notes.set(key, list.filter((note) => note.id !== selected));
   selected = null;
@@ -16700,7 +16722,7 @@ function chooseColor(color) {
   if (note) note.color = color;
   syncSwatches();
   if (note) {
-    commitMarks(noteKey(displayedImage(activeViewport())), note.tracking);
+    commitMarks(noteKey(displayedImage(activeViewport())), note.tracking, { documentEdit: false });
     renderInkAll();
   }
 }
@@ -16713,7 +16735,7 @@ function chooseSize(size) {
   const note = findNote(selected);
   if (note && note.type === "text") {
     note.size = size;
-    commitMarks(noteKey(displayedImage(activeViewport())), note.tracking);
+    commitMarks(noteKey(displayedImage(activeViewport())), note.tracking, { documentEdit: false });
     renderInkAll();
   }
   syncSizes();
@@ -16782,7 +16804,6 @@ function commitNote() {
     // An arrow's note is optional. Clearing it keeps the arrow.
     if (edited && edited.type === "arrow") {
       edited.text = text;
-      markStudyChanged(key);
       commitMarks(key, edited.tracking);
       renderInkAll();
       paintMarks();
@@ -16795,7 +16816,6 @@ function commitNote() {
     const note = findNote(editing);
     if (note) {
       note.text = text;
-      markStudyChanged(key);
       note.color = note.color || currentColor;
       note.size = note.size || currentSize;
       commitMarks(key, note.tracking);
@@ -17491,7 +17511,7 @@ async function loadSelectedDocuments(files) {
 async function saveMarks() {
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
-  if (!Array.from(notes.values()).some((list) => list.length) && !keyImages.size && !sessionDocuments.size && !sessionKeyStudies.size && !sessionPartialReports.size) {
+  if (!Array.from(notes.keys()).some((key) => privateMarks(key).length) && !keyImages.size && !sessionDocuments.size && !sessionKeyStudies.size && !sessionPartialReports.size) {
     status.textContent = "There are no marks or key images to save.";
     return;
   }
@@ -17507,7 +17527,7 @@ async function saveMarks() {
   const saving = [];
   for (const image of allImages()) {
     const key = noteKey(image);
-    const list = notes.get(key) || [];
+    const list = privateMarks(key);
     if (!list.length && !keyImages.has(key)) continue;
     entries.push({
       image: markImage(image),
@@ -17614,7 +17634,7 @@ async function saveMarks() {
       annState = next;
       // The refresh moves the view's baseline record list with them, so a
       // put after a save does not re-measure the saved marks.
-      notesBaseline = annState.records;
+      notesBaseline = annotationOverlay();
     }
   }
   if (built.cleared) remarks.push(plural(built.cleared, "study has", "studies have") + " no marks left, so its file holds no marks and replaces the earlier one.");
@@ -17730,7 +17750,7 @@ async function readDocuments(files, generation, before) {
     for (const key of touched) {
       const image = byKey.get(key);
       if (!image) continue;
-      const list = notes.get(key) || [];
+      const list = privateMarks(key);
       if (!list.length) {
         if (annState.records.some((record) => record.id === key)) removedIds.push(key);
         continue;
@@ -25216,6 +25236,8 @@ function closeDisplaySession() {
   displayBinding.apply?.abort();
   displayBinding.session.close();
   displayBinding = null;
+  stopSharingMarks();
+  document.getElementById("share-annotations").disabled = true;
   document.getElementById("display-link").checked = false;
 }
 
@@ -25253,6 +25275,142 @@ function displaySelection(files, frame) {
     if (index >= 0) return { series, index, image: series.images[index] };
   }
   return null;
+}
+
+const shareAnnotations = document.getElementById("share-annotations");
+const sharingStatus = document.getElementById("share-annotations-status");
+
+function cancelSupersededMark(key, id) {
+  const note = (notes.get(key) || []).find((mark) => mark.tracking === id);
+  if (!note) return;
+  const wasEditing = editingId === note.id || move?.id === note.id || grip?.id === note.id ||
+    (sculpt?.key === key && sculpt.tracking === id);
+  if (!wasEditing) return;
+  if (editingId === note.id) cancelNote();
+  if (move?.id === note.id) move = null;
+  if (grip?.id === note.id) grip = null;
+  if (sculpt?.key === key && sculpt.tracking === id) {
+    sculpt = null;
+    updateSculptHold();
+  }
+  status.textContent = "A linked viewer changed the mark you were editing.";
+}
+
+function stopSharingMarks() {
+  const previous = sharedMarks;
+  sharingRequest = null;
+  sharedMarks = null;
+  shareAnnotations.checked = false;
+  sharingStatus.textContent = displayBinding
+    ? "Share marks you create from now on with linked viewers that also opt in."
+    : "Link a viewer window in Compare to share new marks.";
+  if (!previous) return;
+  previous.channel.close();
+  for (const [id, { key, group }] of previous.records) if (group) cancelSupersededMark(key, id);
+  rebuildNotes();
+}
+
+function readSharedMark(linked, records, operation) {
+  const target = displaySelection(linked.files, operation);
+  if (!target || !openFiles.has(target.image.file) || changedFiles.has(target.image.file) ||
+      !displayStack(linked.vp, target.image)) return null;
+  const key = noteKey(target.image);
+  const earlier = records.get(operation.id);
+  if (earlier && earlier.key !== key) return null;
+  const privateRecord = annState.records.find((record) => record.id === key);
+  if (privateRecord?.tree.children.some((group) => marksModule.groupTrackingUid(group) === operation.id)) return null;
+  if (operation.group === null) return { ...operation, key, group: null };
+  try {
+    const group = JSON.parse(operation.group);
+    const root = marksModule.marksToRecord([]);
+    const validated = coreModule.contentTree({ ...root, children: [group] })?.children[0];
+    if (!validated || validated.children.some((item) => item.valueType === "IMAGE" || item.children.length)) return null;
+    const { mark } = marksModule.recordGroupToMark(validated);
+    if (!mark || mark.report || mark.tracking !== operation.id ||
+        !marksModule.markToRecordGroup(mark)) return null;
+    return { ...operation, key, group: validated };
+  } catch {
+    return null;
+  }
+}
+
+shareAnnotations.addEventListener("change", async () => {
+  if (!shareAnnotations.checked) {
+    stopSharingMarks();
+    return;
+  }
+  const linked = displayBinding;
+  const ticket = linked?.session.ticket();
+  if (!ticket || !historyReady()) {
+    stopSharingMarks();
+    sharingStatus.textContent = "Wait for the linked viewer and its annotation tools to finish loading.";
+    return;
+  }
+  const request = {};
+  sharingRequest = request;
+  sharingStatus.textContent = "Starting annotation sharing…";
+  try {
+    const create = await linked.module.loadAnnotationReplica();
+    if (sharingRequest !== request || displayBinding !== linked) return;
+    const records = new Map();
+    let accepted = null;
+    const channel = linked.module.connectSharedAnnotations(create, ticket.room, (operation) => {
+      accepted = sharedMarks?.records === records && historyReady() ? readSharedMark(linked, records, operation) : null;
+      return Boolean(accepted);
+    }, (operation) => {
+      const record = accepted;
+      accepted = null;
+      cancelSupersededMark(record.key, operation.id);
+      records.set(operation.id, record);
+      rebuildNotes();
+    });
+    if (!channel) throw new Error("Annotation sharing is unavailable");
+    sharedMarks = { linked, records, channel };
+    sharingStatus.textContent = "New marks are shared. Use Remove to delete a shared mark. Undo and Redo apply to local marks.";
+  } catch {
+    if (sharingRequest !== request) return;
+    stopSharingMarks();
+    sharingStatus.textContent = "Annotation sharing could not start. Try again.";
+  }
+});
+
+function publishMarks(key, image, tracking, added) {
+  const shared = sharedMarks;
+  if (!shared) return false;
+  const list = notes.get(key) || [];
+  const note = list.find((mark) => mark.tracking === tracking);
+  const held = shared.records.get(tracking);
+  const previous = held?.key === key && held.group ? held : null;
+  if (tracking && !previous && !added) return false;
+  const file = shared.linked.files.indexOf(image.file);
+  if (file < 0 || !openFiles.has(image.file) || changedFiles.has(image.file)) return false;
+  const frame = image.frame;
+  let changed = false;
+  if (note && (previous || activeViewport() === shared.linked.vp)) {
+    const group = marksModule.markToRecordGroup(note);
+    const operation = { file, frame, id: tracking, group: group && JSON.stringify(group) };
+    if (group && readSharedMark(shared.linked, shared.records, operation) && shared.channel.publish(operation)) {
+      shared.records.set(tracking, { ...operation, key, group });
+      changed = true;
+    } else {
+      sharingStatus.textContent = previous ? "The shared edit could not be applied." : "This new mark stayed local because it could not be shared.";
+      if (previous) {
+        notes.set(key, list.filter((mark) => mark !== note));
+        changed = true;
+      }
+    }
+  }
+  if (!tracking) {
+    const present = new Set(list.map((mark) => mark.tracking));
+    for (const [id, record] of shared.records) {
+      if (record.key !== key || !record.group || present.has(id)) continue;
+      const operation = { file, frame, id, group: null };
+      if (shared.channel.publish(operation)) shared.records.set(id, { ...operation, key });
+      else sharingStatus.textContent = "The shared mark could not be removed.";
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function sameDisplaySeries(left, right) {
@@ -25343,11 +25501,13 @@ function publishDisplayPresentation(vp, image, key, fromPeer) {
 
 function bindDisplaySession(module, create, vp, files, initial) {
   closeDisplaySession();
-  const binding = { vp, files, generation: currentGeneration, session: null, apply: null };
+  const binding = { module, vp, files, generation: currentGeneration, session: null, apply: null };
   binding.session = module.connectDisplaySession(create, initial,
     (state) => admitsDisplaySource(vp, files, state), (state) => applyDisplayPresentation(binding, state));
   if (!binding.session) return null;
   displayBinding = binding;
+  stopSharingMarks();
+  document.getElementById("share-annotations").disabled = false;
   document.getElementById("display-link").checked = true;
   return binding.session;
 }

@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- In linked local viewer windows, enable Share new marks in Annotations
+  to edit new marks together. Existing and imported marks stay local,
+  and Undo and Redo apply to local marks.
+
 - Native Tier A comparisons record the stack shader and pipeline identity,
   attachment format and nearest sampling alongside pre-display output.
 
