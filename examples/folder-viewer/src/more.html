@@ -1237,7 +1237,7 @@
         </ul>
       </details>
     </td><td class="delivery">S62: F-132<br>S63: F-133<br>S64: F-134<br>S66: F-135</td></tr>
-    <tr data-features="F-136 F-137 F-138" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Display placement through Chrome</td><td><span class="viewer-state part">Partial</span>Compare opens local stack windows on connected displays and saves their placements for this browser profile. Linked grayscale stack windows share their frame, scalar window and polarity. Inspect reports browser display properties and leaves DICOM Part 14 unassessed.
+    <tr data-features="F-136 F-137 F-138 F-154" data-workflow="display-calibration"><th scope="row">Multi-monitor and per-display calibration</th><td>Examples and host integration</td><td>Display placement through Chrome</td><td><span class="viewer-state part">Partial</span>Compare opens local stack windows on connected displays and saves their placements for this browser profile. Linked grayscale stack windows share their frame, scalar window and polarity. Inspect reports browser display properties and leaves DICOM Part 14 unassessed.
       <details data-workflow-details>
         <summary>Display placement and linking</summary>
         <ul>
@@ -1253,7 +1253,7 @@
           </li>
           <li data-workflow-leaf="display-window-session" data-delivery="partial">
             <strong data-workflow-name>Synchronize local grayscale stack windows</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
-            <p>Source <span data-workflow-source="local">Local</span>. Choose Link viewer windows in Compare before opening the second viewer.</p>
+            <p>Source <span data-workflow-source="local">Local</span>. Choose Link viewer windows in Compare before opening the second viewer. Concurrent frame, window and polarity edits merge by control. Each viewer keeps its own camera.</p>
             <ul>
               <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Window linking uses browser session messages.</span></li>
               <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Window linking uses browser session messages.</span></li>
@@ -1273,7 +1273,7 @@
           </li>
         </ul>
       </details>
-    </td><td class="delivery">S67: F-136<br>S68: F-137, F-138</td></tr>
+    </td><td class="delivery">S67: F-136<br>S68: F-137, F-138<br>S72: F-154</td></tr>
     <tr data-features="F-258 F-139 F-140 F-141 F-142" data-workflow="presentation-state-provenance"><th scope="row">Coded presentation states and annotation provenance</th><td>Adapters and annotation APIs. Exact scope varies</td><td>Annotation foundations and scoped GSPS read and write</td><td><span class="viewer-state part">Partial</span>Apply a supported GSPS to its referenced local grayscale frame or export the window, polarity and aspect from a fitted local grayscale frame. The Rust library supports coded SR measurements, per-group annotation provenance and bulk binary storage from 4,000 content nodes. Viewer annotation provenance remains planned.
       <details data-workflow-details>
         <summary>Presentation state route</summary>

@@ -4,16 +4,14 @@ import { describe, expect, it } from "vitest";
 const read = (relative: string): string => readFileSync(new URL(relative, import.meta.url), "utf8");
 
 /**
- * F-330. The viewer build imports Core source, which imports the generated
- * document module. A clean install has no generated module yet, so the
- * production Wasm build must run before both the postinstall and a direct
- * `npm run build -w @ocelli/folder-viewer`.
+ * Clean builds need the generated document module and the lazy presentation
+ * module. Both postinstall and the normal launcher use the workspace build.
  */
 describe("the folder viewer's clean build", () => {
-  it("generates the production document module before either build path", () => {
+  it("builds both Wasm modules before Vite runs", () => {
     const manifest = JSON.parse(read("../package.json")) as { scripts: Record<string, string> };
     expect(manifest.scripts.generate).toBe("node ../../scripts/document_wasm.mjs");
-    expect(manifest.scripts.prebuild).toBe("npm run generate");
+    expect(manifest.scripts.prebuild).toBe("npm run generate && ../../bin/ocelli.sh wasm-presentation");
     expect(manifest.scripts.build).toBe("vite build");
     expect(manifest.scripts.postinstall).toBe("npm run build");
   });

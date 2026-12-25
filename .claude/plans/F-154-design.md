@@ -69,9 +69,12 @@ Use `SharedPresentation` in `ocelli-viewport` with bounded JSON seed,
 restore, merge, current value and published-paint operations. A register
 orders its `u64` clock and canonical actor UUID. Cap clocks at the largest
 safe JS integer and reject invalid values before applying any group. The
-normal Wasm render module exposes `DisplayReplica` with `state`,
-`presentation`, `merge`, `publish` and `free` through its generated glue.
-The Compare adapter lazily loads this module when a linked popup is admitted.
+standalone presentation Wasm module exposes `DisplayReplica` with `admission`,
+`state`, `presentation`, `merge`, `publish` and `free` through its generated
+glue. The render build with the export measured 2,351,097 bytes against a
+2,317,649-byte ceiling. Keep that ceiling and move the reducer to the
+metadata-only module built by `bin/ocelli.sh wasm-presentation`. The Compare
+adapter lazily loads it when a linked popup is admitted.
 BroadcastChannel version 2 messages carry bounded serialised replica state.
 The existing direct child handoff carries the current composed presentation
 for the first draw alongside that replica state. Rooms exist in memory.
@@ -135,6 +138,11 @@ Register the changed coverage in the existing `display-window-session`
 capability and update README, Use, More and `docs/lld/viewport.md`. Appendix B
 has no multi-user presentation comparator, so scope the claim to the
 observed showcase behavior. No tolerance or deviation change is proposed.
+
+## LLD and user-facing documentation impact
+
+Update `docs/lld/viewport.md` and the README, Use, More and changelog for
+Compare's linked-window presentation and independent camera behavior.
 
 ## Open questions
 

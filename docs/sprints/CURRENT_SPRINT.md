@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-154 | E37.1 | CRDT over viewport presentation state | Rust+TS | 12w | pending |
+| F-154 | E37.1 | CRDT over viewport presentation state | Rust+TS | 12w | done |
 
 ## What this sprint is
 

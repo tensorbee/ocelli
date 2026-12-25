@@ -15,7 +15,8 @@ against a fresh render. See `docs/RELEASE.md`.
   viewer moved to another display. DICOM Part 14 stays unassessed.
 
 - Link local grayscale stack windows from Compare to share the frame,
-  effective scalar window and polarity across connected displays.
+  effective scalar window and polarity across connected displays. Concurrent
+  edits to different controls merge, while each window keeps its own camera.
 
 - Rust callers can render a settled monochrome stack frame with an
   attestation containing its source, exact presentation state, engine

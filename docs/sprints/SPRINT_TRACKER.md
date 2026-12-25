@@ -351,3 +351,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-137 | Multi-window session state sync across displays | S68 | 7w | not measured | 2026-12-24 |
 | F-138 | Per-display calibration probe and DICOM Part 14 reporting | S68 | 8w | not measured | 2026-12-24 |
 | F-150 | Deterministic pipeline audit: pin every source of variance | S69 | 10w | not measured | 2026-12-24 |
+| F-154 | CRDT over viewport presentation state | S72 | 12w | not measured | 2026-12-25 |

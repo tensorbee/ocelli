@@ -29,6 +29,7 @@ Inner loop
 
 Targets
   wasm [--release]       wasm-pack build crates/ocelli-wasm, then the size gate
+  wasm-presentation      release Wasm for Compare linked-window presentation
   native                 the cross-target proof: both targets, and features
 
 Validation
@@ -193,6 +194,7 @@ viewer_browser_prepare() {
   "$0" wasm-checks &&
   "$0" wasm-waveform &&
   "$0" wasm-document &&
+  "$0" wasm-presentation &&
   "$0" wasm-volume &&
   npm run build --workspace @ocelli/core &&
   # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
@@ -641,6 +643,7 @@ run_gate() {
                  "$0" wasm-checks &&
                  "$0" wasm-waveform &&
                  "$0" wasm-document &&
+                 "$0" wasm-presentation &&
                  "$0" wasm-video &&
                  "$0" wasm-mpeg2 &&
                  "$0" wasm-volume &&
@@ -668,6 +671,9 @@ run_gate() {
                  # gate lints it the same way. It names no web-sys binding.
                  cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features document-worker --no-deps \
+                   -- -D warnings &&
+                 cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features presentation-worker --no-deps \
                    -- -D warnings &&
                  python3 scripts/pin_and_size_check.py --with-size &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -1128,6 +1134,12 @@ case "$command" in
     wasm_remap_config || exit 1
     wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-document -- \
       --no-default-features --features document-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-presentation)
+    wasm_remap_config &&
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-presentation -- \
+      --no-default-features --features presentation-worker --config "$WASM_REMAP"
     ;;
 
   wasm-video)

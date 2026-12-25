@@ -11004,3 +11004,46 @@ output ownership.
 
 **User-facing documentation.** README and changelog name the native
 comparison evidence. The viewer workflow and controls are unchanged.
+
+## F-154, shared viewport presentation, completed 2026-12-25
+
+**What was built.** Compare's linked local grayscale windows merge frame
+selection, scalar window and inversion in the Rust viewport replica.
+Window center, width and function travel as a group. Each window keeps
+its own pan, zoom, rotation and flips. Incoming state must name the
+admitted source before the replica can merge it. An accepted peer paint
+updates the local baseline without publishing a new edit.
+
+**HLD sections implemented.** Section 37, presentation deltas for linked
+viewports. The existing section 17.4 readback and snapshot contracts are
+unchanged.
+
+**Deviations.** None new.
+
+**Crates / packages modified.** `ocelli-viewport`, `ocelli-wasm` and the
+folder viewer.
+
+**Tests added.** Rust tests cover opposite delivery orders, duplicate
+updates, window ties, series boundaries and malformed input. The real
+Chromium workflow holds messages until two windows have edited different
+controls, then checks both paints and counts outgoing messages through the
+convergence. It also verifies refusal and recovery, joining after reopen,
+independent camera state across series, and refusal when a restoring popup
+moves during lazy loading.
+
+**Fixture provenance.** The existing synthetic stack and F-209's generated
+multi-series folder. The implementation adds no pixel or geometry arithmetic.
+
+**Verification.** Chromium 151 with virtual displays exercised the built
+viewer and the separately served release Wasm. The lazy Wasm binary measured
+108,730 bytes on the development Mac. The render module measured 2,314,283
+bytes against its existing 2,317,649-byte ceiling.
+
+**Tier coverage.** The reducer is renderer-independent. Showcase acceptance
+uses the existing local CPU stack preview and real linked browser windows.
+
+**LLD updated.** Viewport presentation replication, source scope, paint
+ownership and join lifecycle.
+
+**User-facing documentation.** README, Use, More and changelog describe the
+existing Compare control, concurrent edits and camera independence.

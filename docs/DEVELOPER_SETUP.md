@@ -168,10 +168,14 @@ for the NV12 gold, never as a decode path in the product.
 npm run dev                   # the folder viewer, the showcase, through bin/folder-viewer-dev.mjs
 ```
 
-The launcher builds `@ocelli/core`, selects the native folder viewer binary
-from cargo's compiler-artifact output and runs it. The backend prints its own
-address and serves the page. The
-earlier React Vite demo keeps its own entry:
+The launcher builds `@ocelli/core` and the folder viewer assets, including the
+lazy Wasm module for Compare linked windows. It selects the native folder
+viewer binary from cargo's compiler-artifact output and runs it. The backend
+prints its own address and serves the page. When running the native binary
+with assets built separately, `bin/ocelli.sh wasm-presentation` builds the
+Compare module.
+
+The earlier React Vite demo keeps its own entry:
 
 ```bash
 bin/ocelli.sh wasm            # produces crates/ocelli-wasm/pkg

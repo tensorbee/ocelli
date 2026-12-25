@@ -32,7 +32,8 @@ export async function observeServedAssets(origin, assets, request = fetch) {
     "/lib/ocelli-wasm/ocelli_wasm.js", "/lib/ocelli-wasm/ocelli_wasm_bg.wasm",
     "/lib/ocelli-wasm-decode/ocelli_wasm.js", "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
     "/lib/ocelli-volume/ocelli_wasm.js", "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
-    "/lib/ocelli-wasm-checks/ocelli_wasm.js", "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm"];
+    "/lib/ocelli-wasm-checks/ocelli_wasm.js", "/lib/ocelli-wasm-checks/ocelli_wasm_bg.wasm",
+    "/lib/ocelli-presentation/ocelli_wasm.js", "/lib/ocelli-presentation/ocelli_wasm_bg.wasm"];
   const rows = Object.entries(assets).sort(([a], [b]) => a.localeCompare(b, "en"));
   assert(required.every(path => Object.hasOwn(assets, path)), "the expected served product assets are incomplete");
   for (const [path, expected] of rows) {

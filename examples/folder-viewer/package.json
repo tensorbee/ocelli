@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "generate": "node ../../scripts/document_wasm.mjs",
-    "prebuild": "npm run generate",
+    "prebuild": "npm run generate && ../../bin/ocelli.sh wasm-presentation",
     "build": "vite build",
     "postinstall": "npm run build"
   },

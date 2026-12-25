@@ -1081,8 +1081,9 @@ static LIBRARY_BYTES: std::sync::LazyLock<std::sync::Mutex<LibraryBytes>> =
 /// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
 /// decode module from `crates/ocelli-wasm/pkg-decode`, the checks module
 /// from `crates/ocelli-wasm/pkg-checks`, the video module
-/// from `crates/ocelli-wasm/pkg-video` and the volume module from
-/// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
+/// from `crates/ocelli-wasm/pkg-video`, the volume module from
+/// `crates/ocelli-wasm/pkg-volume`, and Compare's presentation module from
+/// `crates/ocelli-wasm/pkg-presentation`, each as its `ocelli_wasm.js` glue and
 /// `ocelli_wasm_bg.wasm` binary. The document module is embedded in Core
 /// and has no served asset. Any other path
 /// under `/lib/` is 404. A listed file that is not on disk is 404 with
@@ -1202,6 +1203,22 @@ fn library_reply_through(
             "application/wasm",
             "wasm",
             "the waveform module build is not on disk. Run bin/ocelli.sh wasm-waveform in the repository",
+        ),
+        "/lib/ocelli-presentation/ocelli_wasm.js" => (
+            Some(LibraryPayload::File(
+                root.join("crates/ocelli-wasm/pkg-presentation/ocelli_wasm.js"),
+            )),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the presentation module is not on disk. Run bin/ocelli.sh wasm-presentation in the repository",
+        ),
+        "/lib/ocelli-presentation/ocelli_wasm_bg.wasm" => (
+            Some(LibraryPayload::File(root.join(
+                "crates/ocelli-wasm/pkg-presentation/ocelli_wasm_bg.wasm",
+            ))),
+            "application/wasm",
+            "wasm",
+            "the presentation module is not on disk. Run bin/ocelli.sh wasm-presentation in the repository",
         ),
         "/lib/ocelli-video/ocelli_wasm.js" => (
             Some(LibraryPayload::File(

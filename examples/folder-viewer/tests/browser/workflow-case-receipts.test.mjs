@@ -133,8 +133,9 @@ test("missing, foreign, wrong-control, changed-served-asset and false-provider p
 
 test("served bytes must match the supplied locked route inventory", async () => {
   const documentAssets = ["/lib/ocelli-core/document-codec.js", "/lib/ocelli-core/generated/document-wasm.js"];
+  const presentationAssets = ["/lib/ocelli-presentation/ocelli_wasm.js", "/lib/ocelli-presentation/ocelli_wasm_bg.wasm"];
   const paths = ["/", "/decode-worker.js", "/render-worker.js", "/volume-worker.js", "/lib/ocelli-core/index.js",
-    "/lib/ocelli-core/dicomweb-viewer.js", ...documentAssets,
+    "/lib/ocelli-core/dicomweb-viewer.js", ...documentAssets, ...presentationAssets,
     "/lib/ocelli-wasm/ocelli_wasm.js", "/lib/ocelli-wasm/ocelli_wasm_bg.wasm",
     "/lib/ocelli-wasm-decode/ocelli_wasm.js", "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
     "/lib/ocelli-volume/ocelli_wasm.js", "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
@@ -142,7 +143,7 @@ test("served bytes must match the supplied locked route inventory", async () => 
   const manifest = Object.fromEntries(paths.map(path => [path, createHash("sha256").update(path).digest("hex")]));
   const request = async url => ({ ok: true, url: url.href, arrayBuffer: async () => Buffer.from(url.pathname) });
   assert.match(await observeServedAssets("http://localhost:3000", manifest, request), /^[0-9a-f]{64}$/);
-  for (const asset of documentAssets) {
+  for (const asset of [...documentAssets, ...presentationAssets]) {
     const missing = { ...manifest };
     delete missing[asset];
     await assert.rejects(observeServedAssets("http://localhost:3000", missing, request), /assets are incomplete/);
