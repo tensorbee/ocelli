@@ -1130,3 +1130,56 @@ fn native_slide_frame_requires_the_requested_resource_and_native_pixels() {
         .is_err()
     );
 }
+
+#[test]
+fn slide_profile_bulk_resolution_keeps_archive_origin_and_resource_identity()
+-> Result<(), SourceError> {
+    use ocelli_dicom::{native_slide_profile, slide_profile_url};
+
+    let metadata = "https://archive.test/studies/2.25.1/series/2.25.2/metadata";
+    let url = slide_profile_url(metadata, "bulk/profile?part=1")?;
+    assert_eq!(
+        url,
+        "https://archive.test/studies/2.25.1/series/2.25.2/bulk/profile?part=1"
+    );
+    for uri in [
+        "http://archive.test/profile",
+        "//outside.test/profile",
+        "https://archive.test:444/profile",
+        "https://user@archive.test/profile",
+        "/profile#fragment",
+    ] {
+        assert!(slide_profile_url(metadata, uri).is_err(), "{uri}");
+    }
+    assert!(slide_profile_url(metadata, "https://archive.test:443/profile").is_ok());
+    let payload = b"synthetic profile";
+    assert_eq!(
+        native_slide_profile(payload, "application/octet-stream", &url)?,
+        payload
+    );
+    assert_eq!(
+        native_slide_profile(
+            payload,
+            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1",
+            &url
+        )?,
+        payload
+    );
+    assert!(
+        native_slide_profile(
+            payload,
+            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.4.50",
+            &url
+        )
+        .is_err()
+    );
+    let part = format!(
+        "--Test\r\nContent-Type: application/octet-stream\r\nContent-Location: {url}\r\nContent-Length: {}\r\n\r\n",
+        payload.len(),
+    );
+    let response = [part.as_bytes(), payload, b"\r\n--Test--\r\n"].concat();
+    let media = "multipart/related; type=\"application/octet-stream\"; boundary=Test";
+    assert_eq!(native_slide_profile(&response, media, &url)?, payload);
+    assert!(native_slide_profile(&response, media, &url.replace("part=1", "part=2")).is_err());
+    Ok(())
+}

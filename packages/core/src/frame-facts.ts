@@ -91,7 +91,7 @@ const PRESENTATION_TOKENS = [
 const WINDOW_FUNCTIONS = ["linear", "linear_exact", "sigmoid"] as const;
 const ICC_STATES = ["none", "applied", "unsupported"] as const;
 const ICC_KIND_MIN = 1;
-const ICC_KIND_MAX = 15;
+const ICC_KIND_MAX = 16;
 /** A sample length is a u32, so more pixels than this cannot be named. */
 const PIXEL_LIMIT = 0x1_0000_0000;
 

@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-145 | E35.3 | ICC colour management pipeline | Rust | 10w | pending |
+| F-145 | E35.3 | ICC colour management pipeline | Rust | 10w | done |
 
 ## What this sprint is
 

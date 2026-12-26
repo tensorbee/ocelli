@@ -1,6 +1,6 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145
 **Last updated:** 2026-12-26
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
@@ -359,6 +359,14 @@ the controller fetches the requested frame from the archive.
 
 The [whole-slide DICOM ingest contract](dicom-ingest.md#dicomweb-whole-slide-tiles)
 defines admitted metadata, frame identity and cache bounds.
+
+A visible SOP's deferred ICC BulkDataURI is resolved relative to the
+retrieved metadata URL and constrained to the same archive origin.
+The browser sends a bounded raw octet stream or one matching multipart
+part to the native profile route. A redirection, credentials or a
+fragment is refused. Native commits the disposition once per admitted
+source and SOP before its visible RGB tiles are eligible for caching.
+Closing a source invalidates late profile and frame replies.
 
 ## Targets
 

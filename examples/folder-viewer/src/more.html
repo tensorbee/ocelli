@@ -1180,7 +1180,7 @@
         </ul>
       </details>
     </td><td class="delivery">S46 preview<br>S50: F-260 browser-only</td></tr>
-    <tr data-workflow="image-icc-profiles"><th scope="row">ICC matrix and tone-curve profiles</th><td>Ignored by the tested baseline</td><td>Supported subset built</td><td><span class="viewer-state done">Implemented</span>Applied profiles or a named unsupported-profile notice</td><td class="delivery">S46 preview</td></tr>
+    <tr data-workflow="image-icc-profiles"><th scope="row">ICC profiles for colour stacks</th><td>Ignored by the tested baseline</td><td>Matrix, tone curves and compatible lookup tables</td><td><span class="viewer-state done">Implemented</span>Applied profiles or a named unsupported-profile notice</td><td class="delivery">S46 and S78</td></tr>
     <tr data-features="F-259" data-workflow="jpeg-xl-viewing"><th scope="row">JPEG XL still images</th><td>No decoder in the tested 5.8.2 loader</td><td>Three syntaxes for supported inputs</td><td><span class="viewer-state part">Partial</span>Lossless and general JPEG XL frames draw. Supported Baseline JPEG recompressions open from a local folder or DICOMweb
       <details data-workflow-details>
         <summary>DICOMweb JPEG XL route</summary>
@@ -1339,13 +1339,13 @@
         </ul>
       </details>
     </td><td class="delivery">S72: F-154<br>S73: F-155<br>S74: F-156<br>S75: F-157</td></tr>
-    <tr data-features="F-143 F-144 F-145 F-146 F-147 F-148 F-149" data-workflow="whole-slide-viewing"><th scope="row">Whole-slide microscopy and unified scene</th><td>WSI viewport exists</td><td>Pyramid and scene groundwork</td><td><span class="viewer-state part">Partial</span>Visible frame retrieval and tile caching from DICOMweb
+    <tr data-features="F-143 F-144 F-145 F-146 F-147 F-148 F-149" data-workflow="whole-slide-viewing"><th scope="row">Whole-slide microscopy and unified scene</th><td>WSI viewport exists</td><td>Pyramid and scene groundwork</td><td><span class="viewer-state part">Partial</span>Visible frame retrieval, tile caching and ICC colour from DICOMweb
       <details data-workflow-details>
         <summary>Workflow evidence</summary>
         <ul>
           <li data-workflow-leaf="whole-slide-frames" data-delivery="partial">
             <strong data-workflow-name>Open and navigate a tiled whole slide</strong> · <span data-delivery-label>Partial</span> · <a data-images-link href="/">Open Images</a>
-            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Pan, Zoom and Fit use one optical path and one focal plane from a compatible 8-bit slide.</p>
+            <p>Source <span data-workflow-source="dicomweb">DICOMweb</span>. Pan, Zoom and Fit use one optical path and one focal plane from a compatible 8-bit slide. Inspect reports visible tile colour management.</p>
             <ul>
               <li data-workflow-tier="A" data-state="not-applicable">Tier A <span data-tier-label>Not applicable</span>. <span data-tier-reason>Whole-slide tiles use the dedicated native frame route and Canvas 2D.</span></li>
               <li data-workflow-tier="B" data-state="not-applicable">Tier B <span data-tier-label>Not applicable</span>. <span data-tier-reason>Whole-slide tiles use the dedicated native frame route and Canvas 2D.</span></li>

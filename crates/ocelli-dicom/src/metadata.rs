@@ -512,6 +512,36 @@ impl InlineBinary {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Decode this validated carrier if its binary size is within the limit.
+    ///
+    /// Returns `None` on a size or allocation refusal.
+    #[must_use]
+    pub fn decode_bounded(&self, limit: usize) -> Option<Vec<u8>> {
+        let encoded = self.0.as_bytes();
+        let padding = encoded
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b'=')
+            .count();
+        let length = (encoded.len() / 4) * 3 - padding;
+        if length > limit {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).ok()?;
+        for &[a, b, c, d] in encoded.as_chunks::<4>().0 {
+            let (a, b) = (base64_value(a)?, base64_value(b)?);
+            bytes.push(a << 2 | b >> 4);
+            if let Some(c) = base64_value(c) {
+                bytes.push(b << 4 | c >> 2);
+                if let Some(d) = base64_value(d) {
+                    bytes.push(c << 6 | d);
+                }
+            }
+        }
+        Some(bytes)
+    }
 }
 
 const fn bulk_data_uri_vr_is_allowed(vr: VR) -> bool {

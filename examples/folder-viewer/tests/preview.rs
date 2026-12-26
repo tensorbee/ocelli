@@ -10177,6 +10177,11 @@ fn matrix_icc_profiles_draw_hand_values_and_untagged_frames_keep_device_rgb() ->
             [255, 0, 0, 0, 255, 0].as_slice(),
             [0, 255, 0, 255, 0, 0].as_slice(),
         ),
+        (
+            include_bytes!("fixtures/icc_lut.icc").as_slice(),
+            [10, 20, 30, 200, 100, 50].as_slice(),
+            [0, 96, 108, 255, 0, 135].as_slice(),
+        ),
     ] {
         let file = icc_server_frame(8, input, Some(profile))?;
         assert_eq!(
@@ -10214,11 +10219,17 @@ fn matrix_icc_profiles_draw_hand_values_and_untagged_frames_keep_device_rgb() ->
 
 #[test]
 fn unsupported_icc_profiles_keep_device_rgb_and_name_the_reason() -> Result<(), String> {
+    let mut unsupported = include_bytes!("fixtures/icc_lut.icc").to_vec();
+    let tag = unsupported
+        .windows(4)
+        .position(|value| value == b"A2B0")
+        .ok_or("fixture tag")?;
+    unsupported
+        .get_mut(tag..tag + 4)
+        .ok_or("fixture tag range")?
+        .copy_from_slice(b"D2B1");
     for (profile, kind) in [
-        (
-            include_bytes!("fixtures/icc_lut.icc").as_slice(),
-            "lookup-table",
-        ),
+        (unsupported.as_slice(), "lookup-table"),
         (b"TEST".as_slice(), "malformed"),
     ] {
         let file = icc_server_frame(8, &[10, 20, 30, 200, 100, 50], Some(profile))?;

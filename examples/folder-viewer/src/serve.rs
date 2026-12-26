@@ -954,6 +954,8 @@ fn slide_body_cap(path: &str) -> usize {
         crate::slide::METADATA_MAX
     } else if path.starts_with("/slide/frame/") {
         crate::slide::RESPONSE_MAX
+    } else if path.starts_with("/slide/profile/") {
+        crate::slide::PROFILE_RESPONSE_MAX
     } else {
         512
     }
@@ -994,7 +996,8 @@ fn slide_reply(
                     && crate::dicomweb::is_valid_uid(series) =>
             {
                 let ticket = lock()?.begin(nonce)?;
-                let source = Session::new(&request.body, study, series);
+                let source =
+                    Session::new(&request.body, study, series, &config.studies_service_url);
                 let size = lock()?.finish(nonce, &ticket, source)?;
                 Ok(dicweb_json_reply(&serde_json::json!({ "size": size })))
             }
@@ -1012,6 +1015,20 @@ fn slide_reply(
                 let plan = sessions.get(nonce)?.plan(camera)?;
                 let bytes = serde_json::to_vec(&plan).map_err(|_| Error::Invalid)?;
                 Ok(bare(200, "application/json", bytes))
+            }
+            ("POST", "profile", [sop]) if crate::dicomweb::is_valid_uid(sop) => {
+                let mut sessions = lock()?;
+                let source = sessions.get(nonce)?;
+                let reply = (!request.body.is_empty())
+                    .then_some(
+                        request
+                            .slide_media
+                            .as_deref()
+                            .map(|media| (request.body.as_slice(), media)),
+                    )
+                    .flatten();
+                let status = source.settle_profile(sop, reply)?;
+                Ok(dicweb_json_reply(&serde_json::json!({ "status": status })))
             }
             (method @ ("GET" | "POST"), "frame", [sop, frame])
                 if crate::dicomweb::is_valid_uid(sop) =>
@@ -5234,7 +5251,9 @@ fn read_request_charged(
     } else {
         None
     };
-    let slide_media = if parsed.method == "POST" && parsed.path.starts_with("/slide/frame/") {
+    let slide_media = if parsed.method == "POST"
+        && (parsed.path.starts_with("/slide/frame/") || parsed.path.starts_with("/slide/profile/"))
+    {
         let mut values = header.split("\r\n").skip(1).filter_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("content-type")

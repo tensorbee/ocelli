@@ -250,7 +250,7 @@ const PRESENTATION_TOKENS = [
 
 const WINDOW_FN_MAX = 2;
 const ICC_KIND_MIN = 1;
-const ICC_KIND_MAX = 15;
+const ICC_KIND_MAX = 16;
 
 /** The stable native refusal vocabulary. A foreign string is never forwarded. */
 const REMOTE_ERROR_CODES = new Set([

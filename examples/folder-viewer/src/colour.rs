@@ -114,6 +114,7 @@ pub(crate) fn read_profile(metadata: &MetadataSet) -> (IccStatus, Option<IccProf
                 IccError::UnsupportedCurve => "unsupported-curve",
                 IccError::Malformed => "malformed",
                 IccError::TooLarge => "oversized",
+                IccError::UnsupportedIntent => "unsupported-rendering-intent",
             };
             (IccStatus::NotApplied(kind), None)
         }

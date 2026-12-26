@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314, F-325
-**Last updated:** 2026-12-16
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314, F-325, F-145
+**Last updated:** 2026-12-26
 
 Living current-state document. It describes what the code does today.
 
@@ -47,8 +47,8 @@ on the chain above, and deviation **D-23** records why: no arm of it takes a
 descriptors, per C.7.6.3.1.5's "the first stored pixel value mapped", and the
 `RGB` and every `YBR_*` route map decoded samples that never entered the chain
 at all. ICC, which HLD section 18's table names beside palette, is implemented
-for the matrix and tone-curve subset by F-240 and described under The ICC
-subset below. Every other profile stays under deviation **D-30** until F-145.
+for the matrix and tone-curve subset and the RGB lookup profiles described
+below. The unmanaged cases are recorded under deviation **D-30**.
 
 ```text
 decoded container bytes -> Stored -> Modality -> Display -> Display    stages 1 to 3
@@ -806,7 +806,28 @@ declare 16 bits and hold entries of at most 255. Measured on 2026-11-07 with
 source tree and target directory: 102 views, 0 bytes differ, the two palette
 views holding 634,212 and 649,735 non-zero RGB bytes on both sides.
 
-### The ICC subset, F-240
+### RGB input lookup profiles
+
+ICC.1:2022 sections 10.10 to 10.12 describe the supported device-to-PCS
+forms. The colour stage admits three-channel RGB A-to-B lookup profiles
+in legacy 8-bit Lab, legacy 16-bit XYZ or Lab, and v4 A-to-B XYZ or Lab.
+It chooses the forward table for the encoded intent, with A2B0 as the
+default when the optional matching table is absent. The output stage
+encodes the decoded PCS values in sRGB. The parser reports an unsupported
+rendering intent for absolute colorimetry and an unsupported lookup when
+the selected intent requires float D-to-B processing. A declared lookup never falls
+through to matrix/TRC. Matrix profiles and their existing 16 KiB cap
+remain available. Lookup profiles have a 4 MiB encoded cap.
+
+The three-dimensional CLUT is traversed with tetrahedral interpolation.
+The first input channel varies least rapidly in the encoded samples.
+Legacy and v4 PCS encodings are decoded before the shared D50
+XYZ-to-sRGB function, which clips gamut and encodes each channel once.
+Native and Wasm stack preparation reuse the same profile parser and
+colour transform. The whole-slide native tile cache stores the converted
+sRGB bytes after profile and frame admission.
+
+### The matrix and tone-curve subset, F-240
 
 `crates/ocelli-pixel/src/icc.rs` parses the matrix and tone-curve subset of
 ICC.1:2022 (profile version 4.4.0.0, the color.org PDF read before any
@@ -818,22 +839,13 @@ sRGB colourants of the fixtures are the ones the ICC's own sRGB
 characterisation note publishes for matrix/TRC profiles, and the columns sum
 to the D50 media white, so a neutral device code stays neutral.
 
-`IccProfile::parse` refuses every other shape by name, one `IccError` variant
-per kind: another class, a `Lab ` PCS, a `GRAY` device side, a missing tag, a
-`curv` whose entries do not fit their tag, a TRC that is neither a `curv` nor
-a supported `para`, bytes that do not parse at all, and a profile above the
-size constant. A profile that also carries a lookup-table tag (`A2B0` to
-`A2B2`, `D2B0` to `D2B3`) is refused as `LookupTableProfile` even when the six
-matrix tags are present, the operator's answer to F-240's question 2. A
-profile with a lookup table asks for the lookup-table answer, and applying
-the matrix would be a different transform from the one the profile asks for.
-The header and the tag table are read from any length, so a profile is
-classified for what it is before the size constant is held against it: a
-lookup-table profile above 16,384 bytes is named `LookupTableProfile`, and
-`TooLarge` is named only once a payload would be read. The size constant is
-`IccProfile::max_bytes`, 16,384 bytes, set from the largest matrix/TRC profile
-read on the developer host, the 3,144-byte sRGB profile that ships with
-macOS. The corpus retains F-239's 44-byte placeholder in
+`IccProfile::parse` recognises the lookup forms above. A lookup tag
+excludes the matrix route even when all six matrix tags are present.
+For matrix profiles the parser still requires all six tags, XYZ PCS,
+and an understood curve type. The matrix size constant is
+`IccProfile::max_bytes`, 16,384 bytes, set from the largest matrix/TRC
+profile read on the developer host, the 3,144-byte sRGB profile that
+ships with macOS. The corpus retains F-239's 44-byte placeholder in
 `synthetic/sc_rgb_icc.dcm`, named malformed, and adds five generated matrix,
 tone-curve, colourant-swap and lookup profiles. The held colour recipe retains
 both an accepted transform and a refused profile's closed kind. A held redraw
@@ -1192,7 +1204,7 @@ C. An in-range sample still rounds to a byte, and a YBR result outside 0 to
 to the even code since F-239, as `docs/lld/render-graph.md` records. A tier B
 colour comparison was not run.
 
-ICC on tier C is the F-240 subset above, through `ColorTransform::with_icc`
+ICC on tier C uses the shared matrix/TRC and lookup profiles above, through `ColorTransform::with_icc`
 and `map_into`. On tiers A and B `ColourLut::icc` still returns `Unavailable`,
 and a GPU route given a profiled frame reports unavailable rather than drawing
 device RGB: the palette bake takes the frame's profile presence,

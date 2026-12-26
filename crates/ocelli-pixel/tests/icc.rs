@@ -1277,3 +1277,233 @@ fn the_video_space_names_an_unapplied_profile_and_the_others_keep_theirs() {
     ));
     assert!(kept.icc().is_some());
 }
+
+/// ICC.1:2022 sections 10.11 and 10.12. With identity stages, the encoded
+/// neutral Lab triplet [128,128,128] decodes to L*=100*128/255, a*=b*=0.
+/// D50 Lab inversion and the sRGB transfer round to display code 119.
+/// Each encoding is exercised through the production frame colour stage.
+#[test]
+fn the_legacy_eight_bit_and_v4_lab_routes_display_a_neutral_patch() {
+    let mut legacy = vec![0_u8; 48];
+    legacy
+        .get_mut(..4)
+        .unwrap_or_default()
+        .copy_from_slice(b"mft1");
+    legacy
+        .get_mut(8..11)
+        .unwrap_or_default()
+        .copy_from_slice(&[3, 3, 2]);
+    for at in [12, 28, 44] {
+        legacy
+            .get_mut(at..at + 4)
+            .unwrap_or_default()
+            .copy_from_slice(&65_536_u32.to_be_bytes());
+    }
+    for _ in 0..3 {
+        legacy.extend(0..=255_u8);
+    }
+    for r in [0, 255] {
+        for g in [0, 255] {
+            for b in [0, 255] {
+                legacy.extend([r, g, b]);
+            }
+        }
+    }
+    for _ in 0..3 {
+        legacy.extend(0..=255_u8);
+    }
+    let mut modern = vec![0_u8; 32];
+    modern
+        .get_mut(..4)
+        .unwrap_or_default()
+        .copy_from_slice(b"mAB ");
+    modern
+        .get_mut(8..10)
+        .unwrap_or_default()
+        .copy_from_slice(&[3, 3]);
+    modern
+        .get_mut(12..16)
+        .unwrap_or_default()
+        .copy_from_slice(&32_u32.to_be_bytes());
+    for _ in 0..3 {
+        modern.extend(curv(&[]));
+    }
+    for lut in [legacy, modern] {
+        let profile = profile(b"scnr", b"RGB ", b"Lab ", &[(*b"A2B0", lut)]);
+        let route = require_ok!(icc_route(&profile, 8));
+        let samples = mapped(&route, &[128.0, 128.0, 128.0]);
+        assert_eq!(replies(row(&samples, 0)), [119, 119, 119]);
+    }
+}
+
+#[test]
+fn a_lookup_table_with_a_truncated_clut_refuses_without_using_the_matrix() {
+    let mut legacy = vec![0_u8; 52];
+    legacy
+        .get_mut(..4)
+        .unwrap_or_default()
+        .copy_from_slice(b"mft2");
+    legacy
+        .get_mut(8..11)
+        .unwrap_or_default()
+        .copy_from_slice(&[3, 3, 255]);
+    for at in [12, 28, 44] {
+        legacy
+            .get_mut(at..at + 4)
+            .unwrap_or_default()
+            .copy_from_slice(&65_536_u32.to_be_bytes());
+    }
+    legacy
+        .get_mut(48..52)
+        .unwrap_or_default()
+        .copy_from_slice(&[0, 2, 0, 2]);
+    legacy.extend([0_u8; 12]);
+    let bytes = profile(b"scnr", b"RGB ", b"XYZ ", &[(*b"A2B0", legacy)]);
+    assert_eq!(IccProfile::parse(&bytes), Err(IccError::Malformed));
+}
+
+#[test]
+fn unsupported_rendering_intents_and_impossible_tag_layouts_refuse() {
+    let original = include_bytes!("fixtures/icc/gamma1.icc");
+    let mut bytes = original.to_vec();
+    bytes
+        .get_mut(64..68)
+        .unwrap_or_default()
+        .copy_from_slice(&3_u32.to_be_bytes());
+    assert_eq!(IccProfile::parse(&bytes), Err(IccError::UnsupportedIntent));
+    bytes
+        .get_mut(64..68)
+        .unwrap_or_default()
+        .copy_from_slice(&4_u32.to_be_bytes());
+    assert_eq!(IccProfile::parse(&bytes), Err(IccError::Malformed));
+
+    // The original is an admitted profile. Changing just the shape of one
+    // directory entry cannot make unaligned, in-header or overlapping data
+    // valid, including when that entry's tag isn't used for conversion.
+    assert!(IccProfile::parse(original).is_ok());
+    let original_offset_bytes: [u8; 4] = original
+        .get(136..140)
+        .unwrap_or_default()
+        .try_into()
+        .unwrap_or_default();
+    let original_offset = u32::from_be_bytes(original_offset_bytes);
+    for bad_offset in [4_u32, original_offset + 1] {
+        let mut malformed = original.to_vec();
+        malformed
+            .get_mut(136..140)
+            .unwrap_or_default()
+            .copy_from_slice(&bad_offset.to_be_bytes());
+        assert_eq!(IccProfile::parse(&malformed), Err(IccError::Malformed));
+    }
+    let mut duplicated = original.to_vec();
+    let next_tag = original.get(144..148).unwrap_or_default();
+    duplicated
+        .get_mut(132..136)
+        .unwrap_or_default()
+        .copy_from_slice(next_tag);
+    assert_eq!(IccProfile::parse(&duplicated), Err(IccError::Malformed));
+    let mut overlapping = original.to_vec();
+    overlapping
+        .get_mut(136..140)
+        .unwrap_or_default()
+        .copy_from_slice(&(original_offset + 4).to_be_bytes());
+    assert_eq!(IccProfile::parse(&overlapping), Err(IccError::Malformed));
+}
+
+/// Independent reference from Little CMS 2.20:
+/// `transicc -v0 -s -q -i<fixture> -o*sRGB -t<intent>`.
+/// The legacy LUT maps three independent device axes into the 16-bit Lab
+/// encoding. The v4 XYZ tables apply unequal A, M and B curves, a mixed
+/// CLUT and a non-diagonal matrix with offsets. A2B0 and A2B1 have
+/// distinct matrix coefficients and offsets. The A2B0 reference uses an
+/// isolated copy with only that table at intent 1, to measure its PCS
+/// output without Little CMS's perceptual conversion to a v2 profile.
+#[test]
+fn asymmetric_lookup_patches_agree_with_the_reference_pipeline() {
+    let lab = include_bytes!("fixtures/icc/lut-legacy-lab.icc");
+    let xyz = include_bytes!("fixtures/icc/lut-modern-xyz.icc");
+    let inputs = [143.0, 137.0, 155.0, 203.0, 88.0, 112.0, 65.0, 199.0, 206.0];
+    for (profile, intent, expected) in [
+        (
+            lab.as_slice(),
+            1_u32,
+            [[141, 131, 120], [150, 180, 175], [118, 70, 57]],
+        ),
+        (
+            xyz.as_slice(),
+            0,
+            [[193, 140, 157], [232, 103, 155], [151, 170, 160]],
+        ),
+        (
+            xyz.as_slice(),
+            1,
+            [[217, 156, 190], [255, 118, 188], [173, 187, 194]],
+        ),
+    ] {
+        let mut profile = profile.to_vec();
+        profile
+            .get_mut(64..68)
+            .unwrap_or_default()
+            .copy_from_slice(&intent.to_be_bytes());
+        let route = require_ok!(icc_route(&profile, 8));
+        let pixels = mapped(&route, &inputs);
+        for (index, rgb) in expected.into_iter().enumerate() {
+            let actual = replies(row(&pixels, index));
+            assert!(
+                actual.into_iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 1),
+                "intent {intent}, patch {index}: Ocelli {actual:?}, Little CMS {rgb:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_power_curve_refuses_a_negative_base_in_its_active_domain() {
+    let build = |threshold| {
+        srgb_profile(
+            para(3, &[32_768, 65_536, 0xffff_0000, 65_536, threshold]),
+            curv(&[]),
+            curv(&[]),
+        )
+    };
+    assert!(IccProfile::parse(&build(65_536)).is_ok());
+    assert_eq!(
+        IccProfile::parse(&build(0)),
+        Err(IccError::UnsupportedCurve)
+    );
+}
+
+#[test]
+fn an_mab_matrix_cannot_alias_a_curve_group() {
+    let mut tag = vec![0_u8; 32];
+    tag.get_mut(..4)
+        .unwrap_or_default()
+        .copy_from_slice(b"mAB ");
+    tag.get_mut(8..10)
+        .unwrap_or_default()
+        .copy_from_slice(&[3, 3]);
+    // B and M share the same three gamma curves. The matrix follows them.
+    tag.get_mut(12..24)
+        .unwrap_or_default()
+        .copy_from_slice(&[0, 0, 0, 32, 0, 0, 0, 80, 0, 0, 0, 32]);
+    for _ in 0..3 {
+        tag.extend(para(0, &[65_536]));
+    }
+    for index in 0..12 {
+        let coefficient = if matches!(index, 0 | 4 | 8) {
+            65_536_u32
+        } else {
+            0
+        };
+        tag.extend(coefficient.to_be_bytes());
+    }
+    let build = |tag| profile(b"scnr", b"RGB ", b"XYZ ", &[(*b"A2B0", tag)]);
+    assert!(IccProfile::parse(&build(tag.clone())).is_ok());
+
+    // The curve group is long enough to be read as the matrix. Only the
+    // offset changes, so the error has to come from cross-type sharing.
+    tag.get_mut(16..20)
+        .unwrap_or_default()
+        .copy_from_slice(&32_u32.to_be_bytes());
+    assert_eq!(IccProfile::parse(&build(tag)), Err(IccError::Malformed));
+}

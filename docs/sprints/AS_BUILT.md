@@ -11261,3 +11261,50 @@ admission and Canvas 2D independently of the stack and volume renderer tiers.
 
 **User-facing documentation.** README, Use and More describe the viewer
 action and supported archive scope. The changelog records the new workflow.
+
+## F-145, ICC colour management pipeline
+
+**What shipped.** The shared Rust stage converts RGB using matrix and
+tone curves, legacy lookup tables, and v4 A-to-B lookup tables. The
+whole-slide viewer resolves the selected optical path's profile per SOP,
+from inline bytes or same-origin DICOMweb BulkData. It converts RGB
+before it admits tiles to the display cache. Inspect and slide status
+disclose missing or refused profiles for visible tiles.
+
+**HLD sections implemented.** Sections 18 and 35, stage-4 ICC colour
+and whole-slide ICC profiles.
+
+**Deviations.** D-30 records unmanaged output when no usable profile is
+available. The supported transforms include legacy Lab8, legacy Lab16
+and XYZ, and v4 Lab and XYZ. Absolute colorimetry and float D-to-B
+processing remain refused.
+
+**Crates / packages modified.** `ocelli-pixel`, `ocelli-dicom`,
+`ocelli-wasm`, `@ocelli/core` and the Folder viewer.
+
+**Tests added.** Native fixtures check lookup ordering, PCS decoding and
+bounds, malformed profiles, and DICOMweb BulkData. Chromium checks
+per-level colour, cached tiles, refusal, cancellation and the Wasm
+stack decode path.
+
+**Fixture provenance.** Synthetic ICC profiles follow ICC.1:2022
+sections 10.10 through 10.12. The synthetic archive uses Optical Path
+Sequence and DICOM JSON profile carriers from PS3.3 C.8.12.5 and PS3.18 F.2.
+
+**Verification.** Little CMS 2.20 bounded, quantized sRGB output was
+used for independent colour points. The asymmetric cases cover legacy
+Lab16, a modern XYZ LUT with all five stages, and distinct A2B0 and A2B1
+values. The A2B0 arithmetic reference isolates its tag with a
+media-relative output conversion. A semantic change to Lab lightness
+rejected the neutral-patch test and restoring the formula passed.
+The standing whole-slide test ran in Chromium with both inline and
+bulk profiles, visible refusal, and an observed canceled profile request.
+
+**Tier coverage.** Native and Wasm stacks share the Rust colour
+transform. The independent slide route admits frames natively and
+presents them on an sRGB Canvas 2D surface.
+
+**LLD updated.** Pixel pipeline, DICOM ingest and DICOMweb.
+
+**User-facing documentation.** README, Use, More and the changelog
+describe supported slide ICC handling and the Inspect disposition.

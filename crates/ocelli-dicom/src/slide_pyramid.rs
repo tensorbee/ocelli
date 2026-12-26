@@ -151,6 +151,7 @@ pub struct SlideInstance {
     tile_size: [u32; 2],
     paths: Vec<String>,
     optical_evidence: BTreeMap<String, Vec<(Tag, MetadataElement)>>,
+    optical_profiles: BTreeMap<String, MetadataElement>,
     frames: FrameLocations,
 }
 
@@ -257,6 +258,13 @@ impl SlideInstance {
             }
             (FrameLocations::Sparse { .. }, SlideFocalPlane::Ordinal(_)) => origin_z,
         }
+    }
+
+    /// Take the DICOM JSON ICC element for the selected optical path and
+    /// release any unused optical profile metadata. Part 10 discovery is
+    /// metadata-only and supplies no remote colour declaration.
+    pub fn take_optical_profile(&mut self, path: &str) -> Option<MetadataElement> {
+        std::mem::take(&mut self.optical_profiles).remove(path)
     }
 
     /// Whether a SOP's optical path matches another SOP's declared channel.
@@ -787,6 +795,7 @@ mod tests {
             tile_size: [1, 1],
             paths: vec!["A".to_owned()],
             optical_evidence: BTreeMap::new(),
+            optical_profiles: BTreeMap::new(),
             frames: FrameLocations::Full(dense),
         };
         let tile = instance.tile(1).ok_or(Error::TileAddresses)?;

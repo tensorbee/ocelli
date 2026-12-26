@@ -27,6 +27,8 @@ const CYAN = [20, 170, 190];
 const GREEN = [20, 180, 40];
 const YELLOW = [215, 200, 20];
 const PURPLE = [125, 31, 180];
+const PROFILE = PREFIX + "/bulk/icc";
+const FOREIGN_PROFILE = "https://profiles.invalid/icc";
 
 const value = (vr, ...values) => ({ vr, Value: values });
 const path = {
@@ -79,6 +81,13 @@ async function archive() {
   let holding = false;
   let refuse = false;
   let changePath = null;
+  let profileMode = null;
+  const lookup = await readFile(new URL("../fixtures/icc_lut.icc", import.meta.url));
+  const displayProfile = await readFile(new URL("../fixtures/icc_gamma1.icc", import.meta.url));
+  // The DICOM Optical Path Module uses an input profile. This synthetic
+  // sibling retains the F-240 matrix and curves under the scnr class.
+  const gamma = Buffer.from(displayProfile);
+  gamma.write("scnr", 12, "ascii");
   const colors = { [FINE]: [BLUE, RED, YELLOW], [COARSE]: [GREEN, CYAN], [OVERLAP]: [PURPLE] };
   const server = http.createServer((request, reply) => {
     reply.setHeader("Access-Control-Allow-Origin", "*");
@@ -99,11 +108,31 @@ async function archive() {
       return json([FINE, COARSE].map((uid) => ({ "00080018": value("UI", uid), "0020000D": value("UI", STUDY), "0020000E": value("UI", SERIES) })));
     }
     requests.push(resource);
+    if (resource === PROFILE) {
+      const sendProfile = () => {
+        reply.writeHead(200, {
+          "Content-Type": "application/octet-stream; transfer-syntax=" + SYNTAX,
+        }).end(profileMode === "display-class" ? displayProfile : lookup);
+      };
+      if (profileMode === "delayed") delayed.push(sendProfile);
+      else sendProfile();
+      return;
+    }
     if (resource === PREFIX + "/metadata") {
       const coarse = metadata(COARSE, 700, 400, 0.02);
+      const fine = metadata(FINE, 1400, 800, 0.01, [[1200, 0], [400, 0], [400, 400]]);
       if (changePath) coarse["00480105"] = value("SQ", changePath);
-      return json([metadata(FINE, 1400, 800, 0.01, [[1200, 0], [400, 0], [400, 400]]),
-        coarse, metadata(OVERLAP, 1400, 800, 0.01, [[1250, 0]])]);
+      if (profileMode) {
+        coarse["00480105"] = value("SQ", { ...path,
+          "00282000": { vr: "OB", BulkDataURI: profileMode === "foreign" ? FOREIGN_PROFILE : PROFILE },
+        });
+        // This top-level profile is irrelevant to the WSI Optical Path Module.
+        fine["00282000"] = { vr: "OB", InlineBinary: lookup.toString("base64") };
+        fine["00480105"] = value("SQ", { ...path,
+          "00282000": { vr: "OB", InlineBinary: gamma.toString("base64") },
+        });
+      }
+      return json([fine, coarse, metadata(OVERLAP, 1400, 800, 0.01, [[1250, 0]])]);
     }
     const match = /\/instances\/([0-9.]+)\/frames\/([1-9][0-9]*)$/.exec(resource);
     const rgb = match && colors[match[1]]?.[Number(match[2]) - 1];
@@ -134,6 +163,7 @@ async function archive() {
     hold(value) { holding = value; },
     refuse(value) { refuse = value; },
     changeOptics(declaration) { changePath = declaration; },
+    colour(mode) { changePath = null; profileMode = mode; },
     release() { for (const send of delayed.splice(0)) send(); },
     close() { server.closeAllConnections(); server.close(); },
   };
@@ -173,8 +203,10 @@ export async function verifyWholeSlide() {
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1010, height: 940 }, deviceScaleFactor: 1 });
     const errors = [];
+    const foreignRequests = [];
     let sourcePath;
     page.on("request", (request) => {
+      if (request.url() === FOREIGN_PROFILE) foreignRequests.push(request.url());
       const pathname = new URL(request.url()).pathname;
       if (pathname.startsWith("/slide/frame/")) sourcePath = pathname.split("/").slice(0, 4).join("/");
     });
@@ -330,13 +362,69 @@ export async function verifyWholeSlide() {
     assert.equal(witness.closed, true);
     assert.deepEqual(errors, []);
     assert.ok(upstream.requests.every((path) => path === PREFIX + "/metadata" || /\/frames\/[1-9]\d*$/.test(path)));
+    witness.requests = upstream.requests.slice();
+
+    // Little CMS 2.20 transicc -v0 -s -q -t1, input patches from this fixture.
+    upstream.colour("valid");
+    const beforeColour = upstream.requests.length;
+    await open.click();
+    await settled(2);
+    await page.locator("#ribbon-tab-inspect").click();
+    const inspect = page.locator("#slide-icc-inspect");
+    assert.equal(await inspect.textContent(), "ICC colour applied to sRGB.");
+    const colour = { coarse: await sample(canvas, sx, sy) };
+    assert.deepEqual(colour.coarse, [0, 255, 72]);
+    await page.mouse.move(box.x + sx, box.y + sy);
+    await page.mouse.wheel(0, -350);
+    await settled(1);
+    colour.fine = await sample(canvas, sx, sy);
+    assert.deepEqual(colour.fine, [239, 69, 88]);
+    await page.locator("#ribbon-tab-navigate").click();
+    await viewerAction(page.locator("#fit"), "click");
+    await settled(2);
+    colour.revisited = await sample(canvas, sx, sy);
+    assert.deepEqual(colour.revisited, colour.coarse);
+    colour.profileRequests = upstream.requests.slice(beforeColour).filter((path) => path === PROFILE).length;
+    assert.equal(colour.profileRequests, 1);
+    await close.click();
+
+    upstream.colour("delayed");
+    await open.click();
+    await waitFor(() => upstream.delayed.length > 0);
+    const profileAborted = page.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).pathname === PROFILE,
+    });
+    await close.click();
+    upstream.colour("foreign");
+    await open.click();
+    await settled(2);
+    upstream.release();
+    const abandoned = await profileAborted;
+    assert.match(abandoned.failure().errorText, /ERR_ABORTED/);
+    colour.refused = await sample(canvas, sx, sy);
+    assert.deepEqual(colour.refused, GREEN);
+    await page.locator("#ribbon-tab-inspect").click();
+    colour.notice = await inspect.textContent();
+    assert.equal(colour.notice, "Some visible ICC profiles could not be applied.");
+    colour.foreignRequests = foreignRequests.length;
+    assert.equal(colour.foreignRequests, 0);
+    await close.click();
+    upstream.colour("display-class");
+    await open.click();
+    await settled(2);
+    colour.displayProfile = await sample(canvas, sx, sy);
+    colour.displayNotice = await inspect.textContent();
+    assert.deepEqual(colour.displayProfile, GREEN);
+    assert.equal(colour.displayNotice, colour.notice);
+    await close.click();
+    assert.equal(await inspect.isVisible(), false);
+    witness.colour = colour;
     if (product) {
       assert.deepEqual(await observeSlideProduct(viewer.url, assets), product);
-      witness.requests = upstream.requests;
       witness.servedSlideSha256 = product.servedSlideSha256;
       await printSlide({ runId, binary, product, action, witness });
     }
-    process.stdout.write("F-144 Chromium: visible frame addresses, sparse and edge clipping, cache and stale responses passed\n");
+    process.stdout.write("F-144 Chromium: visible frame addresses, sparse and edge clipping, cache and stale responses passed\nF-145 Chromium: optical-path ICC, cached colour, and refused profile isolation passed\n");
   } finally {
     upstream.release();
     if (browser) await browser.close();

@@ -70,7 +70,8 @@ pub use dicomweb::{
     SourceResponse, SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS,
     VIDEO_RESPONSE_DECODED_MAX, VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError,
     VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, instance_identity,
-    is_valid_uid, native_slide_frame, requested_instance_identity,
+    is_valid_uid, native_slide_frame, native_slide_profile, requested_instance_identity,
+    slide_profile_url,
 };
 pub use display_aspect::{
     DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,

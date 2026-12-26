@@ -179,7 +179,7 @@ fn read_instance(
         positive(u32::from(short(data, ROWS)?), ROWS)?,
     ];
     let paths = optical_paths(data, full)?;
-    let optical_evidence = optical_evidence(data)?;
+    let (optical_evidence, optical_profiles) = optical_evidence(data)?;
     let concatenation = read_concatenation(data)?;
     let matrix = geometry.size;
     let setup = FrameSetup {
@@ -213,6 +213,7 @@ fn read_instance(
             tile_size,
             paths,
             optical_evidence,
+            optical_profiles,
             frames,
         },
         concatenation,
@@ -279,9 +280,10 @@ fn optical_paths(data: DataSet<'_>, full: bool) -> Result<Vec<String>, Error> {
 // Objective magnification can change by resolution. This projection pairs
 // the acquired illumination, filter stack and channels, leaving colour
 // calibration and lens characteristics to later stages.
-fn optical_evidence(
-    data: DataSet<'_>,
-) -> Result<BTreeMap<String, Vec<(Tag, MetadataElement)>>, Error> {
+type OpticalEvidence = BTreeMap<String, Vec<(Tag, MetadataElement)>>;
+type OpticalProfiles = BTreeMap<String, MetadataElement>;
+
+fn optical_evidence(data: DataSet<'_>) -> Result<(OpticalEvidence, OpticalProfiles), Error> {
     const TYPE: Tag = Tag(0x0022, 0x0016);
     const WAVELENGTH: Tag = Tag(0x0022, 0x0055);
     const COLOUR: Tag = Tag(0x0048, 0x0108);
@@ -300,10 +302,15 @@ fn optical_evidence(
         Tag(0x0022, 0x0004),
     ];
     let mut evidence = BTreeMap::new();
+    let mut profiles = BTreeMap::new();
     if let DataSet::Json(data) = data {
         let paths = sequence(required(DataSet::Json(data), OPTICAL_PATHS)?, OPTICAL_PATHS)?;
         for path in paths {
             let DataSet::Json(item) = path else { continue };
+            let identifier = path_identifier(path)?;
+            if let Some(profile) = item.get(Tag(0x0028, 0x2000)) {
+                profiles.insert(identifier.to_owned(), profile.clone());
+            }
             let sequence_present = |tag, maximum| {
                 item.get(tag).is_some_and(|value| {
                     matches!(value.value(),
@@ -320,11 +327,11 @@ fn optical_evidence(
                     .into_iter()
                     .filter_map(|tag| item.get(tag).map(|value| (tag, value.clone())))
                     .collect();
-                evidence.insert(path_identifier(path)?.to_owned(), declaration);
+                evidence.insert(identifier.to_owned(), declaration);
             }
         }
     }
-    Ok(evidence)
+    Ok((evidence, profiles))
 }
 
 fn coded_identity(code: &MetadataSet) -> bool {

@@ -7,7 +7,10 @@ use std::{
 };
 
 use ocelli_cache::{Budgeted, CacheTier, Lru};
-use ocelli_dicom::{SlideInstance, SlideLevel, SlidePyramid, SlideSamples};
+use ocelli_dicom::{
+    MetadataElement, MetadataValue, SlideInstance, SlideLevel, SlidePyramid, SlideSamples, VR,
+};
+use ocelli_pixel::{IccProfile, IccTransform, MAX_LOOKUP_PROFILE_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const METADATA_MAX: usize = 16 * 1024 * 1024;
@@ -18,6 +21,8 @@ const RESERVATION_IDLE: Duration = Duration::from_secs(60);
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const VISIBLE_MAX: usize = 256;
 const TILE_MAX: u32 = 1024;
+const PROFILE_BUDGET: usize = 16 * 1024 * 1024;
+pub(crate) const PROFILE_RESPONSE_MAX: usize = MAX_LOOKUP_PROFILE_BYTES + 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Error {
@@ -51,6 +56,8 @@ pub(crate) struct Session {
     pyramid: SlidePyramid,
     geometry: Vec<([f64; 2], Option<f64>)>,
     path: String,
+    profiles: BTreeMap<String, Colour>,
+    profile_bytes: usize,
     touched: Instant,
     frames: Lru<(String, u32), Pixels>,
 }
@@ -68,6 +75,35 @@ pub(crate) struct Camera {
 pub(crate) struct Plan<'a> {
     pub(crate) level: usize,
     tiles: Vec<Tile<'a>>,
+    profiles: Vec<ProfilePlan<'a>>,
+}
+
+enum Colour {
+    Grey,
+    Missing,
+    Pending(String),
+    Refused,
+    Applied(Box<IccTransform>),
+}
+
+impl Colour {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Grey => "grey",
+            Self::Missing => "missing",
+            Self::Pending(_) => "pending",
+            Self::Refused => "refused",
+            Self::Applied(_) => "applied",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ProfilePlan<'a> {
+    sop: &'a str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uri: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -150,8 +186,13 @@ impl Sessions {
 }
 
 impl Session {
-    pub(crate) fn new(bytes: &[u8], study: &str, series: &str) -> Result<Self, Error> {
-        let pyramid = ocelli_dicom::discover_slide_pyramid_json(bytes).map_err(|error| {
+    pub(crate) fn new(
+        bytes: &[u8],
+        study: &str,
+        series: &str,
+        studies: &str,
+    ) -> Result<Self, Error> {
+        let mut pyramid = ocelli_dicom::discover_slide_pyramid_json(bytes).map_err(|error| {
             use ocelli_dicom::SlidePyramidError::{Budget, DicomJson};
             match error {
                 Budget | DicomJson(ocelli_dicom::SourceError::SizeLimit) => Error::Budget,
@@ -184,10 +225,42 @@ impl Session {
                 return Err(Error::Invalid);
             }
         }
+        let eligible: std::collections::BTreeSet<_> = pyramid
+            .levels
+            .iter()
+            .flat_map(|level| &level.instances)
+            .filter(|candidate| candidate.same_optical_path(instance, &path))
+            .map(|candidate| candidate.instance_uid().to_owned())
+            .collect();
+        let metadata_url = format!(
+            "{}/studies/{study}/series/{series}/metadata",
+            studies.trim_end_matches('/')
+        );
+        let mut profiles = BTreeMap::new();
+        let mut profile_bytes = 0;
+        for candidate in pyramid
+            .levels
+            .iter_mut()
+            .flat_map(|level| &mut level.instances)
+        {
+            let attribute = candidate.take_optical_profile(&path);
+            let sop = candidate.instance_uid();
+            if eligible.contains(sop) {
+                let colour = declare_colour(
+                    attribute.as_ref(),
+                    candidate.native_samples(),
+                    &metadata_url,
+                    &mut profile_bytes,
+                );
+                profiles.insert(sop.to_owned(), colour);
+            }
+        }
         Ok(Self {
             pyramid,
             geometry,
             path,
+            profiles,
+            profile_bytes,
             touched: Instant::now(),
             frames: Lru::new(CacheTier::Decoded, CACHE_BYTES),
         })
@@ -244,7 +317,7 @@ impl Session {
     }
 
     fn plan_level<'a>(
-        &self,
+        &'a self,
         index: usize,
         level: &'a SlideLevel,
         offset: [f64; 2],
@@ -263,6 +336,7 @@ impl Session {
         let [left, right] = local(x, offset_x, width, scale_x);
         let [top, bottom] = local(y, offset_y, height, scale_y);
         let mut tiles = Vec::new();
+        let mut profiles = Vec::new();
         let reference = self
             .pyramid
             .levels
@@ -283,6 +357,18 @@ impl Session {
                 )
                 .map_err(|_| Error::Budget)?;
             let components = components(instance)?;
+            if !frames.is_empty() {
+                let sop = instance.instance_uid();
+                let colour = self.profiles.get(sop).ok_or(Error::Scope)?;
+                profiles.push(ProfilePlan {
+                    sop,
+                    status: colour.status(),
+                    uri: match colour {
+                        Colour::Pending(url) => Some(url),
+                        _ => None,
+                    },
+                });
+            }
             for frame in frames {
                 let tile = instance.tile(frame).ok_or(Error::Invalid)?;
                 let [column, row] = tile.origin;
@@ -306,7 +392,25 @@ impl Session {
         Ok(Plan {
             level: index,
             tiles,
+            profiles,
         })
+    }
+
+    pub(crate) fn settle_profile(
+        &mut self,
+        sop: &str,
+        reply: Option<(&[u8], &str)>,
+    ) -> Result<&'static str, Error> {
+        let current = self.profiles.get_mut(sop).ok_or(Error::Scope)?;
+        let Colour::Pending(url) = current else {
+            return Ok(current.status());
+        };
+        let payload = reply
+            .and_then(|(bytes, media)| ocelli_dicom::native_slide_profile(bytes, media, url).ok());
+        *current = payload.map_or(Colour::Refused, |bytes| {
+            compile_colour(bytes, &mut self.profile_bytes)
+        });
+        Ok(current.status())
     }
 
     pub(crate) fn cached(&mut self, sop: &str, frame: u32) -> Option<Arc<[u8]>> {
@@ -330,7 +434,9 @@ impl Session {
             .flat_map(|level| &level.instances)
             .find(|instance| instance.instance_uid() == sop)
             .ok_or(Error::Scope)?;
-        if instance.tile(frame).is_none() {
+        let tile = instance.tile(frame).ok_or(Error::Scope)?;
+        let colour = self.profiles.get(sop).ok_or(Error::Scope)?;
+        if tile.optical_path != self.path || matches!(colour, Colour::Pending(_)) {
             return Err(Error::Scope);
         }
         let [width, height] = instance.tile_size();
@@ -345,7 +451,19 @@ impl Session {
         );
         let raw = ocelli_dicom::native_slide_frame(body, content_type, &location, size)
             .map_err(|_| Error::Invalid)?;
-        let pixels = Arc::<[u8]>::from(raw);
+        let pixels = match colour {
+            Colour::Applied(transform) => {
+                let mut converted = Vec::new();
+                converted
+                    .try_reserve_exact(raw.len())
+                    .map_err(|_| Error::Budget)?;
+                for rgb in raw.as_chunks::<3>().0 {
+                    converted.extend_from_slice(&transform.rgb8(*rgb));
+                }
+                Arc::<[u8]>::from(converted)
+            }
+            _ => Arc::<[u8]>::from(raw),
+        };
         let result = self
             .frames
             .insert((sop.to_owned(), frame), Pixels(Arc::clone(&pixels)));
@@ -354,6 +472,53 @@ impl Session {
         }
         Ok(pixels)
     }
+}
+
+fn declare_colour(
+    attribute: Option<&MetadataElement>,
+    samples: Option<SlideSamples>,
+    metadata_url: &str,
+    resident: &mut usize,
+) -> Colour {
+    let Some(element) = attribute else {
+        return if samples == Some(SlideSamples::Grey8) {
+            Colour::Grey
+        } else {
+            Colour::Missing
+        };
+    };
+    if samples != Some(SlideSamples::Rgb8) || element.vr() != VR::OB {
+        return Colour::Refused;
+    }
+    match element.value() {
+        MetadataValue::Bytes(bytes) => compile_colour(bytes, resident),
+        MetadataValue::InlineBinary(encoded) => encoded
+            .decode_bounded(MAX_LOOKUP_PROFILE_BYTES)
+            .map_or(Colour::Refused, |bytes| compile_colour(&bytes, resident)),
+        MetadataValue::BulkDataUri(uri) if uri.as_str().len() <= 2048 => {
+            ocelli_dicom::slide_profile_url(metadata_url, uri.as_str())
+                .map_or(Colour::Refused, Colour::Pending)
+        }
+        _ => Colour::Refused,
+    }
+}
+
+fn compile_colour(bytes: &[u8], resident: &mut usize) -> Colour {
+    // PS3.3 C.8.12.5.1.4 invokes the embedded RGB input profile rules
+    // of C.11.15.1.1. The general stack parser also accepts display profiles.
+    if bytes.get(12..16) != Some(b"scnr") {
+        return Colour::Refused;
+    }
+    let Ok(profile) = IccProfile::parse(bytes) else {
+        return Colour::Refused;
+    };
+    let transform = IccTransform::from(profile);
+    let bytes = transform.heap_bytes() + size_of::<IccTransform>();
+    if bytes > PROFILE_BUDGET - *resident {
+        return Colour::Refused;
+    }
+    *resident += bytes;
+    Colour::Applied(Box::new(transform))
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

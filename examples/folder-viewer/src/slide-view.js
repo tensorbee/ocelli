@@ -1,7 +1,9 @@
-/* global AbortController, AbortSignal, Blob, ResizeObserver, cancelAnimationFrame, crypto, devicePixelRatio, document, fetch, requestAnimationFrame, window */
+/* global AbortController, AbortSignal, Blob, ResizeObserver, URL, cancelAnimationFrame, crypto, devicePixelRatio, document, fetch, requestAnimationFrame, window */
 // Loaded only when the user opens a whole slide.
 const FRAME_MAX = 4 * 1024 * 1024;
 const METADATA_MAX = 16 * 1024 * 1024;
+const PROFILE_MAX = 4 * 1024 * 1024 + 4096;
+const PROFILE_ACCEPT = 'application/octet-stream, multipart/related; type="application/octet-stream"';
 const FRAME_ACCEPT = 'multipart/related; type="application/octet-stream"; transfer-syntax=1.2.840.10008.1.2.1';
 const BACKGROUND = "#11151b";
 
@@ -40,18 +42,54 @@ function local(path, body, signal, media = "application/json") {
     cache: "no-store", signal });
 }
 
-export function mountSlide(panel, status, syncTools) {
+async function settleProfile(owner, profile, signal) {
+  if (profile.status !== "pending") return profile.status;
+  const route = "/slide/profile/" + owner.nonce + "/" + profile.sop;
+  let result;
+  try {
+    const url = new URL(profile.uri);
+    const origin = new URL(owner.base).origin;
+    if (url.origin !== origin || url.username || url.password || url.hash) throw new Error("Profile location refused");
+    const archive = await archiveGet(url, PROFILE_ACCEPT, signal);
+    const media = archive.headers.get("content-type");
+    if (!media) {
+      await archive.body?.cancel();
+      throw new Error("Missing profile media type");
+    }
+    result = await local(route, await limited(archive, PROFILE_MAX), signal, media);
+    if (!result.ok) throw new Error("Profile response refused");
+  } catch (error) {
+    if (signal.aborted) throw error;
+    result = await local(route, "", signal);
+  }
+  if (!result.ok) throw new Error("Profile disposition refused");
+  return (await result.json()).status;
+}
+
+export function mountSlide(panel, inspect, status, syncTools) {
   const canvas = panel.querySelector("canvas");
-  const context = canvas.getContext("2d", { alpha: false });
+  const context = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
   const state = panel.querySelector("output");
+  const warning = panel.querySelector("#slide-icc-warning");
   const work = document.createElement("canvas");
-  const workContext = work.getContext("2d", { alpha: false });
+  const workContext = work.getContext("2d", { alpha: false, colorSpace: "srgb" });
   let source = null;
   let view = null;
   let job = null;
   let animation = 0;
   let drag = null;
   let mode = "pan";
+
+  function showColour(statuses) {
+    const reasons = [];
+    if (statuses.includes("missing")) reasons.push("Some visible RGB tiles have no ICC profile.");
+    if (statuses.includes("refused")) reasons.push("Some visible ICC profiles could not be applied.");
+    warning.textContent = reasons.join(" ");
+    warning.hidden = reasons.length === 0;
+    if (statuses.includes("applied")) reasons.unshift("ICC colour applied to sRGB.");
+    inspect.textContent = reasons.join(" ");
+    inspect.hidden = reasons.length === 0;
+  }
 
   function close() {
     const previous = source;
@@ -62,6 +100,7 @@ export function mountSlide(panel, status, syncTools) {
     cancelAnimationFrame(animation);
     animation = 0;
     panel.hidden = true;
+    showColour([]);
     canvas.width = 1;
     canvas.height = 1;
     work.width = 1;
@@ -205,8 +244,16 @@ export function mountSlide(panel, status, syncTools) {
       workContext.setTransform(work.width / camera.viewport[0], 0, 0, work.height / camera.viewport[1], 0, 0);
       workContext.imageSmoothingEnabled = false;
       state.textContent = "Loading visible slide tiles.";
+      const statuses = new Map();
+      for (let from = 0; current() && from < plan.profiles.length; from += 4) {
+        const profiles = plan.profiles.slice(from, from + 4);
+        const resolved = await Promise.all(profiles.map((profile) => settleProfile(owner, profile, signal)));
+        if (!current()) return;
+        for (const [index, profile] of profiles.entries()) statuses.set(profile.sop, resolved[index]);
+      }
+      const drawn = new Set();
       const scratch = document.createElement("canvas");
-      const scratchContext = scratch.getContext("2d", { alpha: false });
+      const scratchContext = scratch.getContext("2d", { alpha: false, colorSpace: "srgb" });
       let failures = 0;
       // Native plan order decides overlap. Bound in-flight bodies while
       // drawing in that order irrespective of cache or archive latency.
@@ -220,6 +267,7 @@ export function mountSlide(panel, status, syncTools) {
             failures++;
           } else {
             draw(workContext, camera, tile, result.value, scratch, scratchContext);
+            drawn.add(statuses.get(tile.sop));
           }
         }
       }
@@ -228,6 +276,7 @@ export function mountSlide(panel, status, syncTools) {
       canvas.height = work.height;
       context.drawImage(work, 0, 0);
       panel.dataset.level = String(plan.level);
+      showColour([...drawn]);
       state.textContent = failures ? "Some visible tiles could not be loaded. Move the view to retry."
         : "Whole slide, level " + (plan.level + 1) + ".";
     } catch {
@@ -237,6 +286,7 @@ export function mountSlide(panel, status, syncTools) {
         context.fillStyle = BACKGROUND;
         context.fillRect(0, 0, 1, 1);
         panel.removeAttribute("data-level");
+        showColour([]);
         state.textContent = "This slide view could not be loaded.";
       }
     }

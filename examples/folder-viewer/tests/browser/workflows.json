@@ -4095,7 +4095,8 @@
       "workflow": "whole-slide-frames",
       "moreRow": "whole-slide-viewing",
       "features": [
-        "F-144"
+        "F-144",
+        "F-145"
       ],
       "delivery": "partial",
       "sources": [
