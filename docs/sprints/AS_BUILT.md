@@ -11397,3 +11397,47 @@ tier paths.
 
 **User-facing documentation.** README, Use, More and the changelog cover
 the two-up entry, grid placement and viewport-specific Navigate controls.
+
+## F-148, Cross-modality annotation correlation
+
+**What shipped.** Point correlation in Annotations maps an annotation on
+a whole slide to a local acquired volume, or the other way around. Load
+an Ocelli registration JSON file for projection, or mark two individual
+locations to create a manual pair. Show counterpart selects and navigates
+the destination viewport.
+
+**HLD sections implemented.** Sections 16 and 35. Slide and patient
+points retain their spatial frames and use typed physical coordinates.
+The accepted registration identifies both frames and maps slide
+millimetres to patient LPS millimetres.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-viewport` and the Folder viewer.
+
+**Tests added.** Native fixtures cover source frames, affine direction,
+large-matrix inverse projection, and focal plane membership. The
+standing Chromium scenario exercises manual pairing, registration in
+both directions, destination focus, refusal, repeat inputs, and stale
+results during selection changes and viewport movement.
+
+**Fixture provenance.** Generated CT and synthetic DICOMweb whole-slide
+data. Physical coordinates use PS3.3 C.7.4.1, C.7.6.2.1.1, C.8.12.2
+and C.8.12.14.1.2. The frame-bound registration uses the matrix
+convention described in PS3.3 C.20.2.
+
+**Verification.** S80's release failed the new Chromium case at the
+missing Annotations control. The expanded case passed in the revised
+viewer. Replacing the dual-basis projection with a simple dot product
+failed the rounded-cosine fixture. Restoring the inverse passed.
+
+**Tier coverage.** The native point model uses the current slide
+provider and acquired volume worker geometry. The standing correlation
+case exercises the acquired view in Chromium. Equipped browser gates
+retain their provider-specific checks.
+
+**LLD updated.** Viewport and DICOMweb.
+
+**User-facing documentation.** README, Use, More and CHANGELOG cover
+point pairing, the registration JSON contract, and destination navigation.
+The release main Wasm stayed at 2,317,045 bytes, below the 2,317,649-byte budget.

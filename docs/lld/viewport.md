@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155, F-156, F-157, F-147
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155, F-156, F-157, F-147, F-148
 **Last updated:** 2026-12-26
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -860,3 +860,13 @@ Patient and slide frames have distinct coordinate conventions. The
 scene retains a common volume frame UID where available and the
 admitted slide Frame of Reference UID supplied by the whole-slide
 session. The mixed display requires no transform between the two.
+
+The point-correlation control in Annotations creates a source-qualified
+point in mixed Compare. Its manual mode pairs two explicit locations.
+An imported affine is scoped to both Frame of Reference UIDs and
+projects slide millimetres to patient LPS millimetres in either direction.
+The native route admits finite invertible transforms for the current
+source frames. Volume point observation, target projection and slice
+selection use the current acquired geometry through the existing
+worker cursor command. Derived locators are local to the active source
+pair, selection, and presented geometry.

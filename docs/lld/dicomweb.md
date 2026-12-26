@@ -1,6 +1,6 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146, F-147
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146, F-147, F-148
 **Last updated:** 2026-12-26
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
@@ -399,3 +399,10 @@ UID. Mixed Compare places the active Pyramid alongside local volume
 placements. Moving the slide reuses its mounted controller and native
 session. Closing or replacing the slide retires its current frame jobs
 and releases the session as on the standalone route.
+
+A selected correlation point on a slide uses the committed single-path
+draw and the covered tile. The annotation route resolves its level
+pixel centre through the live slide session's matrix origin, row and
+column basis, spacing and admitted focus. Slide Z is converted from
+micrometres once when forming millimetre coordinates. Locating a
+patient-projected point on the slide also checks its focal plane.

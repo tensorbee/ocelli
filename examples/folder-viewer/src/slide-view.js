@@ -68,7 +68,7 @@ async function settleProfile(owner, profile, signal) {
   return (await result.json()).status;
 }
 
-export function mountSlide(panel, inspect, status, syncTools, openView, focus, closed) {
+export function mountSlide(panel, inspect, status, syncTools, openView, focus, closed, presented) {
   const canvas = panel.querySelector("canvas");
   const context = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
   const state = panel.querySelector("output");
@@ -420,6 +420,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
             } else {
               draw(workContext, camera, tile, result.value, scratch, scratchContext);
               drawn.add(statuses.get(tile.sop));
+              tile.presented = true;
             }
           }
         }
@@ -430,7 +431,11 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
       context.drawImage(work, 0, 0);
       owner.displayed = settings;
       owner.displayedView = presentedView;
+      owner.observation = composite ? null : {
+        level: plan.level, camera, tiles: plan.tiles,
+      };
       panel.dataset.level = String(plan.level);
+      presented();
       showColour([...drawn]);
       if (composite) {
         if (!composite.channels.length) state.textContent = "No slide channels selected.";
@@ -452,6 +457,8 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
           state.textContent = "The slide channel change could not be applied.";
           return;
         }
+        owner.observation = null;
+        presented();
         canvas.width = 1;
         canvas.height = 1;
         context.fillStyle = BACKGROUND;
@@ -472,6 +479,47 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
     view.scale = scale;
     view.fitted = false;
     schedule();
+  }
+
+  function observed() {
+    const observation = source?.observation;
+    if (!observation || !view) return null;
+    const size = viewport();
+    return size.every((value, axis) => value === observation.camera.viewport[axis]) ? observation : null;
+  }
+
+  function visibleTile(observation, [x, y]) {
+    return observation.tiles.findLast(({ origin, extent, presented: shown }) =>
+      shown && x >= origin[0] && x < origin[0] + extent[0] && y >= origin[1] && y < origin[1] + extent[1]);
+  }
+
+  function point(event) {
+    const observation = observed();
+    if (!observation || event.target !== canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const { origin, scale } = observation.camera;
+    const pixel = [origin[0] + (event.clientX - rect.left) / scale,
+      origin[1] + (event.clientY - rect.top) / scale];
+    const tile = visibleTile(observation, pixel);
+    return tile ? { observation, pixel, sop: tile.sop, frame: tile.frame } : null;
+  }
+
+  function pointClient(pixel) {
+    const observation = observed();
+    if (!observation || !visibleTile(observation, pixel)) return null;
+    const { origin, scale, viewport: extent } = observation.camera;
+    const [x, y] = pixel.map((value, axis) => (value - origin[axis]) * scale);
+    if (x < 0 || y < 0 || x >= extent[0] || y >= extent[1]) return null;
+    const rect = canvas.getBoundingClientRect();
+    return { x: rect.left + x, y: rect.top + y };
+  }
+
+  function reveal(pixel) {
+    if (!view) return false;
+    view.origin = viewport().map((size, axis) => pixel[axis] - size / view.scale / 2);
+    view.fitted = false;
+    schedule();
+    return true;
   }
 
   canvas.addEventListener("focus", focus);
@@ -517,7 +565,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
     syncTools();
   }
   return {
-    open, close, fit, place, active: () => source !== null, tool,
+    open, close, fit, place, observed, point, pointClient, reveal, active: () => source !== null, tool,
     placement: () => source?.frame ? { kind: "pyramid", id: source.nonce, frame: source.frame } : null,
   };
 

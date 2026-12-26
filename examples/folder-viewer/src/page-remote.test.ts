@@ -264,7 +264,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     createTextNode: (text:string) => text,
     visibilityState: "visible"
   };
-  const context = createContext({ mixedScene: null, slideOwns: () => false, syncMixedCompare: () => {}, syncAxisControls: () => false,
+  const context = createContext({ mixedScene: null, pointCorrelation: null, slideOwns: () => false, syncMixedCompare: () => {}, syncAxisControls: () => false,
     displayBinding: null,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null,
     promptArm: null, promptGesture: null, promptFlight: null, promptPreview: { hidden: true },

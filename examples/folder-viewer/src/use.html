@@ -1073,6 +1073,20 @@ let compute = ocelli_render::compute_available(&amp;resolution.caps);</code></pr
     <h3 id="mixed-compare">Compare a slide and a volume</h3>
     <p>Open a local series suitable for MPR in the first grid cell, then open a whole slide from DICOMweb. Choose <strong>Compare slide and volume</strong> in Compare. Select a viewport to use its Navigate tools. Pan and Zoom adjust the slide, and scrolling the volume changes its slice.</p>
     <p>Use <strong>Layout</strong> to expand the grid. Select a destination and choose <strong>Move slide here</strong> or <strong>Open volume here</strong>. A blank cell uses the open volume series. Keep at least one volume view and place both sources inside the target grid before shrinking it. The slide and volume have independent spatial coordinates.</p>
+    <h3 id="point-correlation-guide">Correlate a point between slide and volume</h3>
+    <p>With mixed Compare open, choose <strong>Annotations</strong> and <strong>Place correlation point</strong>. Click an acquired tissue tile or the acquired volume plane. Without a registration, click the matching point on the other view to save the pair. The list shows whether each point uses registration or manual pairing. <strong>Show counterpart</strong> navigates the other viewport. The volume uses its acquired view, and the slide uses its single-path display.</p>
+    <p>Use <strong>Registration JSON</strong> to load an alignment from a local file under 2 KB. The two UIDs must match the open slide and volume frames. Use a row-major 4 by 4 matrix from slide millimetres to patient LPS millimetres. This example has synthetic frame UIDs and an example transform.</p>
+    <pre><code>{
+  "slideFrame": "2.25.1445",
+  "volumeFrame": "2.25.44000",
+  "slideMmToPatientLpsMm": [
+    [0, -1, 0, 24],
+    [1,  0, 0, 8.5],
+    [0,  0, 1, 5],
+    [0,  0, 0, 1]
+  ]
+}</code></pre>
+    <p>Point pairs belong to the current Compare session. Clearing or replacing a registration removes points derived from that registration. Manually paired points remain available while their sources are open.</p>
     <h3 id="prior-studies">Read current and prior studies</h3>
     <p>In the DICOMweb panel in the left Series column, enter an exact Patient ID. To narrow the search, enter a date as YYYYMMDD or a closed range as YYYYMMDD-YYYYMMDD. Use Next page to continue through the matching studies. The viewer shows each Study Instance UID and the date when the service supplies one.</p>
     <p>Choose Current or Prior before selecting an instance, then choose Display remote frame. Prior opens a second cell when needed. Click either cell to use its image controls. Show local releases the selected reading cell. Select the studies yourself, and use position linking only with compatible local geometry.</p>

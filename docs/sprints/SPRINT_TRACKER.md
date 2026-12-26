@@ -360,3 +360,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-145 | ICC colour management pipeline | S78 | 10w | not measured | 2026-12-26 |
 | F-146 | Additive multi-channel blending for immunofluorescence | S79 | 10w | not measured | 2026-12-26 |
 | F-147 | Unified viewport model: WSI and volume in one scene graph | S80 | 14w | not measured | 2026-12-26 |
+| F-148 | Cross-modality annotation correlation | S81 | 12w | not measured | 2026-12-26 |

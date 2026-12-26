@@ -1,41 +1,40 @@
-# Current sprint, S80
+# Current sprint, S81
 
 **Milestone**: M18, Whole-slide imaging and the unified scene graph.
-**Branch**: `sprint/s80`
+**Branch**: `sprint/s81`
 **Opened**: 2026-12-26
-**Goal**: Unified viewport model for whole slides and volumes in one scene graph.
+**Goal**: Cross-modality annotation correlation.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-147 | E35.5 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | done |
+| F-148 | E35.6 | Cross-modality annotation correlation | Rust | 12w | done |
 
 ## What this sprint is
 
-Put whole-slide and volume viewports in the same viewer scene. Use
-Compare for mixed layouts and make Navigate reflect the controls of
-the active viewport.
+Correlate annotations across whole-slide and volume viewports. Keep
+correlation controls with the selected annotation in Annotations and use
+Compare for linked viewports.
 
 ## What is carried in
 
-S79 closed at tag `s79` with F-146 complete. The Folder viewer can
-blend aligned fluorescence optical paths and apply supported archive
-palettes with their ICC profiles. F-152 and F-153 remain deferred.
+S80 closed at tag `s80` with F-147 complete. Compare can place a whole
+slide and a local volume in the same grid with independent navigation.
+F-152 and F-153 remain deferred.
 
 ## Dependency order
 
-F-147 depends on F-144, the completed frame-level DICOMweb tile
-retrieval and caching story. F-148 follows in S81.
+F-148 depends on the unified viewport model delivered by F-147 in S80.
 
 ## The defect class this sprint is exposed to
 
-A mixed layout can display the wrong camera, apply a Navigate command
-to an inactive viewport, or let a late tile reply paint into a cell
-that now holds a volume. The resulting image can look plausible even
-when its source or coordinates are wrong.
+A point in slide coordinates can look plausible after being projected
+into the wrong patient frame, especially when axes, units or registration
+direction are confused. A delayed result can also outlive its source
+or the selected annotation.
 
 ## What done means
 
-Exercise a mixed whole-slide and volume layout in Compare. Change the
-active viewport and use its Navigate controls, checking that each
-viewport keeps its own source, camera and displayed result. Verify
-that late work from a replaced source cannot repaint the reused cell.
+Exercise correlation from the selected annotation in the Folder viewer
+with synthetic sources and known spatial coordinates. Verify the expected
+position in the linked viewport and show what happens when the required
+correlation is unavailable or the source changes.
