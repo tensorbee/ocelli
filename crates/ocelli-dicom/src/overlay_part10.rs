@@ -16,6 +16,8 @@ use crate::{
 
 /// Borrowed overlay or image-source evidence. The caller owns the encoded bytes.
 pub struct OverlayPart10<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    bytes: &'a [u8],
     envelope: overlay::Envelope<'a>,
 }
 
@@ -57,8 +59,17 @@ impl<'a> OverlayPart10<'a> {
     /// Refuses unreadable Part 10 File Meta Information.
     pub fn new(bytes: &'a [u8]) -> Result<Self, ParseError> {
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            bytes,
             envelope: overlay::Envelope::read(bytes)?,
         })
+    }
+
+    /// Borrow the complete Part 10 payload selected from its response.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub const fn encoded_bytes(&self) -> &'a [u8] {
+        self.bytes
     }
 
     /// Visit the exact source frames while their Part 10 index is live.

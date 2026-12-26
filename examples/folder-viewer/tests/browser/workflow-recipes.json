@@ -762,5 +762,20 @@
     "prefixes": {
       "F262_WORKFLOW_CASE ": 1
     }
+  },
+  "study-sources/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_STUDY_SOURCES_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeStudySources",
+        "module": "study-sources-case.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 1
+    }
   }
 }

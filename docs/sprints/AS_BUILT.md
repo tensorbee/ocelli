@@ -11441,3 +11441,47 @@ retain their provider-specific checks.
 **User-facing documentation.** README, Use, More and CHANGELOG cover
 point pairing, the registration JSON contract, and destination navigation.
 The release main Wasm stayed at 2,317,045 bytes, below the 2,317,649-byte budget.
+
+## F-149, Multi-server data sources within one study
+
+**What shipped.** An administrator can configure independent DICOMweb
+image, annotations and AI archives. Study results browses the open Study
+Instance UID. It overlays qualified TID 1500 SR measurements and native
+binary SEG outlines on a matching acquired remote image, or supported
+2D VOLUME ANN graphics on a matching whole slide.
+
+**HLD sections implemented.** Sections 13 and 35. The browser owns DICOMweb
+network requests. Native instance validation checks source identity and
+projects the supported annotation content onto the displayed image context.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-dicom` and the Folder viewer.
+
+**Tests added.** The standing three-archive Chromium test uses known image,
+measurement, mask and microscopy geometry. It checks separate origins,
+visible overlay paths, anisotropic placement, rotation, slide zoom, refusal,
+duplicate selection, an unavailable archive and source retirement. The
+native ANN fixture verifies one-based scalar offsets and rejects invalid
+indices and out-of-matrix vertices.
+
+**Fixture provenance.** Synthetic acquired CT, measurement SR, binary SEG,
+whole-slide metadata and tile pixels, and microscopy ANN. The viewer tests
+cite DICOM PS3.3 C.7.6.2.1.1, A.35, A.51, A.87 and C.37.1.2.
+
+**Tier coverage.** The native result readers and SVG layers use the current
+capable image and whole-slide display paths. The equipped workflow checks
+the actual image and slide routes in Chromium.
+
+**LLD updated.** DICOMweb configuration, request ownership and overlay
+projection.
+
+**User-facing documentation.** README, Use, More and CHANGELOG document
+setup, supported objects and clearance.
+
+**Verification.** The S81 viewer failed the new browser case at the
+missing Study results control. The revised viewer passed its named
+Chromium workflow. Changing the one-based scalar offset conversion
+made the ANN polygon fixture refuse valid polygons. The restored
+conversion passed.
+The main release Wasm stayed at 2,317,045 bytes within its size budget.

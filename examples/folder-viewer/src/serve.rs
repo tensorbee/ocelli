@@ -292,8 +292,19 @@ pub fn serve() -> std::io::Result<()> {
     let config = ViewerConfig::from_env()?;
     let studies = std::env::var_os("OCELLI_VIEWER_STUDIES_SERVICE_URL");
     let wado = std::env::var_os("OCELLI_VIEWER_WADO_URI_URL");
-    let dicomweb =
+    let mut dicomweb =
         crate::dicomweb::viewer_dicomweb_config_from_os(studies.as_deref(), wado.as_deref())?;
+    let annotations = std::env::var_os("OCELLI_VIEWER_ANNOTATIONS_STUDIES_URL");
+    let ai = std::env::var_os("OCELLI_VIEWER_AI_STUDIES_URL");
+    if let Some(config) = &mut dicomweb {
+        config.annotations = crate::dicomweb::StudyArchive::from_os(annotations.as_deref())?;
+        config.ai = crate::dicomweb::StudyArchive::from_os(ai.as_deref())?;
+    } else if annotations.is_some() || ai.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a study result archive requires a configured image archive",
+        ));
+    }
     let room_origin = match std::env::var("OCELLI_COLLABORATION_ORIGIN") {
         Ok(origin) => Some(collaboration_origin(&origin)?),
         Err(std::env::VarError::NotPresent) => None,
@@ -405,6 +416,11 @@ impl ServeContext {
         let mut origins = Vec::new();
         if let Some(config) = &dicomweb {
             origins.push(config.connect_origin.clone());
+            for archive in [&config.annotations, &config.ai].into_iter().flatten() {
+                if !origins.contains(&archive.origin) {
+                    origins.push(archive.origin.clone());
+                }
+            }
         }
         if let Some(origin) = &room_origin
             && !origins.contains(origin)
@@ -634,6 +650,25 @@ fn connection_session(
             if request.method == "GET" && request.path == "/collaboration/config" {
                 retire_request_body(&charge, request.body);
                 (dicweb_json_reply(&serde_json::json!(room_origin)), None)
+            } else if request.method == "GET" && request.path == "/dicweb/study-sources" {
+                let sources = dicomweb.map(|config| {
+                    serde_json::json!({
+                        "annotations": config.annotations.as_ref().map(|archive| &archive.studies),
+                        "ai": config.ai.as_ref().map(|archive| &archive.studies),
+                    })
+                });
+                retire_request_body(&charge, request.body);
+                (
+                    dicweb_json_reply(&sources.unwrap_or(serde_json::Value::Null)),
+                    None,
+                )
+            } else if request.method == "POST" && request.path.starts_with("/study-result/") {
+                let reply = dicomweb.map_or_else(
+                    || text_reply(404, None, "not found"),
+                    |config| study_result_reply(viewer, &request, config),
+                );
+                retire_request_body(&charge, request.body);
+                (reply, None)
             } else if request.path.starts_with("/slide/") {
                 let reply = dicomweb.map_or_else(
                     || text_reply(404, None, "not found"),
@@ -1179,6 +1214,47 @@ fn slide_reply(
     run().unwrap_or_else(slide_refusal)
 }
 
+fn study_result_reply(
+    viewer: &Viewer,
+    request: &Request,
+    config: &crate::dicomweb::ViewerDicomwebConfig,
+) -> Reply {
+    let run = || {
+        let mut route = request.path.split('/').skip(2);
+        let kind = route.next()?;
+        let identity = [route.next()?, route.next()?, route.next()?];
+        match (kind, route.next(), route.next()) {
+            ("ann", Some(nonce), None)
+                if config.annotations.is_some() && crate::dicomweb::qido_nonce_is_valid(nonce) =>
+            {
+                crate::study_results::result(
+                    &request.body,
+                    identity,
+                    kind,
+                    Some((&viewer.slides, nonce)),
+                )
+            }
+            ("sr", None, None) if config.annotations.is_some() => {
+                crate::study_results::result(&request.body, identity, kind, None)
+            }
+            ("seg", None, None) if config.ai.is_some() => {
+                crate::study_results::result(&request.body, identity, kind, None)
+            }
+            _ => None,
+        }
+    };
+    run().map_or_else(
+        || {
+            text_reply(
+                422,
+                Some("study-result"),
+                "The result format or its image reference is unsupported.",
+            )
+        },
+        |value| dicweb_json_reply(&value),
+    )
+}
+
 fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     if request.path == "/held" {
         return held_reply(viewer);
@@ -1201,6 +1277,9 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     }
     if request.path == "/annotation-correlation.js" {
         return worker_script_reply(include_str!("annotation-correlation.js"));
+    }
+    if request.path == "/study-sources.js" {
+        return worker_script_reply(include_str!("study-sources.js"));
     }
     if request.path == "/slide-view.js" {
         return worker_script_reply(include_str!("slide-view.js"));
@@ -5241,6 +5320,16 @@ fn read_request_charged(
         }
     };
     let declared = match parsed.length {
+        Some(value)
+            if parsed.path.starts_with("/study-result/")
+                && value > crate::study_results::BODY_LIMIT =>
+        {
+            return Err(ReadStop::Reply(text_reply(
+                413,
+                Some("study-result-budget"),
+                "The study result request exceeds its allowance.",
+            )));
+        }
         Some(value)
             if parsed.method == "POST"
                 && parsed.path == "/dicweb/qido"

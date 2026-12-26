@@ -1,6 +1,6 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146, F-147, F-148
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146, F-147, F-148, F-149
 **Last updated:** 2026-12-26
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
@@ -8,6 +8,28 @@ authentication injection, status handling, content negotiation, and
 cancellation. `ocelli-dicom` owns a transport-neutral response contract,
 DICOM JSON projection, multipart parsing, and Part 10 parsing. No Rust source
 type performs I/O and no TypeScript code interprets DICOM metadata.
+
+## Study results from separate archives
+
+The native viewer accepts optional `OCELLI_VIEWER_ANNOTATIONS_STUDIES_URL`
+and `OCELLI_VIEWER_AI_STUDIES_URL` when an image archive is configured.
+`/dicweb/study-sources` publishes the configured roles separately from the
+legacy image configuration. The native URL validator supplies the exact
+origins admitted by the image page's content policy.
+
+The browser browses the displayed Study Instance UID on the selected result
+archive. A dedicated provider for each action carries the archive request and
+its validated WADO instance receipt. A changed viewport or selected archive
+retires the pending result. Accepted results live with the displayed remote
+source. A failed replacement leaves the previous result visible.
+
+The native result route rechecks the requested WADO identity. On a single
+acquired image it projects qualified TID 1500 measurement groups and exact
+grid binary SEG outlines. It uses the same held image bytes that backed the
+display and checks frame, dimensions, orientation, spacing and position for
+the segmentation. The page uses the aspect from the settled render worker.
+For a whole slide the session admits 2D VOLUME ANN graphics referenced to
+its finest total pixel matrix. The overlay follows the presented slide camera.
 
 ## Study search in the showcase
 

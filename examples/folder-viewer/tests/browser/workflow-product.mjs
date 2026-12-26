@@ -25,6 +25,7 @@ function assetsFor(profile) {
     ["/more", `${viewer}/src/more.html`],
     ["/use", `${viewer}/src/use.html`],
     ["/annotation-correlation.js", `${viewer}/src/annotation-correlation.js`],
+    ["/study-sources.js", `${viewer}/src/study-sources.js`],
     ...["decode", "render", "volume"].map(name => [`/${name}-worker.js`, `${viewer}/src/${name}-worker.js`]),
     ...["viewer-select", "rendered-capture", "gpu-inference", "display-window"].map(name => [`/lib/${name}.js`, `${viewer}/dist/${name}.js`]),
     ...["ort.webgpu.min.mjs", "ort-wasm-simd-threaded.asyncify.mjs", "ort-wasm-simd-threaded.asyncify.wasm", "LICENSE"]

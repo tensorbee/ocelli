@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-149 | E35.7 | Multi-server data sources within one study | Rust | 8w | pending |
+| F-149 | E35.7 | Multi-server data sources within one study | Rust | 8w | done |
 
 ## What this sprint is
 

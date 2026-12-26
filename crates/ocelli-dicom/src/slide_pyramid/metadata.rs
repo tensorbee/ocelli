@@ -234,6 +234,7 @@ fn read_instance(
         geometry,
         instance: SlideInstance {
             uid: uid(data, INSTANCE)?.to_owned(),
+            concatenation_source_uid: concatenation.as_ref().map(|piece| piece.source_uid.clone()),
             syntax,
             samples,
             identity_monochrome: identity_monochrome(data, samples),

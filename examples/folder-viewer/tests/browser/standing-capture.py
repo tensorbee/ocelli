@@ -266,8 +266,9 @@ def native_preflight(plan, node):
     product = plan["productBefore"]
     for field in ("productIdentity", "artifactDigest", "assets"):
         require(proof[field] == product[field], "native preflight and common product proof disagree")
-    require(len(proof["assets"]) == 47 and all(route in proof["assets"] for route in (
+    require(len(proof["assets"]) == 48 and all(route in proof["assets"] for route in (
         "/annotation-correlation.js",
+        "/study-sources.js",
         "/lib/ocelli-core/document-codec.js", "/lib/ocelli-core/generated/document-wasm.js",
         "/lib/ocelli-core/video.worker.js", "/lib/ocelli-video/ocelli_wasm.js",
         "/lib/ocelli-video/ocelli_wasm_bg.wasm",
@@ -276,7 +277,7 @@ def native_preflight(plan, node):
         "/lib/onnxruntime-web/ort.webgpu.min.mjs",
         "/lib/onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs",
         "/lib/onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm",
-    )), "equipped capture requires the full 47-route common product")
+    )), "equipped capture requires the full 48-route common product")
     acquisition = proof["acquisition"]
     native = plan["commands"][-1]
     manifest = Path(plan["repo"]) / MANIFEST
