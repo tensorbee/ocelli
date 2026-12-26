@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Compare opens a DICOMweb whole slide alongside a local volume. The
+  grid supports moving the slide and opening additional volume views,
+  with independent controls for each viewport.
+
 - Whole-slide fluorescence views can blend aligned optical paths with
   adjustable brightness and display colours. Supported archive palettes
   use their optical-path ICC profiles.

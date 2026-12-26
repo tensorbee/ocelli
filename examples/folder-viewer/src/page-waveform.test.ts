@@ -9,7 +9,7 @@ const source = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(name: string, globals: Record<string, unknown>) {
-  const context = createContext({ syncAxisControls: () => false, acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null, ...globals });
+  const context = createContext({ mixedScene: null, slideOwns: () => false, syncAxisControls: () => false, acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null, ...globals });
   // mprCell is the page-wide MPR predicate, injected beside the function
   // under test the way remoteOwns is, so a fixture that reads it reads the
   // actual page function and reads false for a stack cell.
@@ -93,7 +93,7 @@ function signalHarness() {
   let nextRaf = 0;
   const core = { parseWaveformRecord: vi.fn(parseWaveformRecord), prepareWaveform: vi.fn(prepareWaveform),
     defaultWaveformView: vi.fn(defaultWaveformView), drawWaveform: vi.fn(drawWaveform), readWaveformPoint: vi.fn(readWaveformPoint), caliperReadout: vi.fn(caliperReadout) };
-  const context = createContext({ syncAxisControls: () => false, Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
+  const context = createContext({ mixedScene: null, slideOwns: () => false, syncAxisControls: () => false, Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
     displayBinding: null,
     acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null,
     remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, remotePairs: new Map(), remoteStillOwner: () => false,

@@ -1,11 +1,11 @@
-/* global Blob */
+/* global Blob, volumeWorker */
 // A wholly synthetic WSI archive. No whole-instance route exists.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { observeImagesControl } from "./rendered-workflows.mjs";
-import { observeSlideProduct, printSlide, slideCase } from "./whole-slide-case.mjs";
+import { mixedCase, observeSlideProduct, printSlide, slideCase } from "./whole-slide-case.mjs";
 import { once } from "node:events";
 import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
@@ -297,7 +297,36 @@ export async function verifyWholeSlide() {
       assert.deepEqual(found, expected);
     }
     page.on("pageerror", (error) => errors.push(error.message));
+    const mixed = process.argv.includes("--mixed");
+    if (mixed) {
+      await page.addInitScript(() => {
+        const NativeWorker = window.Worker;
+        const refused = new Set();
+        window.Worker = class extends NativeWorker {
+          postMessage(message, transfer) {
+            if (message.viewport === 0 && !refused.has(message.kind)) {
+              if (message.kind === "plane") {
+                refused.add(message.kind);
+                return super.postMessage({ ...message, index: -1 }, transfer);
+              }
+              if (message.kind === "time-construct") {
+                refused.add(message.kind);
+                return super.postMessage({ ...message, time: -1 }, transfer);
+              }
+            }
+            return super.postMessage(message, transfer);
+          }
+        };
+      });
+    }
     await page.goto(viewer.url);
+    if (mixed) {
+      await page.locator("#source-synthetic").click();
+      await page.locator('.cell[data-cell="0"] canvas.view').waitFor({ state: "visible" });
+      assert.equal(await page.evaluate(() => chooseWindow(viewports[0], {
+        override: { center: 50, width: 250, fn: "LINEAR", from: "manual" },
+      })), true);
+    }
     await page.locator("#source-dicomweb").click();
     await page.getByRole("button", { name: STUDY, exact: true }).click({ timeout: 8000 }).catch(async (error) => {
       throw new Error(await page.locator("#remote-state").textContent() + " " + errors.join(", "), { cause: error });
@@ -311,6 +340,242 @@ export async function verifyWholeSlide() {
       document.querySelector("#slide-panel:not([hidden]) output")?.textContent === text, `Whole slide, level ${level}.`);
     const waitRefused = () => page.waitForFunction(() =>
       document.querySelector("#slide-panel output").textContent.startsWith("Some visible tiles"));
+    if (mixed) {
+      await open.click();
+      await settled(2);
+      await page.locator("#ribbon-tab-compare").click();
+      const compare = page.getByRole("button", { name: "Compare slide and volume", exact: true });
+      assert.equal(await compare.count(), 1, "Compare offers a mixed layout for the open slide and CT");
+      const action = await observeImagesControl(page, viewer.url, page, mixedCase.control);
+      await compare.click();
+      await page.getByText("The mixed layout could not be applied.").waitFor();
+      assert.deepEqual(await page.evaluate(() => viewports[0].overrideWindow), {
+        center: 50, width: 250, fn: "LINEAR", from: "manual",
+      });
+      assert.equal(await page.locator('[data-scene-source="volume"]').count(), 0);
+      await page.evaluate(() => {
+        const series = seriesOf(viewports[0]);
+        const indices = series.images.map((_, index) => index);
+        const pivot = Math.floor(indices.length / 2);
+        const timeGroups = [indices.slice(0, pivot), indices.slice(pivot)];
+        series.timeAxis = {
+          timeGroups,
+          inverse: timeGroups.flatMap((group, time) => group.map((_, slice) => [time, slice])),
+        };
+      });
+      await compare.click();
+      await page.getByText("The mixed layout could not be applied.").waitFor({ timeout: 5000 });
+      assert.equal(await page.evaluate(() => viewports[0].overrideWindow?.width), 250);
+      assert.equal(await page.locator('[data-scene-source="volume"]').count(), 0);
+      await page.evaluate(() => { seriesOf(viewports[0]).timeAxis = null; });
+      await compare.click();
+      const volume = page.locator('.cell[data-cell="0"][data-scene-source="volume"]');
+      const slide = page.locator('.cell[data-cell="1"][data-scene-source="pyramid"]');
+      const volumeCanvas = volume.locator(".mpr-wrap canvas");
+      const chooseLayout = async (label) => {
+        await viewerAction(page.locator("#layout"), "click");
+        await page.getByRole("menuitem", { name: label, exact: true }).click();
+      };
+      await volumeCanvas.waitFor({ state: "visible" });
+      await page.waitForFunction(() => Boolean(viewports[0].mprShownStamp));
+      await slide.locator("#slide-canvas").waitFor({ state: "visible" });
+      await settled(2);
+      const boxes = await Promise.all([volume.boundingBox(), slide.boundingBox()]);
+      assert.ok(boxes[0].x + boxes[0].width <= boxes[1].x);
+      const box = await canvas.boundingBox();
+      const fit = Math.min(box.width / 1400, box.height / 800);
+      const sx = (box.width - 1400 * fit) / 2 + 550 * fit;
+      const sy = box.height / 2;
+      await checkPixel(canvas, sx, sy, GREEN);
+
+      const oldSlice = await page.evaluate(() => viewports[0].mprShownStamp.index);
+      await canvas.click({ position: { x: sx, y: sy } });
+      await page.locator("#ribbon-tab-navigate").click();
+      assert.equal(await page.locator("#tool-scroll").isDisabled(), true);
+      assert.equal(await page.locator("#tool-zoom").isEnabled(), true);
+      await page.mouse.move(box.x + sx, box.y + sy);
+      await page.mouse.wheel(0, -330);
+      await settled(1);
+      assert.equal(await page.evaluate(() => viewports[0].mprShownStamp.index), oldSlice);
+
+      const slidePixels = await canvas.evaluate(element => element.toDataURL());
+      await volumeCanvas.click();
+      assert.equal(await page.locator("#tool-scroll").isEnabled(), true);
+      assert.equal(await page.locator("#tool-zoom").isDisabled(), true);
+      const volumePixels = await volumeCanvas.screenshot();
+      await page.keyboard.press("ArrowDown");
+      await page.waitForFunction((index) => viewports[0].mprShownStamp?.index !== index, oldSlice);
+      await waitFor(async () => !volumePixels.equals(await volumeCanvas.screenshot()));
+      assert.equal(await canvas.evaluate(element => element.toDataURL()) === slidePixels, true);
+
+      await page.route("**/viewport-scene", async (route) => {
+        const change = route.request().postDataJSON();
+        change.layout.sources.find(source => source?.kind === "pyramid").frame = "2.25.999";
+        await route.continue({ postData: JSON.stringify(change) });
+      }, { times: 1 });
+      await chooseLayout("3 by 2");
+      await page.getByText("The mixed layout could not be applied.").waitFor();
+      assert.ok(await slide.isVisible());
+      assert.equal(await canvas.evaluate(element => element.toDataURL()) === slidePixels, true);
+      await page.route("**/viewport-scene", async (route) => {
+        const change = route.request().postDataJSON();
+        change.layout.sources.find(source => source?.kind === "volume").id = "unowned-series";
+        await route.continue({ postData: JSON.stringify(change) });
+      }, { times: 1 });
+      await chooseLayout("3 by 2");
+      await page.getByText("The mixed layout could not be applied.").waitFor();
+      assert.ok(await slide.isVisible());
+      assert.equal(await page.locator('.cell[data-cell="5"]:visible').count(), 0);
+      let releaseResize;
+      const holdResize = new Promise((resolve) => { releaseResize = resolve; });
+      let resizePending;
+      const resizeReady = new Promise((resolve) => { resizePending = resolve; });
+      await page.route("**/viewport-scene", async (route) => {
+        const response = await route.fetch();
+        resizePending();
+        await holdResize;
+        await route.fulfill({ response });
+      }, { times: 1 });
+      await chooseLayout("3 by 2");
+      await resizeReady;
+      await slide.locator("#slide-canvas").click();
+      releaseResize();
+      await page.locator('.cell[data-cell="5"]').waitFor({ state: "visible" });
+      assert.equal(await slide.evaluate(element => element.classList.contains("active")), true);
+      await page.locator('.cell[data-cell="5"]').click();
+      await page.locator("#mixed-place-slide").click();
+      const movedSlide = page.locator('.cell[data-cell="5"][data-scene-source="pyramid"]');
+      await movedSlide.locator("#slide-canvas").waitFor({ state: "visible" });
+      assert.ok(await volume.isVisible());
+      const revision = await movedSlide.getAttribute("data-scene-revision");
+      await chooseLayout("2 by 1");
+      await page.getByText("Move the slide and volume views into the smaller grid first.").waitFor();
+      assert.equal(await movedSlide.getAttribute("data-scene-revision"), revision);
+      assert.ok(await movedSlide.isVisible());
+
+      await page.locator('.cell[data-cell="4"]').click();
+      await page.evaluate(() => {
+        const worker = volumeWorker;
+        const send = worker.postMessage;
+        worker.postMessage = function refuseFirstMixedPlane(message, transfer) {
+          if (message.kind === "plane" && message.viewport === 4) {
+            worker.postMessage = send;
+            return send.call(this, { ...message, index: -1 }, transfer);
+          }
+          return send.call(this, message, transfer);
+        };
+      });
+      await page.locator("#mixed-place-volume").click();
+      await page.getByText("The mixed layout could not be applied.").waitFor();
+      assert.equal(await page.locator('.cell[data-cell="4"]').getAttribute("data-scene-source"), "");
+      assert.equal(await movedSlide.getAttribute("data-scene-revision"), revision);
+      await page.evaluate(() => {
+        const worker = volumeWorker;
+        const send = worker.postMessage;
+        worker.postMessage = function holdFirstMixedPlane(message, transfer) {
+          if (message.kind === "plane" && message.viewport === 4) {
+            worker.postMessage = send;
+            window.__mixedSendPlane = () => send.call(this, message, transfer);
+            return;
+          }
+          return send.call(this, message, transfer);
+        };
+      });
+      await page.locator("#mixed-place-volume").click();
+      await page.waitForFunction(() => Boolean(window.__mixedSendPlane));
+      assert.equal(await page.locator('.cell[data-cell="4"]').getAttribute("data-scene-source"), "");
+      const waitingIndex = await page.evaluate(() => viewports[4].viewIndex);
+      await page.keyboard.press("ArrowDown");
+      assert.equal(await page.evaluate(() => viewports[4].viewIndex), waitingIndex);
+      await page.evaluate(() => window.__mixedSendPlane());
+      const secondVolume = page.locator('.cell[data-cell="4"][data-scene-source="volume"]');
+      await secondVolume.locator(".mpr-wrap canvas").waitFor({ state: "visible" });
+      await page.waitForFunction(() => Boolean(viewports[4].mprShownStamp));
+      await page.locator("#mixed-remove-volume").click();
+      await secondVolume.waitFor({ state: "detached" });
+      let releasePlan;
+      const holdPlan = new Promise((resolve) => { releasePlan = resolve; });
+      let planPending;
+      const planned = new Promise((resolve) => { planPending = resolve; });
+      let parkedPlan;
+      await page.route("**/slide/plan/**", async (route) => {
+        parkedPlan = route.request();
+        const response = await route.fetch();
+        planPending();
+        await holdPlan;
+        await route.fulfill({ response }).catch(() => {});
+      }, { times: 1 });
+      await movedSlide.locator("#slide-canvas").hover();
+      await page.mouse.wheel(0, -100);
+      await planned;
+      const planRetired = page.waitForEvent("requestfailed", { predicate: request => request === parkedPlan });
+      await page.locator('.cell[data-cell="1"]').click();
+      await viewerAction(page.locator("#mixed-place-slide"), "click");
+      await slide.locator("#slide-canvas").waitFor({ state: "visible" });
+      assert.match((await planRetired).failure().errorText, /ERR_ABORTED/);
+      releasePlan();
+      await chooseLayout("2 by 1");
+      await page.locator('.cell[data-cell="5"]').waitFor({ state: "hidden" });
+      let release;
+      const hold = new Promise((resolve) => { release = resolve; });
+      let responding;
+      const staged = new Promise((resolve) => { responding = resolve; });
+      await page.route("**/viewport-scene", async (route) => {
+        const response = await route.fetch();
+        responding();
+        await hold;
+        await route.fulfill({ response }).catch(() => {});
+      }, { times: 1 });
+      await chooseLayout("3 by 2");
+      await staged;
+      await close.click();
+      release();
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(await page.locator("[data-scene-source]").count(), 0);
+
+      await viewerAction(open, "click");
+      await settled(2);
+      await viewerAction(compare, "click");
+      await volumeCanvas.waitFor({ state: "visible" });
+      await chooseLayout("3 by 2");
+      await page.locator('.cell[data-cell="4"]').click();
+      await page.evaluate(() => {
+        const worker = volumeWorker;
+        const send = worker.postMessage;
+        worker.postMessage = function trackStagedRelease(message, transfer) {
+          if (message.kind === "plane" && message.viewport === 4) {
+            window.__mixedStagedPlane = message;
+            return;
+          }
+          if (message.kind === "release" && message.viewport === 4) {
+            window.__mixedVolumeRelease = message;
+            worker.postMessage = send;
+          }
+          return send.call(this, message, transfer);
+        };
+      });
+      await page.locator("#mixed-place-volume").click();
+      await page.waitForFunction(() => Boolean(window.__mixedStagedPlane));
+      await close.click();
+      await page.waitForFunction(() => {
+        const sent = window.__mixedVolumeRelease;
+        return sent?.series === window.__mixedStagedPlane.series
+          && sent.generation === window.__mixedStagedPlane.generation;
+      });
+      assert.equal(await page.locator("[data-scene-source]").count(), 0);
+      assert.deepEqual(errors, []);
+      if (product) {
+        assert.deepEqual(await observeSlideProduct(viewer.url, assets), product);
+        await printSlide({ runId, binary, product, action, witness: {
+          slidePixel: witness.colors[0], cells: [0, 1, 5, 4, 1], volumeSource: "generated",
+          sliceChanged: true, independent: true, refused: true, retired: true,
+          volumeRefused: true, stackWindowRetained: true, timepointRefused: true, heldVolume: true, volumeReleased: true, slidePlanAborted: true, focusRetained: true,
+          servedSlideSha256: product.servedSlideSha256,
+        } });
+      }
+      process.stdout.write("F-147 Chromium: mixed layout pixels, independent navigation, grid placement and retirement passed\n");
+      return;
+    }
     const action = await observeImagesControl(page, viewer.url, page, slideCase.control);
     await open.click();
     await settled(2);

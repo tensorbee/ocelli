@@ -1,7 +1,7 @@
 // F-262 scratch validator. Input records come from adapters for the staged
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
-import { slideCase, verifySlide } from "./whole-slide-case.mjs";
+import { mixedCase, slideCase, verifyMixed, verifySlide } from "./whole-slide-case.mjs";
 import { fileURLToPath } from "node:url";
 import { displayAnnotationCase, displayCase, displayLinkCase, displayPresenceCase, displayReportCase, displayRoomCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
@@ -117,7 +117,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78", "S79"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78", "S79", "S80"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -376,12 +376,13 @@ function validate({
         }
       }
     }
-    const slideOnly = key === slideCase.workflow || row.cases.some(item => item.providerScope === slideCase.providerScope);
-    if (slideOnly) {
+    const slideRoute = [slideCase, mixedCase].find(expected =>
+      key === expected.workflow || row.cases.some(item => item.providerScope === expected.providerScope));
+    if (slideRoute) {
       const [item] = row.cases;
-      requireFact(key === slideCase.workflow && row.control === slideCase.control && row.cases.length === 1 &&
-        row.sources.length === 1 && row.sources[0] === slideCase.source &&
-        ["invocation", "script", "case", "source", "providerScope"].every(field => item[field] === slideCase[field]) &&
+      requireFact(key === slideRoute.workflow && row.control === slideRoute.control && row.cases.length === 1 &&
+        row.sources.length === 1 && row.sources[0] === slideRoute.source &&
+        ["invocation", "script", "case", "source", "providerScope"].every(field => item[field] === slideRoute[field]) &&
         !Object.hasOwn(item, "provider"), key, "expected the named whole-slide lifecycle case");
     }
     const hierarchyOnly = key === hierarchyCase.workflow || row.cases.some(item => item.providerScope === hierarchyCase.providerScope);
@@ -652,7 +653,7 @@ function validate({
           item.script === nativeVideoScript && item.providerScope === nativeVideoScope && !Object.hasOwn(item, "provider")),
       key, "expected both approved equipped native Folder Scrubber cases");
     }
-    const scopedCase = displayPlacement || nativeVideo || mpeg2Scrubber || betweenLifecycle || hierarchyOnly || slideOnly || queryOnly || checksOnly || documentsOnly || preferencesOnly ||
+    const scopedCase = displayPlacement || nativeVideo || mpeg2Scrubber || betweenLifecycle || hierarchyOnly || slideRoute || queryOnly || checksOnly || documentsOnly || preferencesOnly ||
       waveformOnly || headerCompareOnly || stackCanvas || linkedGeometry || histogramOnly || headersReadOnly || annotationHistory || etdrs || dragProbe;
     const selected = new Map();
     const pending = new Set();
@@ -783,12 +784,14 @@ function validate({
         key, "missing the exact scoped Folder fractional lifecycle evidence");
         try { verifyBetweenLifecycle(receipt.routeWitness); }
         catch (error) { throw new Error(`${key}: invalid held Folder fractional lifecycle witness`, { cause: error }); }
-      } else if (slideOnly) {
-        requireFact(Array.isArray(invocation.args) && invocation.args.length === 0 && route && action &&
-          receipt.providerScope === slideCase.providerScope && receipt.forced === false &&
+      } else if (slideRoute) {
+        const argumentsMatch = slideRoute === mixedCase
+          ? invocation.args?.length === 1 && invocation.args[0] === "--mixed" : invocation.args?.length === 0;
+        requireFact(argumentsMatch && route && action &&
+          receipt.providerScope === slideRoute.providerScope && receipt.forced === false &&
           !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider"),
         key, "missing exact tier-independent whole-slide evidence");
-        try { verifySlide(receipt.routeWitness); }
+        try { (slideRoute === mixedCase ? verifyMixed : verifySlide)(receipt.routeWitness); }
         catch (error) { throw new Error(`${key}: invalid visible-frame witness`, { cause: error }); }
       } else if (hierarchyOnly) {
         requireFact(Array.isArray(invocation.args) && invocation.args.length === 0 && route && action &&
@@ -976,7 +979,7 @@ function validate({
 
     for (const tier of tiers) {
       const disposition = row.tiers[tier];
-      requireFact(!slideOnly || disposition.state === "not-applicable", key,
+      requireFact(!slideRoute || disposition.state === "not-applicable", key,
         `The dedicated whole-slide canvas is independent of tier ${tier}`);
       requireFact(!hierarchyOnly || disposition.state === "not-applicable", key,
         `DICOMweb hierarchy needs tier ${tier} to be not applicable`);

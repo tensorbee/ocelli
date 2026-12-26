@@ -174,6 +174,7 @@ impl Sessions {
         let source = completed?;
         let opened = serde_json::json!({
             "size": source.size()?,
+            "frameOfReferenceUid": source.frame_of_reference_uid(),
             "channels": source.blend.as_ref().map_or(&[][..], blend::Inventory::channels),
             "channelsLimited": source.channels_limited,
         });
@@ -195,6 +196,10 @@ impl Sessions {
 }
 
 impl Session {
+    pub(crate) fn frame_of_reference_uid(&self) -> &str {
+        &self.pyramid.identity.frame_of_reference_uid
+    }
+
     pub(crate) fn new(
         bytes: &[u8],
         study: &str,

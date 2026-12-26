@@ -16,6 +16,7 @@ pub mod link;
 pub mod placement;
 pub mod presentation;
 pub mod ring;
+pub mod scene;
 pub mod scroll;
 pub mod shared_annotations;
 pub mod shared_presentation;

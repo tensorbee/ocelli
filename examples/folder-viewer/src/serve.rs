@@ -49,6 +49,7 @@ use crate::{
 const HEADER_CAP: usize = 16 * 1024;
 /// One posted file. A multi-frame object arrives whole, so the cap is one
 /// gibibyte rather than a single decoded frame.
+const SCENE_BODY_CAP: usize = 8192;
 const BODY_CAP: usize = 1024 * 1024 * 1024;
 const PRESENTATION_STATE_CAP: usize = 4 * 1024 * 1024;
 const PRESENTATION_OVERLAY_CAP: usize = 1024 * 1024;
@@ -716,6 +717,11 @@ fn route(
             retire_request_body(charge, request.body);
             (reply, None)
         }
+        ("POST", "/viewport-scene") => {
+            let reply = viewport_scene_reply(viewer, &request.body);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
         ("POST", "/preview") => preview_route(viewer, request, stream, charge),
         ("POST", "/seg-edit") => {
             let reply = seg_edit_action(viewer, &request, stream);
@@ -947,6 +953,55 @@ fn dicweb_route(request: Request, charge: &mut BodyCharge<'_>) -> Reply {
     };
     retire_request_body(charge, request.body);
     reply
+}
+
+fn viewport_scene_reply(viewer: &Viewer, body: &[u8]) -> Reply {
+    use ocelli_viewport::scene::{Layout, Scene, Source};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Change {
+        previous: Option<Scene>,
+        layout: Layout,
+    }
+    let admit = || {
+        let change = serde_json::from_slice::<Change>(body).ok()?;
+        let scene = change.layout.admit(change.previous.as_ref()).ok()?;
+        let mut slides = scene
+            .placements
+            .iter()
+            .filter_map(|slot| match &slot.source {
+                Source::Pyramid { id, frame } => Some((id, frame)),
+                _ => None,
+            });
+        let (id, frame) = slides.next()?;
+        if slides.next().is_some()
+            || !scene
+                .placements
+                .iter()
+                .any(|slot| matches!(slot.source, Source::Volume { .. }))
+            || Some(
+                viewer
+                    .slides
+                    .lock()
+                    .ok()?
+                    .get(id)
+                    .ok()?
+                    .frame_of_reference_uid(),
+            ) != frame.as_deref()
+        {
+            return None;
+        }
+        serde_json::to_vec(&scene).ok()
+    };
+    if let Some(bytes) = admit() {
+        bare(200, "application/json", bytes)
+    } else {
+        text_reply(
+            400,
+            Some("invalid-scene"),
+            "The viewport layout was refused.",
+        )
+    }
 }
 
 fn slide_body_cap(path: &str) -> usize {
@@ -5266,6 +5321,13 @@ fn read_request_charged(
             if parsed.path.starts_with("/slide/") && value > slide_body_cap(&parsed.path) =>
         {
             return Err(ReadStop::Reply(slide_refusal(crate::slide::Error::Budget)));
+        }
+        Some(value) if parsed.path == "/viewport-scene" && value > SCENE_BODY_CAP => {
+            return Err(ReadStop::Reply(text_reply(
+                413,
+                Some("scene-budget"),
+                "The viewport layout request is too large.",
+            )));
         }
         Some(value) if value > BODY_CAP => {
             return Err(ReadStop::Reply(text_reply(

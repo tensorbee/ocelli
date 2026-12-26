@@ -57,7 +57,8 @@ The scene carries the frame convention and available source metadata.
 The HLD leaves the first mixed layout, placement controls, replacement
 policy, and focus behavior to the design. Use one focused viewport for
 Navigate and independent cameras. Open mixed Compare with one slide and one volume side by side. Allow
-placing the open slide or volume in other cells of the existing Compare
+opening a volume in the first cell for the default entry, then placing
+the open slide or volume in other cells of the existing Compare
 grid, within existing renderer and layout limits.
 
 ## Problem and reproducer
@@ -87,7 +88,11 @@ identities, placements and revisions. Cameras, paint scheduling, frame
 transport and pointer handling remain owned by the existing providers.
 A navigation event resolves its active placement locally. The browser
 uses the current scene snapshot and the owning provider's request or
-worker identities to verify publication. Keep the current renderers and
+worker identities to verify publication. The native route checks the
+Pyramid identity and coordinate metadata against its live session. The
+browser verifies each local placement against its current series
+inventory. A new volume placement waits for its worker's first
+accepted draw before the layout commits. Keep the current renderers and
 Wasm export surface.
 
 ## Consumer and provider map
@@ -107,7 +112,7 @@ Wasm export surface.
 | --- | --- | --- | --- |
 | Standalone source or existing scene | Enter mixed Compare | One accepted layout with a resolvable focus | Missing or incompatible placement leaves the current display usable |
 | Mixed Compare | Focus another cell | Active tools derive from the new placement | Hidden or retired IDs cannot acquire focus |
-| Mixed Compare | Resize or repeat the same placement | Update cell dimensions through existing owners | Retain source identity and camera for the current placements |
+| Mixed Compare | Resize or repeat the same placement | Update cell dimensions through existing owners | Retain source identity and camera for the current placements, and keep a newer focus where visible |
 | Mixed Compare | Replace or retire a placement | Advance its revision at commit and retire obsolete work | Failed replacement leaves the previous placement usable |
 | Provider work in flight | Result arrives | Publish to its current owning cell | Ignore obsolete placement and provider revisions |
 | Mixed Compare | Exit | Retire mixed ownership and return to a supported layout | Late work cannot paint into a reused cell |
@@ -117,8 +122,8 @@ Wasm export surface.
 | Resource | Owner | Lifetime identity | Commit point | Failure and replay |
 | --- | --- | --- | --- | --- |
 | Source placement and focus | Rust viewport scene | Viewport ID and placement revision | Validated scene update | Rejected updates preserve the prior scene. Identical placements retain ownership. |
-| Slide tiles and colour settings | Current slide controller and native session | Placement revision plus slide session and request | Current controller paints the cell | Existing partial-display and recovery policy applies. Retirement aborts pending work. |
-| Volume surface and camera | Current volume renderer and cell owner | Placement revision plus worker and render identity | Current provider paints or presents to its cell | Preserve valid state on a refused transition and retire work before reuse. |
+| Slide tiles and colour settings | Current slide controller and native session | Placement revision plus slide session and request | Current controller paints at the admitted placement revision | Existing partial-display and recovery policy applies. Retirement aborts pending work. |
+| Volume surface and camera | Current volume renderer and cell owner | Placement revision plus worker and render identity | First current provider presentation admits a new volume placement | Preserve valid state on a refused transition and retire work before reuse. |
 | Presentation bindings | Folder viewer scene adapter | Current accepted snapshot | Bind cells and Navigate together | Keep prior visible bindings when staging fails. |
 
 ## Numbered acceptance inventory
@@ -162,7 +167,7 @@ Folder viewer in Chromium. Run the focused native viewport and Folder
 viewer tests via `bin/ocelli.sh test ocelli-viewport` and
 `bin/ocelli.sh test ocelli-folder-viewer`. Run the existing
 `tests/browser/whole-slide.mjs` and `tests/browser/mpr.mjs` cases and
-the new mixed browser acceptance on the release Folder viewer. Run
+the standing `whole-slide.mjs --mixed` receipt on the release Folder viewer. Run
 the staged sprint profile with the
 established comparison workload and thresholds on the equipped host.
 Keep the S79 comparison baseline until the verification procedure

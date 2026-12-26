@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-147 | E35.5 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | pending |
+| F-147 | E35.5 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | done |
 
 ## What this sprint is
 
