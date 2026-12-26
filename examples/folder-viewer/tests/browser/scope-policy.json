@@ -598,6 +598,14 @@
       "leaves": [
         "whole-slide-frames"
       ]
+    },
+    {
+      "fid": "F-147",
+      "sprint": "S80",
+      "kind": "workflow",
+      "leaves": [
+        "mixed-slide-volume"
+      ]
     }
   ]
 }

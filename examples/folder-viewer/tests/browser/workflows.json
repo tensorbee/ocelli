@@ -4134,6 +4134,48 @@
           "providerScope": "slide-canvas"
         }
       ]
+    },
+    {
+      "workflow": "mixed-slide-volume",
+      "moreRow": "whole-slide-viewing",
+      "features": [
+        "F-147"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Mixed placement uses the current slide and volume renderers."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Mixed placement uses the current slide and volume renderers."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Mixed placement uses the current slide and volume renderers."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Compare a slide and volume in the same grid",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#mixed-compare",
+      "cases": [
+        {
+          "invocation": "whole-slide/mixed",
+          "case": "mixed-slide-volume-lifecycle",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/whole-slide.mjs",
+          "providerScope": "mixed-scene"
+        }
+      ]
     }
   ],
   "referenceProfiles": []

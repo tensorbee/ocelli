@@ -59,6 +59,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
   if (names.includes("onPointerDown")) names = [...new Set([...names, "beginSegGesture", "startPromptGesture"])];
   if (names.includes("volumeFlush")) names = [...new Set([...names, "volumeFlushRayCost"])];
   const context = createContext({
+    mixedScene: null, slideOwns: () => false,
     displayBinding: null,
     promptArm: null, promptGesture: null, promptFlight: null, promptExportFlight: null,
     promptPreview: { hidden: true }, promptNotice: { textContent: "" },
@@ -1628,7 +1629,7 @@ describe("F203 slice D page halves", () => {
     // the entry path asks the panel, whose own refusal hides them.
     let scheduled = 0;
     const p = page(
-      ["volumeSetMode", "volumeEnterCell", "volumeLeaveCell", "mprCell", "volumeEntryRefusal",
+      ["volumeSetMode", "volumeEnterCell", "clearStackForVolume", "volumeLeaveCell", "mprCell", "volumeEntryRefusal",
         "clearCursor", "cursorPending", "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         setTileMode: () => undefined,

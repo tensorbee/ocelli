@@ -1,42 +1,41 @@
-# Current sprint, S79
+# Current sprint, S80
 
 **Milestone**: M18, Whole-slide imaging and the unified scene graph.
-**Branch**: `sprint/s79`
+**Branch**: `sprint/s80`
 **Opened**: 2026-12-26
-**Goal**: Additive multi-channel blending for immunofluorescence.
+**Goal**: Unified viewport model for whole slides and volumes in one scene graph.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-146 | E35.4 | Additive multi-channel blending for immunofluorescence | Rust | 10w | done |
+| F-147 | E35.5 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | done |
 
 ## What this sprint is
 
-Use slide optical paths as channels in an additive immunofluorescence
-display. Open the channel display from Image and place active-channel
-selection and blend settings in View.
+Put whole-slide and volume viewports in the same viewer scene. Use
+Compare for mixed layouts and make Navigate reflect the controls of
+the active viewport.
 
 ## What is carried in
 
-S78 closed at tag `s78` with F-145 complete. Whole-slide display
-converts compatible optical-path ICC profiles to sRGB before caching
-tiles. The native and Wasm stack paths share the ICC transform.
-F-152 and F-153 remain deferred.
+S79 closed at tag `s79` with F-146 complete. The Folder viewer can
+blend aligned fluorescence optical paths and apply supported archive
+palettes with their ICC profiles. F-152 and F-153 remain deferred.
 
 ## Dependency order
 
-F-146 depends on F-145, which is done. F-147 follows in S80.
+F-147 depends on F-144, the completed frame-level DICOMweb tile
+retrieval and caching story. F-148 follows in S81.
 
 ## The defect class this sprint is exposed to
 
-Channels can be associated with the wrong optical path or combined at
-different slide locations. The composite may still resemble the tissue
-while showing the wrong signal. Adding display-encoded bytes or
-quantizing channels before composition can distort overlap colours.
+A mixed layout can display the wrong camera, apply a Navigate command
+to an inactive viewport, or let a late tile reply paint into a cell
+that now holds a volume. The resulting image can look plausible even
+when its source or coordinates are wrong.
 
 ## What done means
 
-In the Folder viewer, open a compatible multi-channel slide and verify
-the displayed contribution from each selected optical path. Use a
-synthetic slide with known overlap to verify the combined colours.
-Exercise channel selection across zoom and pan, and verify that a
-missing channel tile does not borrow pixels from another channel.
+Exercise a mixed whole-slide and volume layout in Compare. Change the
+active viewport and use its Navigate controls, checking that each
+viewport keeps its own source, camera and displayed result. Verify
+that late work from a replaced source cannot repaint the reused cell.

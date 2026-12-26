@@ -1,6 +1,6 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146, F-147
 **Last updated:** 2026-12-26
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
@@ -390,3 +390,12 @@ The CPU CI floor runs the standalone decode-worker suite through
 `bin/ocelli.sh gate test` with default features disabled. This exercises
 the native `remote_independent` integration target, including its Part 10
 and multipart cases. Browser evidence comes from the viewer-browser gate.
+
+
+### Whole slide in Compare
+
+The native slide-open reply includes the admitted Slide Frame of Reference
+UID. Mixed Compare places the active Pyramid alongside local volume
+placements. Moving the slide reuses its mounted controller and native
+session. Closing or replacing the slide retires its current frame jobs
+and releases the session as on the standalone route.

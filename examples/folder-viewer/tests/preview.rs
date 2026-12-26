@@ -722,9 +722,9 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
         }
     }
     // In the whole page, `setLayout(` and `openLayoutPicker(` appear
-    // exactly 5 and 3 times and `toggleTileMode` 3. The four setLayout
-    // callers are the picker, boot restore, MPR preset and F-257's explicit
-    // prior-study selection. The other two tokens each have their button,
+    // exactly 7 and 3 times and `toggleTileMode` 3. The layout callers
+    // include the mixed-scene commit and exit, picker, boot restore,
+    // MPR preset and F-257's explicit prior-study selection. The other tokens have their button,
     // keyboard shortcut and definition.
     let reading_target = block_from(page, "function remoteReadingTarget() {")?;
     require(
@@ -735,8 +735,17 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
         ],
         "the explicit reading cell layout",
     )?;
+    let mixed_commit = block_from(page, "async function updateMixedScene(")?;
+    let mixed_exit = function_body(page, "closeMixedCompare")?;
+    if !mixed_commit.contains("setLayout(accepted.columns, accepted.rows);")
+        || !mixed_exit.contains("setLayout(previous.columns, previous.rows);")
+    {
+        return Err(
+            "mixed Compare must apply admitted layouts and restore its entry layout".into(),
+        );
+    }
     for (token, expected) in [
-        ("setLayout(", 5),
+        ("setLayout(", 7),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {

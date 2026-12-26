@@ -11354,3 +11354,46 @@ existing Canvas 2D slide presentation for all tiers.
 
 **User-facing documentation.** README, Use, More and the changelog
 describe the channel controls, supported input and unavailable states.
+
+## F-147, Unified viewport model for whole slides and volumes
+
+**What shipped.** Compare opens a DICOMweb whole slide beside a local
+volume. The existing layout picker expands the grid. Readers can move
+the slide, add volume views, or return a volume cell to its stack.
+Navigate targets the selected cell.
+
+**HLD sections implemented.** Sections 16 and 35. Rust scene placements
+carry a source kind, cell identity, revision and frame metadata. Patient
+and slide coordinate conventions remain distinct. F-148 covers explicit
+cross-modality annotation correlation.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-viewport` and the Folder viewer.
+
+**Tests added.** The Rust model tests cover placement revision and typed
+frame metadata. The standing mixed Chromium case checks two live
+views, focus and independent navigation, placement in a 3 by 2 grid,
+native scene refusal, patient source matching, staged volume draw and
+recovery, and cancellation of obsolete slide and volume work.
+
+**Fixture provenance.** Generated CT from the Folder viewer and synthetic
+DICOMweb microscopy metadata and frame bytes. Frame identity follows
+PS3.3 C.7.4.1 and slide coordinates follow PS3.3 C.8.12.2. This story adds
+no pixel or geometry arithmetic.
+
+**Verification.** The previous S79 release failed the mixed Compare case
+at the missing entry. The revised viewer passed the case in Chromium.
+Removing the cell comparison from Rust placement retention failed the
+move revision assertion. The restored implementation passed. The release
+main Wasm measured 2,317,045 bytes against the 2,317,649-byte ceiling.
+
+**Tier coverage.** Mixed placement uses native slide tiles through Canvas
+2D and the current volume renderer. The mixed Chromium case presents an
+acquired plane. The existing volume gates cover the provider-specific
+tier paths.
+
+**LLD updated.** Viewport and DICOMweb.
+
+**User-facing documentation.** README, Use, More and the changelog cover
+the two-up entry, grid placement and viewport-specific Navigate controls.

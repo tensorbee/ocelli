@@ -10,7 +10,7 @@ const parsed = ts.createSourceFile("page.js", script, ts.ScriptTarget.Latest, tr
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 
 function page(names: string[], globals: Record<string, unknown> = {}) {
-  const context = createContext({ Error, Number, Boolean, String, Map, Set, ...globals });
+  const context = createContext({ mixedScene: null, Error, Number, Boolean, String, Map, Set, ...globals });
   for (const name of names) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);

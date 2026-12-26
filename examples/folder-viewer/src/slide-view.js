@@ -68,7 +68,7 @@ async function settleProfile(owner, profile, signal) {
   return (await result.json()).status;
 }
 
-export function mountSlide(panel, inspect, status, syncTools, openView) {
+export function mountSlide(panel, inspect, status, syncTools, openView, focus, closed) {
   const canvas = panel.querySelector("canvas");
   const context = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
   const state = panel.querySelector("output");
@@ -86,6 +86,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
   let animation = 0;
   let drag = null;
   let mode = "pan";
+  let placement = null;
 
   function showColour(statuses) {
     const reasons = [];
@@ -197,6 +198,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
     if (previous) {
       previous.controller.abort();
       release(previous);
+      closed();
       syncTools();
     }
   }
@@ -219,6 +221,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
     canvas.height = 1;
     state.textContent = "Loading whole-slide metadata.";
     status(state.textContent);
+    syncTools();
     try {
       const reservation = await local("/slide/reserve/" + nonce, "");
       if (source !== owner) {
@@ -244,6 +247,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
       const opened = await result.json();
       if (source !== owner) return;
       owner.size = opened.size;
+      owner.frame = opened.frameOfReferenceUid;
       channelWarning.hidden = !opened.channelsLimited;
       owner.channels = (opened.channels ?? []).map((channel, index) => ({
         ...channel, enabled: index < 8, gain: 1,
@@ -252,6 +256,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
       setChannelControls(owner);
       status("Whole slide opened.");
       fit();
+      syncTools();
       canvas.focus({ preventScroll: true });
     } catch {
       release(owner);
@@ -271,6 +276,16 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
     const scale = Math.min(256, ...size.map((length, axis) => length / source.size[axis]));
     view = { scale, origin: size.map((length, axis) => (source.size[axis] - length / scale) / 2), fitted: true };
     schedule();
+  }
+
+  function place(target, revision) {
+    if (panel.parentNode === target && placement === revision) return;
+    placement = revision;
+    job?.abort();
+    drag = null;
+    target.append(panel);
+    if (view?.fitted) fit();
+    else if (view) schedule();
   }
 
   function schedule() {
@@ -357,7 +372,8 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
 
   async function render(owner, camera, controller, composite, settings, presentedView) {
     const { signal } = controller;
-    const current = () => source === owner && job === controller && !signal.aborted;
+    const revision = placement;
+    const current = () => source === owner && placement === revision && job === controller && !signal.aborted;
     try {
       const route = composite ? "blend-plan/" : "plan/";
       const response = await local("/slide/" + route + owner.nonce, JSON.stringify(composite ?? camera), signal);
@@ -458,8 +474,10 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
     schedule();
   }
 
+  canvas.addEventListener("focus", focus);
   canvas.addEventListener("wheel", (event) => {
     if (!view) return;
+    focus();
     event.preventDefault();
     zoom(event.offsetX, event.offsetY, Math.exp(Math.max(-2, Math.min(2, -event.deltaY / 250))));
   }, { passive: false });
@@ -498,6 +516,9 @@ export function mountSlide(panel, inspect, status, syncTools, openView) {
     panel.dataset.tool = next;
     syncTools();
   }
-  return { open, close, fit, active: () => source !== null, tool };
+  return {
+    open, close, fit, place, active: () => source !== null, tool,
+    placement: () => source?.frame ? { kind: "pyramid", id: source.nonce, frame: source.frame } : null,
+  };
 
 }

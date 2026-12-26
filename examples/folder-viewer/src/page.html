@@ -319,6 +319,10 @@
     background: #11151b;
   }
   #slide-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  .cell[data-scene-source="pyramid"] { isolation: isolate; }
+  #wrap.many .cell[data-scene-source="pyramid"].active::after { z-index: 13; }
+  .cell[data-mixed-staging] .mpr-wrap, .cell[data-mixed-staging] .mpr-bar { visibility: hidden; }
+  .cell[data-scene-source="pyramid"] > :not(#slide-panel) { visibility: hidden; }
   #slide-panel[data-tool="zoom"] #slide-canvas { cursor: zoom-in; }
   #slide-channel-list .channel-row {
     display: grid;
@@ -955,6 +959,7 @@
   .checks-wrap { overflow: auto; max-height: 30vh; }
   #compare { border-bottom: 1px solid var(--line); padding-bottom: 6px; }
   #compare summary { font-size: 13px; font-weight: 600; color: var(--ink); cursor: pointer; }
+  #mixed-compare-status:empty { display: none; }
   .compare-body { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
   .compare-pick, .compare-copy { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .compare-pick label { display: flex; gap: 4px; align-items: center; color: var(--muted); font-size: 12px; }
@@ -1329,6 +1334,11 @@
     <button type="button" class="icon" id="window-presets" aria-label="Window presets and histogram" aria-controls="sidebar-panel-view"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg><span class="sr">Presets and histogram</span></button>
   </div>
   <div role="tabpanel" id="ribbon-panel-compare" aria-labelledby="ribbon-tab-compare" class="ribbon-panel" hidden>
+    <button type="button" id="mixed-compare" disabled>Compare slide and volume</button>
+    <button type="button" id="mixed-place-slide" hidden>Move slide here</button>
+    <button type="button" id="mixed-place-volume" hidden>Open volume here</button>
+    <button type="button" id="mixed-remove-volume" hidden>Return cell to stack</button>
+    <p id="mixed-compare-status" role="status"></p>
     <button type="button" class="icon" id="layout" aria-label="Layout" data-key="G" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-layout"/></svg><span class="sr">Layout</span></button>
     <button type="button" class="icon" id="tile-mode" aria-label="Four images" data-key="Shift G"><svg class="i"><use href="#i-grid-2"/></svg><span class="sr">Four images</span></button>
     <button type="button" class="icon" id="mpr-preset" aria-label="MPR preset"><svg class="i"><use href="#i-layout"/></svg><span class="sr">MPR</span></button>
@@ -2317,6 +2327,13 @@ const seriesByKey = new Map();
 let sourceMode = "";
 let remoteConfig = null;
 let slideView = null;
+let mixedScene = null;
+let mixedOpening = null;
+let mixedRequest = null;
+let mixedApplying = false;
+const mixedVolumes = new Set();
+const slidePanel = document.getElementById("slide-panel");
+const mixedStatus = document.getElementById("mixed-compare-status");
 let remoteConfigSettled = false;
 const positions = new Map();
 const cache = new Map();
@@ -3559,7 +3576,10 @@ async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
         document.getElementById("slide-icc-inspect"), remoteState, syncToolButtons, () => {
           if (document.body.classList.contains("no-inspector")) togglePanel("no-inspector");
           selectViewerTab(document.getElementById("sidebar-tab-view"), true);
-        });
+        }, () => {
+          const slot = mixedScene?.placements.find(({ source }) => source.kind === "pyramid");
+          if (slot) setActive(slot.cell);
+        }, closeMixedCompare);
       await slideView.open(remoteConfig.studiesServiceUrl, studyUid, seriesUid);
     } catch {
       if (remoteBrowseCurrent(attempt)) remoteState("The whole-slide viewer is unavailable.");
@@ -3667,7 +3687,7 @@ function remoteOwnerAt(vp) {
 // User-intent gate only. Background painters and promise continuations must
 // use remoteOwns directly, so a stale local reply cannot cancel Display.
 function remoteLocalAction(vp) {
-  if (slideView?.active()) return false;
+  if (vp?.mixedStaging || slideOwns(vp)) return false;
   if (!vp) return false;
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
     remoteState("Show local before using the local image controls.");
@@ -6123,6 +6143,14 @@ document.getElementById("toggle-letters").addEventListener("click", () => {
   document.getElementById("toggle-letters").classList.toggle("active", showLetters);
   for (const vp of shownViewports()) paintEdges(vp);
 });
+document.getElementById("mixed-compare").addEventListener("click", () => {
+  if (mixedScene) closeMixedCompare();
+  else openMixedCompare();
+});
+document.getElementById("mixed-place-slide").addEventListener("click", () => placeMixedSource("pyramid"));
+document.getElementById("mixed-place-volume").addEventListener("click", () => placeMixedSource("volume"));
+document.getElementById("mixed-remove-volume").addEventListener("click", () => placeMixedSource("stack"));
+
 layoutButton.addEventListener("click", () => {
   if (layoutPicker.hidden) openLayoutPicker();
   else closeLayoutPicker();
@@ -6494,7 +6522,7 @@ wrap.addEventListener("wheel", onWheel, { passive: false });
 wrap.addEventListener("pointerdown", activateUnder, true);
 wrap.addEventListener("pointerdown", (event) => {
   if (event.target === noteInput || viewerPickerTarget(event)
-      || event.target?.closest?.(".presentation-overlay")) return;
+      || event.target?.closest?.(".presentation-overlay, #slide-panel")) return;
   const vp = activeViewport();
   // When an editing tool is selected, a mark or its handle must leave the
   // same image point available to the editor.
@@ -7265,7 +7293,7 @@ function isDraw(name) {
 }
 
 function setTool(next) {
-  if (slideView?.active()) {
+  if (slideOwns(activeViewport())) {
     if (next === "pan" || next === "zoom") slideView.tool(next);
     else remoteState("Use Pan, Zoom, or Fit on the whole slide.");
     return;
@@ -7321,13 +7349,24 @@ function setTool(next) {
 // The tool buttons and the tile button, from the active viewport.
 function syncToolButtons() {
   const vp = activeViewport();
-  const activeTool = slideView?.active() ? document.getElementById("slide-panel").dataset.tool
-    : remoteOwns(vp) && !vp.mprRemote?.shown ? remoteOwnerAt(vp)?.tool : tool;
+  syncMixedCompare();
+  const slide = slideOwns(vp);
+  const activeTool = slide ? slidePanel.dataset.tool
+    : remoteOwns(vp) && !vp.mprRemote?.shown ? remoteOwnerAt(vp)?.tool
+    : mixedScene && mprCell(vp) && tool !== "wl" && tool !== "rotate-planar" ? "scroll" : tool;
   for (const name of TOOLS) {
     const button = document.getElementById("tool-" + name);
     button.classList.toggle("active", name === activeTool);
     button.classList.toggle("dim", (vp.tileMode && isDraw(name)) || button.getAttribute("aria-disabled") === "true");
   }
+  const mixed = Boolean(mixedScene);
+  const plane = Boolean(vp?.mprMode && vp.mprMode !== "ray" && vp.mprMode !== "solid");
+  document.getElementById("tool-scroll").disabled = mixed && slide;
+  document.getElementById("tool-pan").disabled = mixed && !slide && mprCell(vp);
+  document.getElementById("tool-zoom").disabled = mixed && !slide && mprCell(vp);
+  document.getElementById("one-to-one").disabled = mixed && (slide || mprCell(vp));
+  document.getElementById("reset").disabled = mixed && slide;
+  document.getElementById("fit").disabled = mixed && !slide && plane;
   tileButton.classList.toggle("active", vp.tileMode);
   // The per-viewport link toggles read the outlined viewport's state. The
   // lens button reads pressed while the lens is shown, even though the
@@ -8667,6 +8706,10 @@ function validPixelAspectRatio(pair) {
 // series row did before viewports. Only a drop keeps the view of a viewport
 // that already shows the series, which `onCellDrop` decides.
 function loadSeries(vp, key, linked) {
+  if (mixedScene && !mixedApplying && (slideOwns(vp) || vp?.seriesKey !== key)) {
+    status.textContent = "Leave mixed Compare before replacing a series.";
+    return;
+  }
   if (remoteOwns(vp)) {
     remoteState("Show local before opening a local series.");
     remoteSyncViewportChrome(vp);
@@ -11301,10 +11344,10 @@ function syncStage(vp) {
       syncVolumeBar(vp);
       return;
     }
-    dom.stage.hidden = true;
+    dom.stage.hidden = !vp.mixedStaging?.stackVisible;
     dom.frame.hidden = false;
-    dom.tiles.hidden = true;
-    dom.empty.hidden = true;
+    dom.tiles.hidden = !vp.mixedStaging?.tilesVisible;
+    dom.empty.hidden = !vp.mixedStaging?.emptyVisible;
     if (dom.mprWrap) dom.mprWrap.hidden = !vp.mprCanvas;
     syncVolumeBar(vp);
     return;
@@ -12360,6 +12403,7 @@ function hideFault(vp) {
 // and the layout is kept. Each record keeps its object, its cell and its
 // tokens, so a late reply for the previous study does not paint.
 function resetViewports() {
+  slideView?.close();
   resetValue();
   cancelDraft();
   cancelNote();
@@ -12427,7 +12471,7 @@ function startViewports(key, linked) {
 }
 
 function fillCells() {
-  if (!seriesList.length) return;
+  if (mixedScene || !seriesList.length) return;
   for (const vp of shownViewports()) {
     if (vp.seriesKey) continue;
     const key = nextUnshownKey();
@@ -12443,11 +12487,12 @@ function nextUnshownKey() {
 }
 
 function fitView(vp, options = {}) {
-  if (slideView?.active()) {
+  if (slideOwns(vp)) {
     slideView.fit();
     return;
   }
   if (vp?.mprMode === "ray" || vp?.mprMode === "solid") { volumeSetRayControls(vp, volumeRayFit()); return; }
+  if (mixedScene && mprCell(vp)) return;
   if (!options.remoteActivation && vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (!options.remoteActivation && vp.mprRemote?.shown) { volumeLayout(vp); return; }
   if (!options.remoteActivation && remoteOwns(vp)) { remoteViewAction(vp, "fit"); return; }
@@ -13278,6 +13323,7 @@ function onWheel(event) {
     setActive(under.cell);
   }
   const vp = activeViewport();
+  if (vp?.mixedStaging) { event.preventDefault(); return; }
   if (vp?.mprMode === "ray" || vp?.mprMode === "solid") {
     event.preventDefault();
     if (!vp.mprRayFacts || held || !noteInput.hidden || !modal.hidden) return;
@@ -13756,7 +13802,7 @@ function onPointerDown(event) {
   const vp = activeViewport();
   // A native edit owns the next journal step until its reply settles.
   // Source and frame navigation remain separate from canvas gestures.
-  if (segEditJob) return;
+  if (segEditJob || vp?.mixedStaging) return;
   if (vp.mprFusion || event.target?.closest?.(".fusion-controls")) return;
   if ((vp?.mprMode === "ray" || vp?.mprMode === "solid") && viewportAt(event.clientX, event.clientY) === vp) {
     if (event.target.closest(".mpr-bar") || !vp.mprRayFacts || drag || sculpt ||
@@ -17969,6 +18015,15 @@ function onKey(event) {
   }
   if (!modal.hidden || draft || !noteInput.hidden) return;
   if (typingTarget(event)) return;
+  if (mixedScene && slideOwns(activeViewport())) {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const key = event.key.toLowerCase();
+    if (key !== "g" || event.shiftKey) {
+      if (key === "p" || key === "z") setTool(key === "p" ? "pan" : "zoom");
+      else if (key === "0") slideView.fit();
+      return;
+    }
+  }
   // F-284 slice B. The undo and redo chord, per the page's platform rule
   // for the modifier, Ctrl on Windows and Linux and Cmd on macOS. The
   // branch sits after the modal and typingTarget guards and before the
@@ -20162,9 +20217,243 @@ function openTile(vp, event) {
   showIndex(vp, vp.viewIndex);
 }
 
+function slideOwns(vp) {
+  return Boolean(slideView?.active() && (!mixedScene ||
+    mixedScene.placements.some(slot => slot.cell === vp?.cell && slot.source.kind === "pyramid")));
+}
+
+function mixedVolumeCandidate() {
+  const vp = viewports[0];
+  return vp && !remoteOwns(vp) && !vp.signal && !volumeEntryRefusal(vp) ? vp : null;
+}
+
+function mixedSource(vp, kind) {
+  const series = seriesOf(vp);
+  if (!series) return null;
+  const first = series.images[0]?.info.frameOfReferenceUid || null;
+  const frame = first && series.images.every(({ info }) => info.frameOfReferenceUid === first) ? first : null;
+  return { kind, id: vp.seriesKey, frame };
+}
+
+function syncMixedCompare() {
+  const entry = document.getElementById("mixed-compare");
+  entry.textContent = mixedScene ? "Leave mixed Compare" : "Compare slide and volume";
+  entry.disabled = Boolean(mixedRequest) || (!mixedScene && !(slideView?.placement() && mixedVolumeCandidate()));
+  const kind = mixedScene?.placements.find(slot => slot.cell === activeCell)?.source.kind;
+  for (const [id, visible, allowed] of [
+    ["mixed-place-slide", Boolean(mixedScene), kind !== "pyramid" && kind !== "volume"],
+    ["mixed-place-volume", Boolean(mixedScene), kind !== "pyramid" && kind !== "volume"],
+    ["mixed-remove-volume", kind === "volume", mixedScene?.placements.filter(slot => slot.source.kind === "volume").length > 1],
+  ]) {
+    const button = document.getElementById(id);
+    button.hidden = !visible;
+    button.disabled = !allowed || Boolean(mixedRequest);
+  }
+}
+
+function mixedSources(count = layout.columns * layout.rows) {
+  const slots = Array(count).fill(null);
+  for (const { cell, source } of mixedScene.placements) {
+    if (cell < count) slots[cell] = source;
+  }
+  return slots;
+}
+
+async function updateMixedScene(columns, rows, sources, focus, { prepare, commit } = {}) {
+  if (mixedRequest) return;
+  const locals = new Map(sources.filter(source => source && source.kind !== "pyramid")
+    .map(source => [source.id, seriesByKey.get(source.id)]));
+  const request = { controller: new AbortController(), slide: slideView.placement(), focus: activeCell };
+  const current = () => mixedRequest === request && slideView.placement()?.id === request.slide.id
+    && Array.from(locals).every(([key, record]) => record && seriesByKey.get(key) === record);
+  let stage;
+  mixedRequest = request;
+  syncMixedCompare();
+  mixedStatus.textContent = "";
+  try {
+    const response = await fetch("/viewport-scene", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ previous: mixedScene, layout: { columns, rows, sources, focus } }),
+      signal: request.controller.signal,
+    });
+    if (!response.ok) throw new Error("Scene refused");
+    const accepted = await response.json();
+    if (!current()) return;
+    const expectedCells = sources.flatMap((source, cell) => source ? [cell] : []);
+    const matches = accepted.columns === columns && accepted.rows === rows
+      && accepted.focus === focus && accepted.placements.length === expectedCells.length
+      && accepted.placements.every(({ cell, source }, index) => cell === expectedCells[index]
+        && source.kind === sources[cell].kind && source.id === sources[cell].id
+        && source.frame === sources[cell].frame);
+    if (!matches) throw new Error("Scene placements changed");
+    stage = prepare?.(request.controller.signal);
+    request.stage = stage;
+    if (stage && !await stage.ready) throw new Error("Volume did not present");
+    if (!current()) return;
+    const latest = activeCell;
+    const nextFocus = latest !== request.focus && latest < accepted.columns * accepted.rows ? latest : accepted.focus;
+    mixedApplying = true;
+    commit?.();
+    mixedScene = accepted;
+    stage?.publish?.();
+    setLayout(accepted.columns, accepted.rows);
+    const slot = accepted.placements.find(({ source }) => source.kind === "pyramid");
+    for (const vp of viewports) {
+      const placement = accepted.placements.find(item => item.cell === vp.cell);
+      vp.dom.cell.dataset.sceneSource = placement?.source.kind ?? "";
+      vp.dom.cell.dataset.sceneRevision = placement ? String(placement.revision) : "";
+    }
+    slideView.place(viewports[slot.cell].dom.cell, slot.revision);
+    setActive(nextFocus);
+    syncToolButtons();
+  } catch {
+    if (mixedRequest === request) mixedStatus.textContent = "The mixed layout could not be applied.";
+  } finally {
+    stage?.discard?.();
+    mixedApplying = false;
+    if (mixedRequest === request) {
+      mixedRequest = null;
+      syncMixedCompare();
+    }
+  }
+}
+
+function openMixedCompare() {
+  const vp = mixedVolumeCandidate();
+  const slide = slideView?.placement();
+  const volume = mixedSource(vp, "volume");
+  if (!volume || !slide || shownViewports().some(remoteOwns)) {
+    mixedStatus.textContent = "Open a local volume in the first cell and a whole slide before starting mixed Compare.";
+    return;
+  }
+  updateMixedScene(2, 1, [volume, slide], 0, {
+    prepare: signal => prepareMixedVolume(vp, volume, signal),
+    commit: () => {
+      mixedOpening = { ...layout, suspended: viewports[1]?.mprMode };
+      if (mixedOpening.suspended) volumeLeaveCell(viewports[1]);
+    },
+  });
+}
+
+function prepareMixedVolume(vp, source, signal) {
+  if (mprCell(vp)) {
+    return { ready: Promise.resolve(vp.seriesKey === source.id && Boolean(vp.mprShownStamp || vp.mprRayFacts)) };
+  }
+  const series = seriesByKey.get(source.id);
+  if (!series?.images.some(image => image?.file && !image.video)
+      || series.timeError || (vp.seriesKey && vp.seriesKey !== source.id)) {
+    return { ready: Promise.resolve(false) };
+  }
+  const key = vp.seriesKey;
+  const stackVisible = !vp.dom.stage.hidden;
+  const emptyVisible = !vp.dom.empty.hidden;
+  const stage = { ...remoteDeferred(), stackVisible, emptyVisible, tilesVisible: !vp.dom.tiles.hidden };
+  const stack = {
+    seriesKey: key, viewIndex: vp.viewIndex, rotation: vp.rotation,
+    overrideWindow: vp.overrideWindow, draftWindow: vp.draftWindow, activePreset: vp.activePreset,
+  };
+  let published = false;
+  const timeout = setTimeout(() => stage.resolve(false), 20000);
+  const cancel = () => stage.resolve(false);
+  signal.addEventListener("abort", cancel, { once: true });
+  vp.mixedStaging = stage;
+  vp.dom.cell.dataset.mixedStaging = "";
+  vp.seriesKey = source.id;
+  volumeEnterCell(vp, "acquired");
+  return {
+    ready: stage.promise,
+    publish() {
+      published = true;
+      delete vp.mixedStaging;
+      delete vp.dom.cell.dataset.mixedStaging;
+      mixedVolumes.add(vp);
+      clearStackForVolume(vp);
+      syncStage(vp);
+    },
+    discard() {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", cancel);
+      if (published || vp.mixedStaging !== stage) return;
+      delete vp.mixedStaging;
+      delete vp.dom.cell.dataset.mixedStaging;
+      volumeLeaveCell(vp, () => Object.assign(vp, stack));
+    },
+  };
+}
+
+function placeMixedSource(kind) {
+  const vp = activeViewport();
+  if (!mixedScene || !vp || slideOwns(vp)) return;
+  const sources = mixedSources();
+  if (kind === "pyramid") {
+    if (sources[vp.cell]?.kind === "volume") return;
+    const old = sources.findIndex(source => source?.kind === "pyramid");
+    sources[old] = mixedSource(viewports[old], "stack");
+    sources[vp.cell] = slideView.placement();
+  } else if (kind === "volume") {
+    if (vp.seriesKey && volumeEntryRefusal(vp)) {
+      mixedStatus.textContent = volumeEntryRefusal(vp);
+      return;
+    }
+    sources[vp.cell] = mixedSource(vp, "volume") ?? sources.find(source => source?.kind === "volume");
+  } else {
+    if (sources[vp.cell]?.kind !== "volume" || sources.filter(source => source?.kind === "volume").length < 2) return;
+    sources[vp.cell] = mixedSource(vp, "stack");
+  }
+  updateMixedScene(layout.columns, layout.rows, sources, vp.cell, {
+    prepare: kind === "volume" ? signal => prepareMixedVolume(vp, sources[vp.cell], signal) : undefined,
+    commit: kind === "stack" ? () => {
+      volumeLeaveCell(vp);
+      mixedVolumes.delete(vp);
+    } : undefined,
+  });
+}
+
+function resizeMixedCompare(columns, rows) {
+  const count = columns * rows;
+  if (mixedScene.placements.some(slot => slot.cell >= count && slot.source.kind !== "stack")) {
+    mixedStatus.textContent = "Move the slide and volume views into the smaller grid first.";
+    return;
+  }
+  const sources = mixedSources(count);
+  for (let cell = 0; cell < count; cell += 1) {
+    const vp = viewports[cell];
+    if (!sources[cell] && vp?.seriesKey) sources[cell] = mixedSource(vp, mprCell(vp) ? "volume" : "stack");
+  }
+  updateMixedScene(columns, rows, sources, Math.min(activeCell, count - 1));
+}
+
+function closeMixedCompare() {
+  mixedRequest?.controller.abort();
+  mixedRequest?.stage?.discard?.();
+  mixedRequest = null;
+  if (!mixedScene) return;
+  const previous = mixedOpening;
+  mixedScene = null;
+  slideView.place(wrap, null);
+  for (const vp of viewports) {
+    delete vp.dom.cell.dataset.sceneSource;
+    delete vp.dom.cell.dataset.sceneRevision;
+  }
+  for (const vp of mixedVolumes) volumeLeaveCell(vp);
+  mixedVolumes.clear();
+  syncToolButtons();
+  mixedOpening = null;
+  if (previous) {
+    if (previous.suspended) volumeSetMode(viewports[1], previous.suspended);
+    setLayout(previous.columns, previous.rows);
+  }
+  mixedStatus.textContent = "";
+  syncMixedCompare();
+}
+
 // Columns and rows each from 1 to MAX_SIDE. A cell the layout hides keeps
 // its record, and its tokens move on so no late frame paints into it.
 function setLayout(columns, rows, mprSource, forReading = false) {
+  if (mixedScene && !mixedApplying) {
+    if (!mprSource && !forReading) resizeMixedCompare(columns, rows);
+    return;
+  }
   const remote = viewports.find(vp => remoteOwns(vp));
   const sameMprSource = mprSource && remote?.remoteMprSource === mprSource;
   const reading = forReading || remoteReadingActive();
@@ -20260,7 +20549,8 @@ function activateUnder(event) {
 }
 
 function setActive(cell) {
-  if (cell === activeCell || !viewports[cell]) return;
+  if (cell === activeCell || !viewports[cell] || (mixedScene && !cellShown(viewports[cell]))) return;
+  if (mixedScene) mixedScene.focus = cell;
   const old = viewports[activeCell];
   cancelSegGesture();
   hideSegCursor(old);
@@ -23114,6 +23404,14 @@ function volumeFusionSync(vp, restore = null) {
 // stack view, where the per-frame tools work again; a pending plane reply
 // at the moment of the switch is discarded by generation.
 function volumeSetMode(vp, mode, remoteSource) {
+  if (mixedScene && !mixedApplying) {
+    const kind = mixedScene.placements.find(slot => slot.cell === vp?.cell)?.source.kind;
+    if (kind !== "volume" || mode === "stack" || mode == null) {
+      if (vp) syncVolumeBar(vp);
+      status.textContent = "Use Compare to change which cells hold volume views.";
+      return;
+    }
+  }
   if (!vp || !vp.dom) return;
   if (mode === "solid") return;
   if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
@@ -23224,15 +23522,7 @@ function volumeSetMode(vp, mode, remoteSource) {
   volumeEnterCell(vp, mode, remoteSource);
 }
 
-function volumeEnterCell(vp, mode, remoteSource) {
-  const source = remoteSource || (vp.remoteDisplayed ? vp.remoteMprSource : null);
-  const refusal = source ? null : volumeEntryRefusal(vp);
-  if (refusal) {
-    status.textContent = refusal;
-    return;
-  }
-  const series = source ? null : seriesOf(vp);
-  const stackIndex = series?.timeAxis ? displayedAxisIndex(vp, series) : -1;
+function clearStackForVolume(vp) {
   if (vp.tileMode) setTileMode(vp, false, true);
   // F-283 AC15: the two link toggles do not follow the cell into an MPR
   // mode, because the volume worker draws the cell's plane. The held
@@ -23250,9 +23540,21 @@ function volumeEnterCell(vp, mode, remoteSource) {
     syncToolButtons();
     status.textContent = `The ${held} ${both ? "are" : "is"} not available in an MPR mode, because the volume worker draws the cell's plane.`;
   }
+  if (displayBinding?.vp === vp) closeDisplaySession();
+}
+
+function volumeEnterCell(vp, mode, remoteSource) {
+  const source = remoteSource || (vp.remoteDisplayed ? vp.remoteMprSource : null);
+  const refusal = source ? null : volumeEntryRefusal(vp);
+  if (refusal) {
+    status.textContent = refusal;
+    return;
+  }
+  const series = source ? null : seriesOf(vp);
+  const stackIndex = series?.timeAxis ? displayedAxisIndex(vp, series) : -1;
+  if (!vp.mixedStaging) clearStackForVolume(vp);
   vp.mprRemote = source ? { source, cohort: null, shown: false, invert: false } : null;
   vp.mprMode = mode;
-  if (displayBinding?.vp === vp) closeDisplaySession();
   syncFilter(vp);
   if (vp.cell === activeCell) {
     syncAxisControls(null, null);
@@ -23301,7 +23603,11 @@ function volumeEnterCell(vp, mode, remoteSource) {
 // worker accepts it, and the bump after it discards every pending reply.
 // The dedicated canvas element is kept hidden for the cell's next entry,
 // because a transferred element cannot get a 2D context again.
-function volumeLeaveCell(vp) {
+function volumeLeaveCell(vp, restoreStack) {
+  if (vp.mixedStaging && !restoreStack) {
+    vp.mixedStaging.resolve(false);
+    return;
+  }
   if (!mprCell(vp)) return;
   if (vp.mprTimeAttempt) volumeCancelTime(vp);
   const leavingRay = vp.mprMode === "ray";
@@ -23381,6 +23687,7 @@ function volumeLeaveCell(vp) {
   // S1, review pass 1: the stack view's own rotation comes back with it.
   if (Number.isInteger(vp.mprStackRotation)) vp.rotation = vp.mprStackRotation;
   vp.mprStackRotation = null;
+  restoreStack?.();
   if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
   syncStage(vp);
   if (vp.cell === activeCell) { syncSegEditor(); syncFilter(vp); }
@@ -23491,6 +23798,7 @@ function volumePrepareCell(vp) {
 function volumeStageContinues(vp, generation, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (!reply || reply.ok !== true) {
+    vp.mixedStaging?.resolve(false);
     if ((vp.mprRemote && !vp.mprRemote.shown) || (vp.mprMode === "ray" && !vp.mprShownSnap)) volumeLeaveCell(vp);
     volumeRefuseSentence(reply);
     return;
@@ -23694,7 +24002,11 @@ function volumeStageSeries(vp, generation) {
     if (stopped || !ownsAttempt()) return;
     const current = currentSender();
     abandon();
-    if (current) volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
+    if (current) {
+      current.vp.mixedStaging?.resolve(false);
+      for (const entry of waiting) if (stillCurrent(entry)) entry.vp.mixedStaging?.resolve(false);
+      volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
+    }
   };
   for (const entry of plan) {
     const image = series.images[entry.instance];
@@ -23966,6 +24278,7 @@ function volumeConstructCell(vp, generation) {
         volumeStageSeries(vp, generation);
         return;
       }
+      vp.mixedStaging?.resolve(false);
       if (vp.mprMode === "ray" && !vp.mprShownSnap) volumeLeaveCell(vp);
       volumeRefuseSentence(reply);
       return;
@@ -24710,6 +25023,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
     Array.isArray(acquired.origin) && acquired.origin.length === 3 && acquired.origin.every(Number.isFinite)
   );
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency || !matched) {
+    vp.mixedStaging?.resolve(false);
     if (vp.mprRemote && !vp.mprRemote.shown) {
       if (drawn.seq !== vp.mprSendSeq) return;
       volumeLeaveCell(vp);
@@ -24780,6 +25094,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   paintOverlays(vp);
   if (drawn.mode === "acquired") syncVolumeBar(vp);
   if (vp.cell === activeCell) syncPromptControls();
+  vp.mixedStaging?.resolve(true);
   if ((betweenWasDrawn || acquired) && vp.cell === activeCell) {
     if (vp.mprRemote?.shown) syncRemoteMprScrubber(vp);
     else commitLabels(vp);

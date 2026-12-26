@@ -149,6 +149,11 @@ without an archive palette.
 Open **Inspect** for the visible slide's profile status. Colour stacks
 also apply compatible embedded matrix and lookup-table profiles.
 
+Open a local volume in the first grid cell and a DICOMweb whole slide,
+then choose **Compare slide and volume** in Compare. The two views open side by side. Use
+**Layout** to expand the grid, select a cell, and move the slide or open
+another volume view there. Navigate follows the selected cell's tools.
+
 To read two studies side by side, enter an exact **Patient ID** and an
 optional **Study date or range** in the DICOMweb panel. Choose **Current**
 or **Prior**, select an instance and display it in that reading cell.
