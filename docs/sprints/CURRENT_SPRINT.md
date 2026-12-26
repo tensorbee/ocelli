@@ -1,37 +1,41 @@
-# Current sprint, S73
+# Current sprint, S74
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s73`
+**Branch**: `sprint/s74`
 **Opened**: 2026-12-25
-**Goal**: Shared annotation editing with conflict resolution.
+**Goal**: Presence: cursors, viewport follow, participant list.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-155 | E37.2 | Shared annotation editing with conflict resolution | Rust+TS | 14w | done |
+| F-156 | E37.3 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | done |
 
 ## What this sprint is
 
-Synchronise shared annotation edits and resolve concurrent changes. Exercise
-editing and conflict resolution through Annotations in the showcase viewer.
+Show who is in a linked viewer session, show their cursors, and let a
+viewer choose whether to follow a participant's viewport. Keep participant
+and follow controls together. Coordinate their placement with the S75
+session controls.
 
 ## What is carried in
 
-S72 closed locally at tag `s72` with F-154 complete. The earlier attestation
+S73 closed at tag `s73` with F-155 complete. The earlier attestation
 stories F-152 and F-153 remain deferred pending production render targets
 and the cross-target harness.
 
 ## Dependency order
 
-F-155 depends on F-154, the shared viewport presentation replica, which is done.
+F-156 depends on F-154, the shared viewport presentation replica, which is
+done.
 
 ## The defect class this sprint is exposed to
 
-A delayed update can resurrect an annotation after a peer removes it. Concurrent
-edits can also resolve differently in separate windows if ordering depends on
-which edit reaches each window first.
+A delayed presence update can restore a cursor after its participant
+leaves. A follow target that has left or changed source can send the
+viewer to an unrelated frame.
 
 ## What done means
 
-Show that peers converge after concurrent edits and that the Annotations
-controls and overlays reflect the resolved state. Verify the behavior through
-the showcase workflow, including duplicate and out-of-order delivery.
+Exercise the participant list, shared cursors, and following through real
+linked viewer windows. Verify that the controls and overlays reflect a
+participant leaving or changing source. Update the showcase capability
+matrix and browser acceptance for the delivered workflow.

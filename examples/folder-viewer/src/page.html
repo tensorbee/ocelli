@@ -340,6 +340,9 @@
   .frame { position: relative; flex: none; }
   .stage { position: absolute; left: 50%; top: 50%; flex: none; }
   .view, .ink, .ref-lines { position: absolute; left: 0; top: 0; }
+  .presence-cursors { position: absolute; inset: 0; pointer-events: none; overflow: hidden; width: 100%; height: 100%; }
+  .presence-cursors circle { fill: #4ae2ca; stroke: #10181f; stroke-width: 2; }
+  .presence-cursors text { fill: white; stroke: #10181f; stroke-width: 3; paint-order: stroke; font-size: 12px; }
   .view { image-rendering: pixelated; }
   .ink, .ref-lines { overflow: visible; }
   .ref-lines { pointer-events: none; }
@@ -1027,7 +1030,7 @@
   }
   #display-report-facts dd { margin: 0; overflow-wrap: anywhere; }
   #display-report-panel p { margin: 4px 0; color: var(--muted); }
-  #display-panel {
+  #display-panel, #presence-panel {
     flex-basis: 100%;
     display: flex;
     flex-wrap: wrap;
@@ -1035,7 +1038,9 @@
     gap: 6px;
     padding: 4px 0;
   }
-  #display-panel[hidden] { display: none; }
+  #display-panel[hidden], #presence-panel[hidden] { display: none; }
+  #presence-status { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
+  #presence-list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; }
   #display-choice { max-width: min(340px, 100%); }
   #display-status { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
   #layout-picker {
@@ -1309,6 +1314,14 @@
       <label><input id="display-link" type="checkbox"> Link viewer windows</label>
       <p id="display-status" role="status"></p>
     </div>
+    <button type="button" id="presence-controls" aria-expanded="false" aria-controls="presence-panel">Participants</button>
+    <div id="presence-panel" hidden>
+      <label><input id="display-presence" type="checkbox" aria-describedby="presence-status" disabled> Share presence and cursor</label>
+      <p id="presence-status" role="status">Link a viewer window to share presence.</p>
+      <ul id="presence-list" aria-label="Participants"></ul>
+      <label for="presence-follow">Follow participant</label>
+      <select id="presence-follow" disabled><option value="">No one</option></select>
+    </div>
   </div>
   <div role="tabpanel" id="ribbon-panel-inspect" aria-labelledby="ribbon-tab-inspect" class="ribbon-panel" hidden>
     <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
@@ -1381,6 +1394,7 @@
     <p class="fault" hidden></p>
     <div class="mpr-wrap" hidden></div>
     <svg class="cursor-layer" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" hidden></svg>
+    <svg class="presence-cursors" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
     <svg class="seg-edit-cursor" xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true"><ellipse fill="none" stroke="#fff" stroke-width="2"/></svg>
     <div class="mpr-bar" hidden>
       <label>Plane
@@ -6409,6 +6423,7 @@ wrap.addEventListener("pointerdown", (event) => {
   }
 }, true);
 wrap.addEventListener("pointerdown", onPointerDown);
+wrap.addEventListener("pointermove", queuePresenceCursor);
 wrap.addEventListener("pointermove", onPointerMove);
 wrap.addEventListener("pointerup", onPointerUp);
 wrap.addEventListener("pointercancel", onPointerUp);
@@ -6416,6 +6431,7 @@ wrap.addEventListener("lostpointercapture", volumeLostPointerCapture);
 wrap.addEventListener("lostpointercapture", endPromptGesture);
 wrap.addEventListener("lostpointercapture", remoteLostPointerCapture);
 wrap.addEventListener("pointerleave", () => {
+  queuePresenceCursor(null);
   hideCross(); mag.hidden = true;
   const vp = activeViewport();
   if (vp?.signalDisplayed && !remoteOwns(vp) && vp.signal?.ui) vp.signal.ui.readout.textContent = "";
@@ -8587,6 +8603,7 @@ function loadSeries(vp, key, linked) {
     remoteState("That study is already selected in another reading cell.");
     return;
   }
+  if (!linked && vp.seriesKey !== key && displayBinding?.vp === vp) stopFollowing(displayBinding);
   vp.previewReconstructionRetry = null;
   volumeFusionSourceLeaving(vp);
   if (acquiredSeg || acquiredSegJob) retireAcquiredSeg(vp);
@@ -9448,6 +9465,7 @@ async function showIndex(vp, next, replaceRaySource = false, linked) {
   const previousImage = currentImage(vp);
   const previousKey = noteKey(previousImage);
   const wrapped = ((next % count) + count) % count;
+  if (!linked && wrapped !== vp.viewIndex && displayBinding?.vp === vp) stopFollowing(displayBinding);
   vp.scrollDir = directionOf(vp, vp.viewIndex, wrapped, count);
   vp.viewIndex = wrapped;
   if (!localFrameAxis(vp, series)) positions.set(series.key, vp.viewIndex);
@@ -10586,6 +10604,10 @@ async function probeFiles(files, generation) {
 function markChanged(file) {
   if (changedFiles.has(file)) return;
   changedFiles.add(file);
+  if (displayBinding?.vp.paintedImage?.file === file) {
+    stopDisplayPresence(displayBinding);
+    syncPresenceControls();
+  }
   retireSegFile(file);
   if (checks.shown === file) syncChecksBadge();
   const id = filePosts.get(file);
@@ -11878,6 +11900,7 @@ function layoutViewport(vp) {
   }
   vp.layoutDirty = false;
   vp.layoutStamp = stamp;
+  schedulePresencePaint(vp);
   if (oneChanged && vp.cell === activeCell) {
     hideSegCursor(vp);
     syncSegEditor();
@@ -19849,6 +19872,7 @@ function ensureViewport(cell) {
       stage: node.querySelector(".stage"),
       canvas: node.querySelector(".view"),
       ink: node.querySelector(".ink"),
+      presenceCursors: node.querySelector(".presence-cursors"),
       refs: node.querySelector(".ref-lines"),
       refLines: [],
       cutLines: new Map(),
@@ -25233,12 +25257,14 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
 // The room holds presentation deltas, while each page owns its files and draws.
 function closeDisplaySession() {
   if (!displayBinding) return;
+  stopDisplayPresence(displayBinding);
   displayBinding.apply?.abort();
   displayBinding.session.close();
   displayBinding = null;
   stopSharingMarks();
   document.getElementById("share-annotations").disabled = true;
   document.getElementById("display-link").checked = false;
+  syncPresenceControls();
 }
 
 function displayStack(vp, image) {
@@ -25276,6 +25302,241 @@ function displaySelection(files, frame) {
   }
   return null;
 }
+
+const presenceControls = document.getElementById("presence-controls");
+const presencePanel = document.getElementById("presence-panel");
+const presenceToggle = document.getElementById("display-presence");
+const presenceStatus = document.getElementById("presence-status");
+const presenceList = document.getElementById("presence-list");
+const presenceFollow = document.getElementById("presence-follow");
+
+presenceControls.addEventListener("click", () => {
+  presencePanel.hidden = !presencePanel.hidden;
+  presenceControls.setAttribute("aria-expanded", String(!presencePanel.hidden));
+});
+
+function syncPresenceControls() {
+  const binding = displayBinding;
+  const presence = binding?.presence;
+  presenceToggle.disabled = !binding;
+  presenceToggle.checked = Boolean(presence);
+  presenceFollow.disabled = !presence?.participants.length;
+  presenceList.replaceChildren();
+  presenceFollow.replaceChildren(new Option("No one", ""));
+  if (presence) {
+    const self = document.createElement("li");
+    self.textContent = "You";
+    presenceList.append(self);
+    for (const peer of presence.participants) {
+      const label = participantLabel(peer.id);
+      const item = document.createElement("li");
+      item.textContent = label;
+      presenceList.append(item);
+      presenceFollow.append(new Option(label, peer.id));
+    }
+    presenceFollow.value = presence.following;
+  }
+  presenceStatus.textContent = presence ? "Presence and cursor sharing are on."
+    : binding ? "Enable presence to see other participating viewers."
+      : "Link a viewer window to share presence.";
+}
+
+function participantLabel(id) {
+  return "Viewer " + id.slice(0, 8);
+}
+
+function stopFollowing(binding, resumeRoom = false) {
+  const presence = binding?.presence;
+  if (!presence?.following) return;
+  presence.following = "";
+  presence.wanted = null;
+  binding.apply?.abort();
+  presenceFollow.value = "";
+  if (resumeRoom) {
+    const state = binding.session.current();
+    if (!binding.lastPainted || !binding.module.samePresentation(binding.lastPainted, state)) {
+      void applyDisplayPresentation(binding, state);
+    }
+  }
+}
+
+function stopDisplayPresence(binding, resumeRoom = false) {
+  const presence = binding?.presence;
+  if (!presence) return;
+  stopFollowing(binding, resumeRoom);
+  binding.presence = null;
+  presence.channel.close();
+  cancelAnimationFrame(presence.cursorFrame);
+  cancelAnimationFrame(presence.paintFrame);
+  binding.vp.dom.presenceCursors.replaceChildren();
+}
+
+function admitDisplayPresence(binding, snapshot) {
+  if (displayBinding !== binding || binding.generation !== currentGeneration) return null;
+  const { presentation, cursor } = snapshot;
+  const { vp, files } = binding;
+  const admitted = (frame) => {
+    const selected = displaySelection(files, frame);
+    return selected && openFiles.has(selected.image.file) && !changedFiles.has(selected.image.file) &&
+      displayStack(vp, selected.image) ? selected : null;
+  };
+  const selected = admitted(presentation);
+  if (!selected || !sameDisplaySeries(displaySeriesIdentity(files, selected.series), presentation.series)) return null;
+  const point = cursor && admitted(cursor);
+  if (cursor && (!point || cursor.x > point.image.info.columns || cursor.y > point.image.info.rows)) {
+    return { presentation, cursor: null };
+  }
+  return snapshot;
+}
+
+function followPresencePresentation(binding) {
+  const presence = binding.presence;
+  const peer = presence.participants.find(({ id }) => id === presence.following);
+  if (!peer || presence.wanted === peer.presentation) return;
+  presence.wanted = peer.presentation;
+  if (binding.lastPainted && binding.module.samePresentation(binding.lastPainted, peer.presentation)) {
+    binding.apply?.abort();
+    return;
+  }
+  void applyDisplayPresentation(binding, peer.presentation, peer.id);
+}
+
+function updatePresenceParticipants(binding, presence, participants) {
+  if (binding.presence !== presence) return;
+  const rosterChanged = participants.length !== presence.participants.length ||
+    participants.some(({ id }, index) => id !== presence.participants[index]?.id);
+  presence.participants = participants;
+  if (rosterChanged) {
+    const layer = binding.vp.dom.presenceCursors;
+    for (const [id, marker] of presence.markers) {
+      if (participants.some((peer) => peer.id === id)) continue;
+      marker.remove();
+      presence.markers.delete(id);
+    }
+    for (const { id } of participants) {
+      if (presence.markers.has(id)) continue;
+      const marker = document.createElementNS(SVGNS, "g");
+      marker.dataset.participant = id;
+      marker.style.display = "none";
+      const dot = document.createElementNS(SVGNS, "circle");
+      dot.setAttribute("r", "5");
+      const label = document.createElementNS(SVGNS, "text");
+      label.setAttribute("x", "8");
+      label.setAttribute("y", "-6");
+      label.textContent = participantLabel(id);
+      marker.append(dot, label);
+      layer.append(marker);
+      presence.markers.set(id, marker);
+    }
+    const lost = presence.following && !presence.markers.has(presence.following);
+    if (lost) stopFollowing(binding, true);
+    syncPresenceControls();
+    if (lost) presenceStatus.textContent = "Follow ended because the participant left.";
+  }
+  schedulePresencePaint(binding.vp);
+  followPresencePresentation(binding);
+}
+
+function schedulePresencePaint(vp) {
+  const binding = displayBinding;
+  if (binding?.vp !== vp || !binding.presence?.participants.length || binding.presence.paintFrame) return;
+  binding.presence.paintFrame = requestAnimationFrame(binding.presence.paint);
+}
+
+function paintPresenceCursors(vp) {
+  const binding = displayBinding;
+  if (binding?.vp !== vp || !binding.presence?.participants.length) return;
+  const image = vp.paintedImage;
+  const file = image && binding.files.indexOf(image.file);
+  const visible = displayStack(vp, image) && !vp.dom.stage.hidden &&
+    openFiles.has(image.file) && !changedFiles.has(image.file);
+  const box = vp.dom.cell.getBoundingClientRect();
+  for (const { id, cursor } of binding.presence.participants) {
+    const marker = binding.presence.markers.get(id);
+    const point = visible && cursor?.file === file && cursor.frame === image.frame ? imageToClient(vp, cursor) : null;
+    marker.style.display = point ? "" : "none";
+    if (point) marker.setAttribute("transform", "translate(" + (point.x - box.left) + " " + (point.y - box.top) + ")");
+  }
+  vp.dom.presenceCursors.style.visibility = "";
+}
+
+function queuePresenceCursor(event) {
+  const binding = displayBinding;
+  const presence = binding?.presence;
+  if (!presence) return;
+  presence.pointer = event;
+  if (!event) {
+    cancelAnimationFrame(presence.cursorFrame);
+    presence.cursorFrame = 0;
+    presence.channel.setCursor(null);
+    return;
+  }
+  if (presence.cursorFrame) return;
+  presence.cursorFrame = requestAnimationFrame(() => {
+    presence.cursorFrame = 0;
+    if (displayBinding !== binding || binding.presence !== presence) return;
+    const { vp, files } = binding;
+    const image = vp.paintedImage;
+    const pointer = presence.pointer;
+    presence.pointer = null;
+    let cursor = null;
+    if (pointer && displayStack(vp, image) && !vp.dom.stage.hidden && image === currentImage(vp) &&
+        openFiles.has(image.file) && !changedFiles.has(image.file) && viewportAt(pointer.clientX, pointer.clientY) === vp) {
+      const point = imagePoint(vp, pointer);
+      const file = files.indexOf(image.file);
+      if (point && file >= 0) cursor = { file, frame: image.frame, x: point.x, y: point.y };
+    }
+    presence.channel.setCursor(cursor);
+  });
+}
+
+presenceToggle.addEventListener("change", () => {
+  const binding = displayBinding;
+  if (!binding) return;
+  if (!presenceToggle.checked) {
+    stopDisplayPresence(binding, true);
+    syncPresenceControls();
+    return;
+  }
+  const ticket = binding.session.ticket();
+  if (!ticket || !binding.lastPainted || !admitDisplayPresence(binding, { presentation: binding.lastPainted, cursor: null })) {
+    syncPresenceControls();
+    presenceStatus.textContent = "Choose a painted local stack before sharing presence.";
+    return;
+  }
+  const presence = { participants: [], markers: new Map(), following: "", wanted: null, pointer: null,
+    cursorFrame: 0, paintFrame: 0, channel: null, paint: () => {
+      presence.paintFrame = 0;
+      if (binding.presence === presence) paintPresenceCursors(binding.vp);
+    } };
+  try {
+    presence.channel = binding.module.connectDisplayPresence(ticket.room, binding.lastPainted,
+      (snapshot) => admitDisplayPresence(binding, snapshot),
+      (participants) => updatePresenceParticipants(binding, presence, participants));
+    binding.presence = presence;
+    syncPresenceControls();
+  } catch {
+    syncPresenceControls();
+    presenceStatus.textContent = "Presence sharing could not start.";
+  }
+});
+
+presenceFollow.addEventListener("change", () => {
+  const binding = displayBinding;
+  const presence = binding?.presence;
+  if (!presence) return;
+  const target = presenceFollow.value;
+  const available = presence.participants.some(({ id }) => id === target);
+  stopFollowing(binding, !available);
+  if (!available) return;
+  presence.following = target;
+  presenceFollow.value = target;
+  followPresencePresentation(binding);
+});
+window.addEventListener("blur", () => queuePresenceCursor(null));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) queuePresenceCursor(null);
+});
 
 const shareAnnotations = document.getElementById("share-annotations");
 const sharingStatus = document.getElementById("share-annotations-status");
@@ -25440,8 +25701,12 @@ function installDisplayPresentation(vp, state) {
   if (vp.cell === activeCell) document.getElementById("invert").classList.toggle("active", vp.invert);
 }
 
-async function applyDisplayPresentation(binding, state) {
+async function applyDisplayPresentation(binding, state, participant = "") {
   if (displayBinding !== binding || binding.generation !== currentGeneration) return;
+  const ownsChoice = () => participant
+    ? binding.presence?.following === participant && binding.presence.wanted === state
+    : !binding.presence?.following && binding.session.current() === state;
+  if (!ownsChoice()) return;
   const { vp, files } = binding;
   const source = currentImage(vp);
   if (!displayStack(vp, source)) {
@@ -25451,7 +25716,8 @@ async function applyDisplayPresentation(binding, state) {
   const selected = displaySelection(files, state);
   if (!selected) return;
   const { series, index, image } = selected;
-  if (!sameDisplaySeries(displaySeriesIdentity(files, series), state.series) || !displayStack(vp, image)) return;
+  if (!sameDisplaySeries(displaySeriesIdentity(files, series), state.series) || !displayStack(vp, image) ||
+      !openFiles.has(image.file) || changedFiles.has(image.file)) return;
   binding.apply?.abort();
   const run = new AbortController();
   binding.apply = run;
@@ -25465,7 +25731,7 @@ async function applyDisplayPresentation(binding, state) {
     } : {}),
   });
   const current = () => !run.signal.aborted && displayBinding === binding && binding.generation === currentGeneration &&
-    binding.session.current() === state &&
+    ownsChoice() && openFiles.has(image.file) && !changedFiles.has(image.file) &&
     vp.loadToken === localLoad && vp.windowChoice === localChoice && currentImage(vp) === source &&
     displayStack(vp, source);
   try {
@@ -25496,16 +25762,34 @@ function publishDisplayPresentation(vp, image, key, fromPeer) {
   const binding = displayBinding;
   if (!binding || binding.vp !== vp || binding.generation !== currentGeneration) return;
   const presentation = displayPresentation(binding, image, key);
-  if (presentation) binding.session.publish(presentation, fromPeer);
+  if (!presentation) return;
+  const changed = !binding.lastPainted || !binding.module.samePresentation(binding.lastPainted, presentation);
+  const previous = binding.lastPainted;
+  binding.lastPainted = presentation;
+  if (binding.presence) {
+    if (previous?.file !== presentation.file || previous?.frame !== presentation.frame) {
+      queuePresenceCursor(null);
+      vp.dom.presenceCursors.style.visibility = "hidden";
+    }
+    schedulePresencePaint(vp);
+    if (changed && !fromPeer) {
+      stopFollowing(binding);
+      binding.presence.channel.setPresentation(presentation);
+    }
+  }
+  binding.session.publish(presentation, fromPeer);
 }
 
 function bindDisplaySession(module, create, vp, files, initial) {
   closeDisplaySession();
-  const binding = { module, vp, files, generation: currentGeneration, session: null, apply: null };
+  const binding = { module, vp, files, generation: currentGeneration, session: null, apply: null,
+    lastPainted: null, presence: null };
   binding.session = module.connectDisplaySession(create, initial,
     (state) => admitsDisplaySource(vp, files, state), (state) => applyDisplayPresentation(binding, state));
   if (!binding.session) return null;
   displayBinding = binding;
+  binding.lastPainted = displayPresentation(binding, vp.paintedImage, vp.paintedKey);
+  syncPresenceControls();
   stopSharingMarks();
   document.getElementById("share-annotations").disabled = false;
   document.getElementById("display-link").checked = true;

@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Compare's Participants panel lists viewers who opt into presence in a
+  linked local session. Share your cursor and follow a selected viewer's
+  slice, window settings, and inversion with independent camera controls.
+
 - In linked local viewer windows, enable Share new marks in Annotations
   to edit new marks together. Existing and imported marks stay local,
   and Undo and Redo apply to local marks.

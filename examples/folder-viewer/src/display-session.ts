@@ -67,7 +67,7 @@ export async function loadAnnotationReplica(): Promise<AnnotationFactory> {
   return (await loadReplicaGlue()).createAnnotationReplica;
 }
 
-function samePresentation(a: DisplayPresentation, b: DisplayPresentation): boolean {
+export function samePresentation(a: DisplayPresentation, b: DisplayPresentation): boolean {
   return a.file === b.file && a.frame === b.frame && a.series.file === b.series.file &&
     a.series.frame === b.series.frame && a.center === b.center && a.width === b.width &&
     a.fn === b.fn && a.invert === b.invert;

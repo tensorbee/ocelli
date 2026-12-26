@@ -558,6 +558,14 @@
       "leaves": [
         "display-annotation-sharing"
       ]
+    },
+    {
+      "fid": "F-156",
+      "sprint": "S74",
+      "kind": "workflow",
+      "leaves": [
+        "display-participant-follow"
+      ]
     }
   ]
 }
