@@ -40,6 +40,7 @@ mod seg_registration;
 mod seg_writer;
 mod segmentation;
 mod series_open;
+mod slide_pyramid;
 mod source_geometry;
 mod surface_segmentation;
 mod temporal;
@@ -156,6 +157,10 @@ pub use segmentation::{
 pub use series_open::{
     CineTiming, DisplaySeries, FramePlace, ParsedFrame, Playback, SeriesOpenError,
     SeriesOpenReason, SpatialOrder, assemble_display, cine_timing, declared_frame_count,
+};
+pub use slide_pyramid::{
+    SlideFocalPlane, SlideIdentity, SlideInstance, SlideLevel, SlidePyramid, SlidePyramidError,
+    SlideTile, discover_slide_pyramid,
 };
 pub use source_geometry::{SourceExportMetadata, SourceGeometry};
 pub use surface_segmentation::{

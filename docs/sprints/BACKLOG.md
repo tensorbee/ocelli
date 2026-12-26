@@ -591,7 +591,7 @@ Radiology and pathology in one scene graph, sharing one annotation coordinate mo
 
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
-| F-143 | E35.1 | S76 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w | F-119 | pending |
+| F-143 | E35.1 | S76 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w | F-119 | done |
 | F-144 | E35.2 | S77 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | F-143 | pending |
 | F-145 | E35.3 | S78 | ICC colour management pipeline | Rust | 10w | E4.9 (UNRESOLVED) | pending |
 | F-146 | E35.4 | S79 | Additive multi-channel blending for immunofluorescence | Rust | 10w | F-145 | pending |

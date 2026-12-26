@@ -1,45 +1,43 @@
-# Current sprint, S75
+# Current sprint, S76
 
-**Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s75`
+**Milestone**: M18, Whole-slide imaging and the unified scene graph.
+**Branch**: `sprint/s76`
 **Opened**: 2026-12-26
-**Goal**: Transport, auth and session lifecycle.
+**Goal**: Runtime pyramid discovery from VL Whole Slide Microscopy metadata.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-157 | E37.4 | Transport, auth and session lifecycle | Rust+TS | 11w | done |
+| F-143 | E35.1 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w | done |
 
 ## What this sprint is
 
-Add transport, authentication and session controls for optional remote
-collaboration. Keep those controls near Participants and outside the
-imaging core. Standalone viewing and embedding must work without a
-collaboration account or session service. The server or service choice
-belongs to the F-157 design.
+Discover a whole-slide pyramid at runtime from local DICOM VL Whole Slide
+Microscopy instance metadata. The pyramid describes which resolutions
+and tiles are present so later work can retrieve them by frame. If slide
+levels are surfaced in the viewer, their navigation belongs in Navigate.
 
 ## What is carried in
 
-S74 closed at tag `s74` with F-156 complete. The linked local viewer
-already has shared presentation, new-mark editing and ephemeral
-presence. F-152 and F-153 remain deferred pending production render
-targets and the cross-target harness.
+S75 closed at tag `s75` with F-157 complete. F-152 and F-153 remain
+deferred pending production render targets and the cross-target harness.
 
 ## Dependency order
 
-F-157 depends on F-154, the shared presentation replica, which is done.
-F-155 shared annotations and F-156 presence are also complete.
+F-143 depends on F-119, the multiscale pyramid groundwork, which is done.
+F-144 uses the discovery output in S77 for tile retrieval and caching.
 
 ## The defect class this sprint is exposed to
 
-A connection from an expired or departed session can deliver a late edit
-to the current room. A reconnect can also reuse an obsolete participant
-or restore an old cursor. Session membership and message delivery must
-use the same current room and connection identity.
+An assumed fixed scale factor or regular tile grid can put a tile at
+the wrong slide position or treat a gap as a valid frame. Distinguish
+level identity, tile positions and missing coverage using the supplied
+metadata. Mixed encodings describe how frames are stored and do not
+determine their positions.
 
 ## What done means
 
-Exercise remote join, authorized updates, leave and reconnect from the
-showcase viewer. Verify that updates from an expired session are refused,
-and show that standalone viewing and embedding still work without
-collaboration sign-in. Update the capability matrix and browser acceptance
-for the remote workflow.
+Discover levels and frame locations from identified synthetic metadata
+with irregular downsampling and tile sizes, missing frames, and mixed
+compression. Exercise malformed or conflicting metadata and verify that
+it cannot produce an incorrect frame lookup. Keep discovery separate
+from S77's tile retrieval and cache.
