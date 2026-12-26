@@ -1,41 +1,45 @@
-# Current sprint, S74
+# Current sprint, S75
 
 **Milestone**: M17, Multi-monitor, attestation and live sessions.
-**Branch**: `sprint/s74`
-**Opened**: 2026-12-25
-**Goal**: Presence: cursors, viewport follow, participant list.
+**Branch**: `sprint/s75`
+**Opened**: 2026-12-26
+**Goal**: Transport, auth and session lifecycle.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-156 | E37.3 | Presence: cursors, viewport follow, participant list | Rust+TS | 10w | done |
+| F-157 | E37.4 | Transport, auth and session lifecycle | Rust+TS | 11w | pending |
 
 ## What this sprint is
 
-Show who is in a linked viewer session, show their cursors, and let a
-viewer choose whether to follow a participant's viewport. Keep participant
-and follow controls together. Coordinate their placement with the S75
-session controls.
+Add transport, authentication and session controls for optional remote
+collaboration. Keep those controls near Participants and outside the
+imaging core. Standalone viewing and embedding must work without a
+collaboration account or session service. The server or service choice
+belongs to the F-157 design.
 
 ## What is carried in
 
-S73 closed at tag `s73` with F-155 complete. The earlier attestation
-stories F-152 and F-153 remain deferred pending production render targets
-and the cross-target harness.
+S74 closed at tag `s74` with F-156 complete. The linked local viewer
+already has shared presentation, new-mark editing and ephemeral
+presence. F-152 and F-153 remain deferred pending production render
+targets and the cross-target harness.
 
 ## Dependency order
 
-F-156 depends on F-154, the shared viewport presentation replica, which is
-done.
+F-157 depends on F-154, the shared presentation replica, which is done.
+F-155 shared annotations and F-156 presence are also complete.
 
 ## The defect class this sprint is exposed to
 
-A delayed presence update can restore a cursor after its participant
-leaves. A follow target that has left or changed source can send the
-viewer to an unrelated frame.
+A connection from an expired or departed session can deliver a late edit
+to the current room. A reconnect can also reuse an obsolete participant
+or restore an old cursor. Session membership and message delivery must
+use the same current room and connection identity.
 
 ## What done means
 
-Exercise the participant list, shared cursors, and following through real
-linked viewer windows. Verify that the controls and overlays reflect a
-participant leaving or changing source. Update the showcase capability
-matrix and browser acceptance for the delivered workflow.
+Exercise remote join, authorized updates, leave and reconnect from the
+showcase viewer. Verify that updates from an expired session are refused,
+and show that standalone viewing and embedding still work without
+collaboration sign-in. Update the capability matrix and browser acceptance
+for the remote workflow.
