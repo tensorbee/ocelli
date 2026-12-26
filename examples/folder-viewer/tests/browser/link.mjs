@@ -110,7 +110,7 @@ function slice({ sop, series, number, instance, position, orientation }) {
 }
 
 /** Series 1 and 3 axial at z = 0 to 3, series 2 coronal at y = 0 to 24, rows covering z 31 to 0. */
-export function writeFolder(folder) {
+export function writeFolder(folder, { tiedInstances = false, reverseNames = false } = {}) {
   const series = [
     { number: 1, orientation: "1\\0\\0\\0\\1\\0", position: (k) => `0\\0\\${k}` },
     { number: 2, orientation: "1\\0\\0\\0\\0\\-1", position: (k) => `0\\${k * 8}\\31` },
@@ -122,11 +122,11 @@ export function writeFolder(folder) {
         sop: `2.25.2090${number}${k}`,
         series: `2.25.2090${number}`,
         number,
-        instance: k + 1,
+        instance: tiedInstances ? 1 : k + 1,
         position: position(k),
         orientation,
       });
-      writeFileSync(join(folder, `s${number}-${k}.dcm`), bytes);
+      writeFileSync(join(folder, `s${number}-${reverseNames ? 3 - k : k}.dcm`), bytes);
     }
   }
 }

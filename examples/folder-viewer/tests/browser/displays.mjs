@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +12,7 @@ import { observeServedAssets, receiptPrefix } from "./workflow-case-receipts.mjs
 import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
 import { writeFolder } from "./link.mjs";
+import { createRoomServer } from "../../../collaboration-server/rooms.mjs";
 
 /* global displayBinding, localStorage, markChanged, sharedMarks */
 
@@ -34,6 +37,9 @@ export const displayAnnotationCase = {
 };
 export const displayPresenceCase = {
   ...displayCase, workflow: "display-participant-follow", case: "local-linked-presence-follow", control: "#display-presence",
+};
+export const displayRoomCase = {
+  ...displayCase, workflow: "remote-collaboration-room", case: "authenticated-remote-viewer-room", control: "#room-create",
 };
 const PHOTO = '.cell[data-cell="0"] canvas.view';
 
@@ -501,6 +507,188 @@ async function displayPresence(page, primary, target, url) {
   return { action, witness: { roster: [1, 2, 3], frameWithoutThirdPeer: 1, followedFrame: 0,
     followedInvert: true, localCamera: true, cursorAligned: true, afterLeave: 2, freshIdentity: true,
     sourceReplaced: true, refusedWrongSource: true, resumedRoomFrame: 0, recoveredPreview: true } };
+}
+
+async function roomPanel(page) {
+  await page.locator("#ribbon-tab-compare").click();
+  if (await page.locator("#room-panel").isHidden()) await page.locator("#room-controls").click();
+}
+
+async function roomStatus(page, phrase) {
+  try {
+    await page.waitForFunction((text) => document.getElementById("room-status").textContent.includes(text), phrase);
+  } catch (cause) {
+    throw new Error(`Expected room status "${phrase}", saw "${await page.locator("#room-status").textContent()}"`, { cause });
+  }
+}
+
+async function localPort() {
+  const socket = createServer();
+  socket.listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const { port } = socket.address();
+  socket.close();
+  await once(socket, "close");
+  return port;
+}
+
+async function remoteRoom(browser, binary, standaloneUrl) {
+  const first = await browser.newContext();
+  const second = await browser.newContext();
+  const folder = await mkdtemp(join(tmpdir(), "ocelli-room-source-"));
+  const renamed = await mkdtemp(join(tmpdir(), "ocelli-room-renamed-"));
+  const viewerPort = await localPort();
+  const origin = "http://127.0.0.1:" + viewerPort;
+  let elapsed = 0;
+  const rooms = createRoomServer({ origins: [origin], now: () => Date.now() + elapsed });
+  rooms.listen(0, "127.0.0.1");
+  await once(rooms, "listening");
+  let hosted;
+  try {
+    const standalone = await first.newPage();
+    standalone.setDefaultTimeout(15000);
+    await standalone.goto(standaloneUrl);
+    await standalone.locator("#source-synthetic").click();
+    await frame(standalone, 0);
+    await roomPanel(standalone);
+    await roomStatus(standalone, "no remote collaboration service");
+    assert.equal(await standalone.locator("#room-create").isDisabled(), true);
+    await frame(standalone, 0);
+    await standalone.close();
+
+    const service = "http://127.0.0.1:" + rooms.address().port;
+    hosted = await startViewer(binary, { OCELLI_PORT: String(viewerPort), OCELLI_COLLABORATION_ORIGIN: service });
+    const host = await first.newPage();
+    const guest = await second.newPage();
+    for (const viewer of [host, guest]) {
+      viewer.setDefaultTimeout(15000);
+      await viewer.goto(hosted.url);
+    }
+    await host.locator("#source-synthetic").click();
+    await frame(host, 0);
+    await roomPanel(host);
+    await roomStatus(host, "Open the same local stack");
+    const action = await observeImagesControl(host, hosted.url, host, displayRoomCase.control);
+    let releaseCreate;
+    const heldCreate = new Promise((resolve) => { releaseCreate = resolve; });
+    await host.route(service + "/create", async (route) => {
+      await heldCreate;
+      await route.continue();
+    }, { times: 1 });
+    await Promise.all([
+      host.waitForRequest(service + "/create"),
+      host.locator("#room-create").click(),
+    ]);
+    await host.locator("#scrub").fill("1");
+    await frame(host, 1);
+    releaseCreate();
+    await roomStatus(host, "can be used once");
+    const roomCode = () => host.locator("#room-share input").inputValue();
+    const joinRoom = async (code) => {
+      await roomPanel(guest);
+      await guest.locator("#room-code").fill(code);
+      await guest.locator("#room-join").click();
+    };
+
+    writeFolder(folder, { tiedInstances: true });
+    await guest.locator("#folder").setInputFiles(folder);
+    await guest.waitForFunction(() => Boolean(activeViewport()?.paintedImage));
+    await joinRoom(await roomCode());
+    await roomStatus(guest, "rejected the source");
+    assert.equal(await guest.locator("#room-leave").isHidden(), true);
+    await guest.locator("#source-synthetic").click();
+    await frame(guest, 0);
+    await joinRoom(await roomCode());
+    await roomStatus(guest, "Remote collaboration is connected");
+    await frame(guest, 1);
+
+    for (const viewer of [host, guest]) {
+      await viewer.locator("#sidebar-tab-annotations").click();
+      await viewer.locator("#share-annotations").check();
+      await presencePanel(viewer);
+      await viewer.locator("#display-presence").check();
+    }
+    await presenceRoster(host, 2);
+    await presenceRoster(guest, 2);
+    await markText(host, "Remote mark", { x: 67, y: 55 });
+    await waitForMarks(guest, ["Remote mark"]);
+    const at = await host.evaluate(() => imageToClient(activeViewport(), { x: 65, y: 40 }));
+    await host.locator(PHOTO).dispatchEvent("pointermove", { clientX: at.x, clientY: at.y, pointerId: 1 });
+    await guest.locator(".presence-cursors circle").waitFor({ state: "visible" });
+    const oldHost = await guest.locator("#presence-follow option").nth(1).getAttribute("value");
+    await guest.locator("#presence-follow").selectOption(oldHost);
+    await host.locator("#display-presence").uncheck();
+    await guest.waitForFunction(() => document.getElementById("presence-follow").value === "" &&
+      document.querySelectorAll("#presence-list li").length === 1, null, { timeout: 5000 });
+    await host.locator("#display-presence").check();
+    await presenceRoster(guest, 2);
+    assert.notEqual(await guest.locator("#presence-follow option").nth(1).getAttribute("value"), oldHost);
+    await host.locator("#ribbon-tab-image").click();
+    await host.locator("#invert").click();
+    await frame(guest, 1, true);
+
+    await roomPanel(guest);
+    await guest.locator("#room-leave").click();
+    await roomStatus(guest, "Remote collaboration ended");
+    await waitForMarks(guest, []);
+    await frame(guest, 1, true);
+    await host.locator("#scrub").fill("2");
+    await frame(host, 2, true);
+    await markText(host, "Added during absence", { x: 58, y: 44 });
+    await roomPanel(host);
+    await host.locator("#room-invite").click();
+    await host.locator("#room-invite").waitFor({ state: "visible" });
+    await host.waitForFunction(() => !document.getElementById("room-invite").disabled);
+    await joinRoom(await roomCode());
+    await roomStatus(guest, "Remote collaboration is connected");
+    await frame(guest, 2, true);
+    assert.equal(await guest.locator("#display-presence").isChecked(), false);
+    assert.equal(await guest.locator("#share-annotations").isChecked(), false);
+    await guest.locator("#sidebar-tab-annotations").click();
+    await guest.locator("#share-annotations").check();
+    await waitForMarks(guest, ["Added during absence"]);
+
+    await guest.route(service + "/exchange", (route) => route.abort("internetdisconnected"));
+    await guest.waitForFunction(() => document.getElementById("room-leave").hidden);
+    await frame(guest, 2, true);
+    await guest.unroute(service + "/exchange");
+    assert.equal(await host.locator("#room-leave").isHidden(), false);
+    await host.locator("#room-invite").click();
+    await host.waitForFunction(() => !document.getElementById("room-invite").disabled);
+    await joinRoom(await roomCode());
+    await roomStatus(guest, "Remote collaboration is connected");
+    elapsed += 31_000;
+    await roomStatus(guest, "membership has expired");
+    await roomStatus(host, "membership has expired");
+    await frame(guest, 2, true);
+
+    writeFolder(renamed, { tiedInstances: true, reverseNames: true });
+    await writeFile(join(renamed, "workspace-notes.txt"), "Synthetic sidecar for source admission.");
+    await host.locator("#folder").setInputFiles(folder);
+    await guest.locator("#folder").setInputFiles(renamed);
+    await host.waitForFunction(() => activeViewport()?.paintedImage?.file.name === "s1-0.dcm");
+    await guest.waitForFunction(() => activeViewport()?.paintedImage?.file.name === "s1-0.dcm");
+    await roomPanel(host);
+    await host.locator("#room-create").click();
+    await roomStatus(host, "can be used once");
+    await joinRoom(await roomCode());
+    await roomStatus(guest, "Remote collaboration is connected");
+    await guest.waitForFunction(() => activeViewport()?.paintedImage?.file.name === "s1-3.dcm");
+    await guest.locator("#source-synthetic").click();
+    await guest.waitForFunction(() => document.getElementById("room-leave").hidden);
+    await frame(guest, 0);
+    return { action, witness: { independentContexts: 2, standaloneFrame: 0, joinedFrame: 1,
+      inverted: true, mark: "Remote mark", cursor: true, roster: 2,
+      wrongSourceRefused: true, leftFrame: 1, rejoinedFrame: 2, expiredFrame: 2,
+      droppedGuest: true, renamedSource: true, replacedSource: true, remoteOptOut: true,
+      replayedMark: "Added during absence" } };
+  } finally {
+    await Promise.all([first.close(), second.close()]);
+    if (hosted) await stopByPid(hosted.pid);
+    rooms.close();
+    await rm(folder, { recursive: true, force: true });
+    await rm(renamed, { recursive: true, force: true });
+  }
 }
 
 async function refuseMovedLinkedRestore(page) {
@@ -1093,6 +1281,7 @@ async function run() {
       await unsupported.getByRole("status").filter({ hasText: "Display capabilities are unavailable" }).waitFor();
       assert.equal(await unsupported.locator("#display-report-facts").isHidden(), true);
       await unsupported.close();
+      const room = await remoteRoom(browser, binary, server.url);
       if (runId) {
         const source = await readFile(binary);
         const identity = { runId, servedAssetsSha256, binarySha256: createHash("sha256").update(source).digest("hex") };
@@ -1107,6 +1296,7 @@ async function run() {
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayReportCase.workflow, ...report }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayAnnotationCase.workflow, ...annotations }));
         console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayPresenceCase.workflow, ...presence }));
+        console.log(receiptPrefix + JSON.stringify({ ...identity, workflow: displayRoomCase.workflow, ...room }));
       }
     }
     console.log(`F-136 ${physical ? "physical displays" : "virtual displays"}: permission, enumeration, opening, placement and restoration passed in Chromium ${browser.version()}.`);
@@ -1114,6 +1304,7 @@ async function run() {
     console.log(`F-137 linked window frame, window and polarity checks passed in Chromium ${browser.version()}.`);
     console.log(`F-155 annotation privacy, merge, removal and room checks passed in Chromium ${browser.version()}.`);
     console.log(`F-156 participant, cursor and Follow checks passed in Chromium ${browser.version()}.`);
+    if (!physical) console.log(`F-157 remote collaboration passed in independent Chromium ${browser.version()} contexts.`);
   } finally {
     await browser?.close();
     stopByPid(server.pid);
@@ -1121,6 +1312,14 @@ async function run() {
 }
 
 export function verifyDisplayWitness(witness, workflow = displayCase.workflow) {
+  if (workflow === displayRoomCase.workflow) {
+    assert.deepEqual(witness, { independentContexts: 2, standaloneFrame: 0, joinedFrame: 1,
+      inverted: true, mark: "Remote mark", cursor: true, roster: 2,
+      wrongSourceRefused: true, leftFrame: 1, rejoinedFrame: 2, expiredFrame: 2,
+      droppedGuest: true, renamedSource: true, replacedSource: true, remoteOptOut: true,
+      replayedMark: "Added during absence" });
+    return;
+  }
   if (workflow === displayPresenceCase.workflow) {
     assert.deepEqual(witness, { roster: [1, 2, 3], frameWithoutThirdPeer: 1, followedFrame: 0,
       followedInvert: true, localCamera: true, cursorAligned: true, afterLeave: 2, freshIdentity: true,
@@ -1170,7 +1369,7 @@ export function normalizeDisplays(stdout, { before, after, status: exit, signal 
   assert.equal(before.invocation, displayCase.invocation);
   assert.equal(before.script, displayCase.script);
   const packets = stdout.split(/\r?\n/u).filter((line) => line.startsWith(receiptPrefix));
-  const definitions = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase, displayPresenceCase];
+  const definitions = [displayCase, displayLinkCase, displayReportCase, displayAnnotationCase, displayPresenceCase, displayRoomCase];
   assert.equal(packets.length, definitions.length);
   const viewerEvidence = packets.map((packet, index) => {
     const { workflow, action, witness, ...identity } = JSON.parse(packet.slice(receiptPrefix.length));

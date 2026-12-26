@@ -1,3 +1,5 @@
+import { localRoomChannel, type RoomChannel, type RoomChannelFactory } from "./remote-room.js";
+
 export type AnnotationFrame = { readonly file: number; readonly frame: number };
 export type AnnotationOperation = AnnotationFrame & {
   readonly id: string;
@@ -32,25 +34,30 @@ export function connectSharedAnnotations(
   room: string,
   admit: (record: AnnotationOperation) => boolean,
   apply: (record: AnnotationOperation) => void,
+  openChannel: RoomChannelFactory = localRoomChannel,
 ) {
   const replica = create(crypto.randomUUID());
   if (!replica) return null;
-  let channel: BroadcastChannel;
+  let channel: RoomChannel;
   try {
-    channel = new BroadcastChannel("ocelli.annotations." + room);
+    channel = openChannel("ocelli.annotations." + room);
   } catch (error) {
     replica.free();
     throw error;
   }
   const wire = new Map<string, string>();
   let closed = false;
-  function send(operation: string) {
-    channel.postMessage({ version: VERSION, kind: "operation", operation });
+  function packet(operation: string) {
+    return { version: VERSION, kind: "operation", operation };
+  }
+  function* replay() {
+    for (const operation of wire.values()) yield packet(operation);
   }
   channel.onmessage = ({ data }) => {
     if (closed || data?.version !== VERSION) return;
     if (data.kind === "join") {
-      for (const operation of wire.values()) send(operation);
+      if (channel.replay) channel.replay(replay());
+      else for (const message of replay()) channel.postMessage(message);
     } else if (data.kind === "operation") {
       const record = decode(data.operation);
       if (!record || !admit(record) || !replica.merge(data.operation as string)) return;
@@ -63,9 +70,8 @@ export function connectSharedAnnotations(
     publish(record: AnnotationOperation): boolean {
       if (closed) return false;
       const encoded = replica.publish(record.file, record.frame, record.id, record.group ?? undefined);
-      if (encoded === undefined) return false;
+      if (encoded === undefined || channel.postMessage(packet(encoded)) === false) return false;
       wire.set(record.id, encoded);
-      send(encoded);
       return true;
     },
     close(): void {

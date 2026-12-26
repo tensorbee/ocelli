@@ -292,6 +292,11 @@ pub fn serve() -> std::io::Result<()> {
     let wado = std::env::var_os("OCELLI_VIEWER_WADO_URI_URL");
     let dicomweb =
         crate::dicomweb::viewer_dicomweb_config_from_os(studies.as_deref(), wado.as_deref())?;
+    let room_origin = match std::env::var("OCELLI_COLLABORATION_ORIGIN") {
+        Ok(origin) => Some(collaboration_origin(&origin)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err(invalid_collaboration_origin()),
+    };
     let listener = TcpListener::bind(("127.0.0.1", chosen_port()?))?;
     let addr = listener.local_addr()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -304,7 +309,7 @@ pub fn serve() -> std::io::Result<()> {
     std::io::stdout().flush()?;
     serve_on_in(
         listener,
-        Arc::new(ServeContext::configured(viewer, dicomweb)),
+        Arc::new(ServeContext::configured(viewer, dicomweb, room_origin)),
     )
 }
 
@@ -373,6 +378,7 @@ pub fn serve_on(listener: TcpListener, viewer: Arc<Viewer>) -> std::io::Result<(
 struct ServeContext {
     viewer: Arc<Viewer>,
     dicomweb: Option<crate::dicomweb::ViewerDicomwebConfig>,
+    room_origin: Option<String>,
     main_policy: Option<String>,
 }
 
@@ -381,6 +387,7 @@ impl ServeContext {
         Self {
             viewer,
             dicomweb: None,
+            room_origin: None,
             main_policy: None,
         }
     }
@@ -388,23 +395,52 @@ impl ServeContext {
     fn configured(
         viewer: Arc<Viewer>,
         dicomweb: Option<crate::dicomweb::ViewerDicomwebConfig>,
+        room_origin: Option<String>,
     ) -> Self {
         // The armed page's policy is computed over the armed page text, the
         // bytes with the injected bootstrap, so the inline hashes cover it.
         // The unarmed page's bytes and its policy are unchanged.
-        let main_policy = dicomweb.as_ref().map(|config| {
-            crate::csp::configured_main_policy(
-                served_page_source(HtmlPage::Image),
-                std::slice::from_ref(&config.connect_origin),
-                true,
-            )
+        let mut origins = Vec::new();
+        if let Some(config) = &dicomweb {
+            origins.push(config.connect_origin.clone());
+        }
+        if let Some(origin) = &room_origin
+            && !origins.contains(origin)
+        {
+            origins.push(origin.clone());
+        }
+        let main_policy = (!origins.is_empty()).then(|| {
+            crate::csp::configured_main_policy(served_page_source(HtmlPage::Image), &origins, true)
         });
         Self {
             viewer,
             dicomweb,
+            room_origin,
             main_policy,
         }
     }
+}
+
+fn invalid_collaboration_origin() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "OCELLI_COLLABORATION_ORIGIN requires an exact HTTPS origin or a loopback HTTP origin",
+    )
+}
+
+fn collaboration_origin(value: &str) -> std::io::Result<String> {
+    let origin = crate::dicomweb::validate_full_http_url(value)
+        .map_err(|()| invalid_collaboration_origin())?;
+    let loopback = ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
+        origin == *host
+            || origin
+                .strip_prefix(host)
+                .is_some_and(|port| port.starts_with(':'))
+    });
+    if origin != value || (!origin.starts_with("https://") && !loopback) {
+        return Err(invalid_collaboration_origin());
+    }
+    Ok(origin)
 }
 
 /// Accept connections on an existing listener. Does not print.
@@ -439,6 +475,7 @@ fn handle_connection_in(stream: TcpStream, context: &ServeContext) -> std::io::R
         stream,
         &context.viewer,
         context.dicomweb.as_ref(),
+        context.room_origin.as_deref(),
         context.main_policy.as_deref(),
     )
 }
@@ -469,7 +506,15 @@ fn chosen_port() -> std::io::Result<u16> {
 /// Returns an I/O error when the socket fails before a response is written.
 pub fn handle_connection(stream: TcpStream) -> std::io::Result<()> {
     let viewer = Viewer::new(ViewerConfig { cache_bytes: 0 });
-    connection_session(stream, &viewer, Duration::from_secs(60), true, None, None)
+    connection_session(
+        stream,
+        &viewer,
+        Duration::from_secs(60),
+        true,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Serve requests on one connection until it closes or sits idle.
@@ -481,7 +526,7 @@ pub fn handle_connection(stream: TcpStream) -> std::io::Result<()> {
 /// Returns an I/O error when the socket fails before a response is written.
 /// A clean end of stream after a response is success.
 pub fn handle_connection_with(stream: TcpStream, viewer: &Viewer) -> std::io::Result<()> {
-    handle_connection_view(stream, viewer, None, None)
+    handle_connection_view(stream, viewer, None, None, None)
 }
 
 /// Connection handling body keyed on the viewer. The optional dicomweb config enables the GET
@@ -495,6 +540,7 @@ fn handle_connection_view(
     mut stream: TcpStream,
     viewer: &Viewer,
     dicomweb: Option<&crate::dicomweb::ViewerDicomwebConfig>,
+    room_origin: Option<&str>,
     main_policy: Option<&str>,
 ) -> std::io::Result<()> {
     if !viewer.acquire_connection() {
@@ -517,7 +563,15 @@ fn handle_connection_view(
         return Ok(());
     }
     let _guard = ConnectionGuard { viewer };
-    connection_session(stream, viewer, READ_TIMEOUT, false, dicomweb, main_policy)
+    connection_session(
+        stream,
+        viewer,
+        READ_TIMEOUT,
+        false,
+        dicomweb,
+        room_origin,
+        main_policy,
+    )
 }
 
 struct ConnectionGuard<'a> {
@@ -536,6 +590,7 @@ fn connection_session(
     read_timeout: Duration,
     one_request: bool,
     dicomweb: Option<&crate::dicomweb::ViewerDicomwebConfig>,
+    room_origin: Option<&str>,
     main_policy: Option<&str>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(read_timeout))?;
@@ -573,38 +628,42 @@ fn connection_session(
             counted: request.body_counted,
             slot: request.body_slot.take(),
         };
-        let (mut reply, home) = if request.method == "GET" && request.path == "/dicweb/config" {
-            match dicomweb {
-                Some(config) => {
-                    let reply = dicweb_json_reply(&serde_json::json!({
-                        "studiesServiceUrl": config.studies_service_url,
-                        "wadoUriUrl": config.wado_uri_url,
-                    }));
-                    retire_request_body(&charge, request.body);
-                    (reply, None)
+        let (mut reply, home) =
+            if request.method == "GET" && request.path == "/collaboration/config" {
+                retire_request_body(&charge, request.body);
+                (dicweb_json_reply(&serde_json::json!(room_origin)), None)
+            } else if request.method == "GET" && request.path == "/dicweb/config" {
+                match dicomweb {
+                    Some(config) => {
+                        let reply = dicweb_json_reply(&serde_json::json!({
+                            "studiesServiceUrl": config.studies_service_url,
+                            "wadoUriUrl": config.wado_uri_url,
+                        }));
+                        retire_request_body(&charge, request.body);
+                        (reply, None)
+                    }
+                    None => {
+                        // An unconfigured viewer still answers the page's silent
+                        // probe, with a JSON null body instead of a missing route,
+                        // so a page load never logs a 404 for it.
+                        let reply = dicweb_json_reply(&serde_json::Value::Null);
+                        retire_request_body(&charge, request.body);
+                        (reply, None)
+                    }
                 }
-                None => {
-                    // An unconfigured viewer still answers the page's silent
-                    // probe, with a JSON null body instead of a missing route,
-                    // so a page load never logs a 404 for it.
-                    let reply = dicweb_json_reply(&serde_json::Value::Null);
-                    retire_request_body(&charge, request.body);
-                    (reply, None)
-                }
-            }
-        } else if request.method == "POST"
-            && (request.path == "/dicweb/qido" || request.path == "/dicweb/instance")
-            && dicomweb.is_none()
-        {
-            // A local-only viewer refuses the native DICOMweb POST routes
-            // with a 404. The page never shows the remote source without a
-            // configured service, so the native parser is not reachable
-            // through them.
-            retire_request_body(&charge, request.body);
-            (text_reply(404, None, "not found"), None)
-        } else {
-            route(viewer, request, Some(&stream), &mut charge)
-        };
+            } else if request.method == "POST"
+                && (request.path == "/dicweb/qido" || request.path == "/dicweb/instance")
+                && dicomweb.is_none()
+            {
+                // A local-only viewer refuses the native DICOMweb POST routes
+                // with a 404. The page never shows the remote source without a
+                // configured service, so the native parser is not reachable
+                // through them.
+                retire_request_body(&charge, request.body);
+                (text_reply(404, None, "not found"), None)
+            } else {
+                route(viewer, request, Some(&stream), &mut charge)
+            };
         drop(charge);
         let write_started = profiling().then(Instant::now);
         let written = write_reply(&mut stream, &reply, !close, main_policy);
@@ -7552,6 +7611,29 @@ mod tests {
     }
 
     #[test]
+    fn collaboration_config_accepts_only_exact_secure_or_loopback_origins() {
+        for origin in [
+            "https://rooms.example:8443",
+            "http://127.0.0.1:4317",
+            "http://localhost:4317",
+        ] {
+            assert_eq!(
+                super::collaboration_origin(origin).ok().as_deref(),
+                Some(origin)
+            );
+        }
+        for invalid in [
+            "https://rooms.example/",
+            "https://rooms.example/api",
+            "https://user@rooms.example",
+            "https://rooms.example?key=1",
+            "http://rooms.example",
+        ] {
+            assert!(super::collaboration_origin(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn configured_context_serves_config_and_the_configured_main_policy_only_on_the_image_page()
     -> Result<(), String> {
         let config = match crate::dicomweb::viewer_dicomweb_config_from_pair(
@@ -7569,6 +7651,7 @@ mod tests {
                 cache_bytes: 1024 * 1024,
             })),
             Some(config),
+            Some(String::from("https://rooms.example")),
         ));
         std::thread::spawn(move || {
             let _ = serve_on_in(listener, served);
@@ -7584,6 +7667,10 @@ mod tests {
         {
             return Err("the dicomweb config did not match the pair".to_owned());
         }
+        let (status, _, room_body) = get_once(addr, "/collaboration/config")?;
+        if !status.starts_with("HTTP/1.1 200") || room_body != br#""https://rooms.example""# {
+            return Err("the collaboration config did not match the configured origin".to_owned());
+        }
 
         for path in ["/", "/index.html"] {
             let (status, headers, _) = get_once(addr, path)?;
@@ -7594,7 +7681,10 @@ mod tests {
                 .ok_or_else(|| format!("{path} had no policy"))?;
             let expected = crate::csp::configured_main_policy(
                 PAGE,
-                &[String::from("https://pacs.example:8443")],
+                &[
+                    String::from("https://pacs.example:8443"),
+                    String::from("https://rooms.example"),
+                ],
                 true,
             );
             if policy != expected {
@@ -7639,6 +7729,10 @@ mod tests {
         }
         if body != b"null" {
             return Err("the unconfigured config probe was not a JSON null body".to_owned());
+        }
+        let (status, _, body) = get_once(addr, "/collaboration/config")?;
+        if !status.starts_with("HTTP/1.1 200") || body != b"null" {
+            return Err("the unconfigured collaboration config was not JSON null".to_owned());
         }
         // The native DICOMweb POST routes do not exist without a configured
         // service, so the native parser is not reachable in local-only mode.

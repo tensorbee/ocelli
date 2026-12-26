@@ -1,7 +1,8 @@
+export { canonicalRoomSource, connectRemoteRoom } from "./remote-room.js";
 export { connectDisplayPresence } from "./display-presence.js";
 export { connectSharedAnnotations } from "./shared-annotations.js";
 import type { DisplaySessionTicket } from "./display-session.js";
-export { connectDisplaySession, loadAnnotationReplica, loadDisplayReplica, samePresentation } from "./display-session.js";
+export { connectDisplaySession, displayRoomSeed, loadAnnotationReplica, loadDisplayReplica, samePresentation } from "./display-session.js";
 export { manageDisplayReport } from "./display-report.js";
 
 export type ManagedScreen = Screen & EventTarget & {

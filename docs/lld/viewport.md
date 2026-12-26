@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155, F-156
-**Last updated:** 2026-12-25
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283, F-253, F-255, F-254, F-256, F-251, F-261, F-257, F-300, F-301, F-305, F-323, F-324, F-325, F-328, F-127, F-136, F-137, F-138, F-154, F-155, F-156, F-157
+**Last updated:** 2026-12-26
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -806,6 +806,35 @@ the usual presentation replica still merges room changes, and its paint
 is suppressed. A followed paint does not become an authored presence edit.
 Stopping Follow aborts its pending preview. Leaving the room or replacing
 the source removes the overlay and closes the presence channel.
+
+F-157 adds an optional remote transport beside the same-origin channels.
+The native viewer validates an exact room service origin and includes
+it in the image page's connection policy when configured. Compare fetches
+that origin when a reader opens Remote collaboration. Each reader opens
+an admitted local grayscale stack. The browser sorts its distinct files
+by their SHA-256 digests and hashes that ordered manifest. Only indexed local
+grayscale images supply files for admission. Each series uses its earliest
+canonical file and frame as its identity. The actual selected frame must
+admit a scalar window. The service
+checks the resulting digest before it consumes an invitation. That order
+also defines the shared file ordinals. Viewers keep their own file objects.
+
+The Node service keeps room state, pending invitations, member credentials
+and bounded relay queues in memory. The owner can issue a single active,
+single-use invitation. Joining consumes it and issues a fresh bearer
+credential bound to the viewer origin. Each exchange checks membership
+before admitting messages or refreshing liveness. Annotation and presence
+subscriptions use fresh epochs. A replaced subscription discards old
+queued records and rejects old in-flight replies. The relay sends a
+presence departure on opt-out and coalesces queued
+cursor snapshots, and the browser paces annotation history replay.
+The service stops delivery
+on explicit departure, 30 seconds of silence or the four-hour room limit.
+The owner leaving ends the room. Each browser still validates the records
+through the existing display, annotation and presence adapters. Source
+replacement, an expired membership or leaving closes those adapters and
+cancels pending work. A new invitation starts fresh membership. The viewer
+uses its own selected source throughout.
 
 F-138's Inspect report reads ScreenDetails on request in each window. It
 reports the current display label, CSS dimensions, pixel ratio, colour

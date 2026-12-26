@@ -1041,6 +1041,9 @@
   #display-panel[hidden], #presence-panel[hidden] { display: none; }
   #presence-status { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
   #presence-list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; }
+  #room-panel { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0; }
+  #room-panel[hidden] { display: none; }
+  #room-status { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
   #display-choice { max-width: min(340px, 100%); }
   #display-status { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
   #layout-picker {
@@ -1321,6 +1324,17 @@
       <ul id="presence-list" aria-label="Participants"></ul>
       <label for="presence-follow">Follow participant</label>
       <select id="presence-follow" disabled><option value="">No one</option></select>
+    </div>
+    <button type="button" id="room-controls" aria-expanded="false" aria-controls="room-panel">Remote collaboration</button>
+    <div id="room-panel" hidden>
+      <button type="button" id="room-create" disabled>Create room</button>
+      <label for="room-code">Invitation</label>
+      <input type="text" id="room-code" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" size="17" disabled>
+      <button type="button" id="room-join" disabled>Join room</button>
+      <button type="button" id="room-invite" hidden>Issue invitation</button>
+      <label id="room-share" hidden>Share this code <input type="text" readonly size="32"></label>
+      <button type="button" id="room-leave" hidden>Leave room</button>
+      <p id="room-status" role="status"></p>
     </div>
   </div>
   <div role="tabpanel" id="ribbon-panel-inspect" aria-labelledby="ribbon-tab-inspect" class="ribbon-panel" hidden>
@@ -10604,7 +10618,9 @@ async function probeFiles(files, generation) {
 function markChanged(file) {
   if (changedFiles.has(file)) return;
   changedFiles.add(file);
-  if (displayBinding?.vp.paintedImage?.file === file) {
+  if (displayBinding?.room && displayBinding.files.includes(file)) {
+    closeDisplaySession();
+  } else if (displayBinding?.vp.paintedImage?.file === file) {
     stopDisplayPresence(displayBinding);
     syncPresenceControls();
   }
@@ -25257,14 +25273,21 @@ document.getElementById("mpr-preset").addEventListener("click", () => {
 // The room holds presentation deltas, while each page owns its files and draws.
 function closeDisplaySession() {
   if (!displayBinding) return;
+  const room = displayBinding.room;
   stopDisplayPresence(displayBinding);
   displayBinding.apply?.abort();
   displayBinding.session.close();
   displayBinding = null;
   stopSharingMarks();
+  room?.close();
   document.getElementById("share-annotations").disabled = true;
   document.getElementById("display-link").checked = false;
+  document.getElementById("display-link").disabled = false;
   syncPresenceControls();
+  if (room) {
+    syncRoomControls();
+    roomStatus.textContent = "Remote collaboration ended.";
+  }
 }
 
 function displayStack(vp, image) {
@@ -25275,21 +25298,24 @@ function displayStack(vp, image) {
 
 function displayPresentation(binding, image, paintedKey) {
   const { vp, files } = binding;
-  if (!displayStack(vp, image) || !vp.shownWindow ||
-      !vp.shownWindow.center || !vp.shownWindow.width) return null;
+  if (!displayStack(vp, image) || !vp.shownWindow) return null;
+  const center = Number(vp.shownWindow.center);
+  const width = Number(vp.shownWindow.width);
+  if (!Number.isFinite(center) || !Number.isFinite(width) || width <= 0) return null;
   const file = files.indexOf(image.file);
-  const series = displaySeriesIdentity(files, seriesByKey.get(image.seriesKey));
+  const series = displaySeriesIdentity(binding, seriesByKey.get(image.seriesKey));
   if (file < 0 || !series) return null;
   return {
     file, frame: image.frame, series,
-    center: Number(vp.shownWindow.center), width: Number(vp.shownWindow.width),
+    center, width,
     fn: vp.shownWindow.fn, invert: paintedKey.split("\0")[3] === "1",
   };
 }
 
-function displaySeriesIdentity(files, series) {
+function displaySeriesIdentity(binding, series) {
+  if (binding.seriesIdentities) return binding.seriesIdentities.get(series?.key) ?? null;
   const first = series?.images[0];
-  const file = first ? files.indexOf(first.file) : -1;
+  const file = first ? binding.files.indexOf(first.file) : -1;
   return file < 0 ? null : { file, frame: first.frame };
 }
 
@@ -25381,7 +25407,7 @@ function admitDisplayPresence(binding, snapshot) {
       displayStack(vp, selected.image) ? selected : null;
   };
   const selected = admitted(presentation);
-  if (!selected || !sameDisplaySeries(displaySeriesIdentity(files, selected.series), presentation.series)) return null;
+  if (!selected || !sameDisplaySeries(displaySeriesIdentity(binding, selected.series), presentation.series)) return null;
   const point = cursor && admitted(cursor);
   if (cursor && (!point || cursor.x > point.image.info.columns || cursor.y > point.image.info.rows)) {
     return { presentation, cursor: null };
@@ -25512,7 +25538,7 @@ presenceToggle.addEventListener("change", () => {
   try {
     presence.channel = binding.module.connectDisplayPresence(ticket.room, binding.lastPainted,
       (snapshot) => admitDisplayPresence(binding, snapshot),
-      (participants) => updatePresenceParticipants(binding, presence, participants));
+      (participants) => updatePresenceParticipants(binding, presence, participants), binding.room?.channel);
     binding.presence = presence;
     syncPresenceControls();
   } catch {
@@ -25624,7 +25650,7 @@ shareAnnotations.addEventListener("change", async () => {
       cancelSupersededMark(record.key, operation.id);
       records.set(operation.id, record);
       rebuildNotes();
-    });
+    }, linked.room?.channel);
     if (!channel) throw new Error("Annotation sharing is unavailable");
     sharedMarks = { linked, records, channel };
     sharingStatus.textContent = "New marks are shared. Use Remove to delete a shared mark. Undo and Redo apply to local marks.";
@@ -25678,13 +25704,15 @@ function sameDisplaySeries(left, right) {
   return left?.file === right.file && left.frame === right.frame;
 }
 
-function admitsDisplaySource(vp, files, state) {
+function admitsDisplaySource(binding, state) {
+  const { vp, files } = binding;
   const selected = displaySelection(files, state.selection);
-  if (!selected || !displayStack(vp, selected.image) ||
-      !sameDisplaySeries(displaySeriesIdentity(files, selected.series), state.series)) return false;
+  if (!selected || !openFiles.has(selected.image.file) || changedFiles.has(selected.image.file) ||
+      !displayStack(vp, selected.image) ||
+      !sameDisplaySeries(displaySeriesIdentity(binding, selected.series), state.series)) return false;
   return [state.window_series, state.invert_series].every((scope) =>
     sameDisplaySeries(state.series, scope) || seriesList.some((series) =>
-      sameDisplaySeries(displaySeriesIdentity(files, series), scope)));
+      sameDisplaySeries(displaySeriesIdentity(binding, series), scope)));
 }
 
 function displayWindowFields(state) {
@@ -25716,7 +25744,7 @@ async function applyDisplayPresentation(binding, state, participant = "") {
   const selected = displaySelection(files, state);
   if (!selected) return;
   const { series, index, image } = selected;
-  if (!sameDisplaySeries(displaySeriesIdentity(files, series), state.series) || !displayStack(vp, image) ||
+  if (!sameDisplaySeries(displaySeriesIdentity(binding, series), state.series) || !displayStack(vp, image) ||
       !openFiles.has(image.file) || changedFiles.has(image.file)) return;
   binding.apply?.abort();
   const run = new AbortController();
@@ -25780,21 +25808,165 @@ function publishDisplayPresentation(vp, image, key, fromPeer) {
   binding.session.publish(presentation, fromPeer);
 }
 
-function bindDisplaySession(module, create, vp, files, initial) {
-  closeDisplaySession();
+function bindDisplaySession(module, create, vp, files, initial, room = null, seriesIdentities = null) {
   const binding = { module, vp, files, generation: currentGeneration, session: null, apply: null,
-    lastPainted: null, presence: null };
-  binding.session = module.connectDisplaySession(create, initial,
-    (state) => admitsDisplaySource(vp, files, state), (state) => applyDisplayPresentation(binding, state));
-  if (!binding.session) return null;
-  displayBinding = binding;
+    lastPainted: null, presence: null, room, seriesIdentities };
   binding.lastPainted = displayPresentation(binding, vp.paintedImage, vp.paintedKey);
+  binding.session = module.connectDisplaySession(create, initial,
+    (state) => admitsDisplaySource(binding, state), (state) => applyDisplayPresentation(binding, state), room?.channel,
+    room && !room.created ? binding.lastPainted ?? undefined : undefined);
+  if (!binding.session) return null;
+  closeDisplaySession();
+  displayBinding = binding;
   syncPresenceControls();
   stopSharingMarks();
   document.getElementById("share-annotations").disabled = false;
-  document.getElementById("display-link").checked = true;
+  document.getElementById("display-link").checked = !room;
+  document.getElementById("display-link").disabled = Boolean(room);
   return binding.session;
 }
+
+const roomControls = document.getElementById("room-controls");
+const roomPanel = document.getElementById("room-panel");
+const roomCreate = document.getElementById("room-create");
+const roomJoin = document.getElementById("room-join");
+const roomCode = document.getElementById("room-code");
+const roomInvite = document.getElementById("room-invite");
+const roomShare = document.getElementById("room-share");
+const roomLeave = document.getElementById("room-leave");
+const roomStatus = document.getElementById("room-status");
+let roomOrigin = null;
+let roomPending = false;
+
+function syncRoomControls() {
+  const room = displayBinding?.room;
+  roomCreate.disabled = !roomOrigin || roomPending || Boolean(room);
+  roomJoin.disabled = roomCreate.disabled;
+  roomCode.disabled = roomCreate.disabled;
+  roomInvite.hidden = !room?.created;
+  roomLeave.hidden = !room;
+  roomLeave.textContent = room?.created ? "End room" : "Leave room";
+  if (!room) {
+    roomShare.hidden = true;
+    roomShare.querySelector("input").value = "";
+  }
+}
+
+roomControls.addEventListener("click", async () => {
+  roomPanel.hidden = !roomPanel.hidden;
+  roomControls.setAttribute("aria-expanded", String(!roomPanel.hidden));
+  if (roomPanel.hidden || roomOrigin) return;
+  try {
+    const response = await fetch("/collaboration/config", { cache: "no-store" });
+    const origin = response.ok && await response.json();
+    roomOrigin = typeof origin === "string" ? origin : null;
+  } catch {
+    roomOrigin = null;
+  }
+  syncRoomControls();
+  roomStatus.textContent = roomOrigin ? "Open the same local stack in each viewer before joining."
+    : "This viewer has no remote collaboration service configured.";
+});
+
+function showRoomInvite(invite) {
+  roomShare.querySelector("input").value = invite.code;
+  roomShare.hidden = false;
+  roomStatus.textContent = "This invitation can be used once within five minutes.";
+}
+
+function roomSourceImage(image) {
+  return image.info.monochrome && drawable(image.info) && !image.video;
+}
+
+function roomSeriesIdentities(files) {
+  const ordinals = new Map(files.map((file, index) => [file, index]));
+  const identities = new Map();
+  for (const series of seriesList) {
+    let first;
+    for (const image of series.images) {
+      const file = ordinals.get(image.file);
+      if (file === undefined || !roomSourceImage(image)) continue;
+      if (!first || file < first.file || (file === first.file && image.frame < first.frame)) {
+        first = { file, frame: image.frame };
+      }
+    }
+    if (first) identities.set(series.key, first);
+  }
+  return identities;
+}
+
+async function beginRemoteRoom(joining) {
+  if (!roomOrigin || roomPending || displayBinding?.room) return;
+  const vp = activeViewport();
+  const source = restoredSource;
+  const file = vp?.paintedImage?.file;
+  if (!source?.files.includes(file) || !displayStack(vp, vp.paintedImage) ||
+      !openFiles.has(file) || changedFiles.has(file)) {
+    roomStatus.textContent = "Open a local grayscale stack before joining a room.";
+    return;
+  }
+  const code = roomCode.value.trim();
+  if (joining && !/^[0-9a-f]{32}$/u.test(code)) {
+    roomStatus.textContent = "Enter the invitation code from the room owner.";
+    return;
+  }
+  const generation = currentGeneration;
+  const files = [...new Set(seriesList.flatMap((series) => series.images
+    .filter(roomSourceImage).map((image) => image.file)))];
+  const current = () => generation === currentGeneration && activeViewport() === vp &&
+    restoredSource === source && displayStack(vp, vp.paintedImage) &&
+    files.every((source) => openFiles.has(source) && !changedFiles.has(source));
+  roomPending = true;
+  syncRoomControls();
+  roomStatus.textContent = "Checking the local source…";
+  let room;
+  try {
+    const module = await import("/lib/display-window.js");
+    const canonical = await module.canonicalRoomSource(files, current);
+    const create = await module.loadDisplayReplica();
+    if (!current()) throw new Error("The local source changed while opening the room.");
+    const seriesIdentities = roomSeriesIdentities(canonical.files);
+    const presentation = displayPresentation({ vp, files: canonical.files, seriesIdentities }, vp.paintedImage, vp.paintedKey);
+    const seed = presentation && module.displayRoomSeed(create, presentation);
+    if (!seed) throw new Error("Choose a stack with a scalar window before opening the room.");
+    room = await module.connectRemoteRoom(roomOrigin, joining ? { source: canonical.source, code }
+      : { source: canonical.source, seed }, (reason) => {
+      if (displayBinding?.room !== room) return;
+      closeDisplaySession();
+      roomStatus.textContent = reason;
+    });
+    if (!current()) throw new Error("The local source changed while opening the room.");
+    const session = bindDisplaySession(module, create, vp, canonical.files, room.ticket, room, seriesIdentities);
+    if (!session) throw new Error("The room's presentation is unavailable on this local stack.");
+    roomCode.value = "";
+    roomStatus.textContent = "Remote collaboration is connected.";
+    if (room.initialInvite) showRoomInvite(room.initialInvite);
+    if (room.created && displayBinding.lastPainted) session.publish(displayBinding.lastPainted);
+  } catch (error) {
+    room?.close();
+    roomStatus.textContent = error instanceof Error ? error.message : "The remote room could not connect.";
+  } finally {
+    roomPending = false;
+    syncRoomControls();
+  }
+}
+
+roomCreate.addEventListener("click", () => { void beginRemoteRoom(false); });
+roomJoin.addEventListener("click", () => { void beginRemoteRoom(true); });
+roomLeave.addEventListener("click", closeDisplaySession);
+roomInvite.addEventListener("click", async () => {
+  const room = displayBinding?.room;
+  if (!room?.created) return;
+  roomInvite.disabled = true;
+  try {
+    const invite = await room.issueInvite();
+    if (displayBinding?.room === room) showRoomInvite(invite);
+  } catch {
+    if (displayBinding?.room === room) roomStatus.textContent = "The room could not issue an invitation.";
+  } finally {
+    roomInvite.disabled = false;
+  }
+});
 
 function displaySource(module) {
   const vp = activeViewport();

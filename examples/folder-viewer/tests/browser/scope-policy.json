@@ -566,6 +566,14 @@
       "leaves": [
         "display-participant-follow"
       ]
+    },
+    {
+      "fid": "F-157",
+      "sprint": "S75",
+      "kind": "workflow",
+      "leaves": [
+        "remote-collaboration-room"
+      ]
     }
   ]
 }

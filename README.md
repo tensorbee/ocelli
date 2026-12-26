@@ -34,6 +34,10 @@ configured DICOMweb service.
 - In linked viewer windows, use **Compare → Participants** to share your
   cursor, see who is present, and follow one viewer's slice, window settings,
   and inversion. Each viewer controls their own camera.
+- Use **Compare → Remote collaboration** to share a local grayscale stack
+  with someone in another browser. A self-hosted room service issues
+  single-use invitations. Each person opens the same files independently.
+  Standalone viewing and embedding work without accounts or a room service.
 - Use **Inspect → Display capabilities** to read Chrome's current screen
   metadata. DICOM Part 14 is unassessed and needs external luminance measurements.
 - Explore supported local and DICOMweb series in orthographic or oblique
