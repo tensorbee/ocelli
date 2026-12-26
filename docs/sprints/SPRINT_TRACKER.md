@@ -354,3 +354,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-154 | CRDT over viewport presentation state | S72 | 12w | not measured | 2026-12-25 |
 | F-155 | Shared annotation editing with conflict resolution | S73 | 14w | not measured | 2026-12-25 |
 | F-156 | Presence: cursors, viewport follow, participant list | S74 | 10w | not measured | 2026-12-25 |
+| F-157 | Transport, auth and session lifecycle | S75 | 11w | not measured | 2026-12-26 |

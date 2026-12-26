@@ -14,7 +14,7 @@
     "lint": "eslint .",
     "pretypecheck": "node scripts/document_wasm.mjs",
     "typecheck": "tsc --build",
-    "pretest": "node scripts/document_wasm.mjs",
+    "pretest": "node scripts/document_wasm.mjs && node --test examples/collaboration-server/rooms.test.mjs",
     "test": "vitest run",
     "dev": "bin/folder-viewer-dev.mjs",
     "dev:boundary-demo": "bin/example-dev.sh",

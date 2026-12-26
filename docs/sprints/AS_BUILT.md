@@ -11134,3 +11134,51 @@ projection and Follow ownership.
 
 **User-facing documentation.** README, Use, More and changelog explain the
 Participants control, independent camera and opting into presence.
+
+## F-157, authenticated remote collaboration, completed 2026-12-26
+
+**What was built.** Compare creates or joins an optional self-hosted room
+using single-use invitations that expire within five minutes. Both
+readers independently open byte-matching local grayscale images. The
+service uses an in-memory source fingerprint, credentials and bounded
+metadata delivery. Viewers share frames, windows and polarity. Each
+reader can opt into new-mark edits and ephemeral presence. The owner
+can end the room. A returning reader uses a fresh invitation and can
+receive current presentation and marks from readers still in the room.
+
+**HLD sections implemented.** Section 37, optional transport,
+authentication and session lifecycle outside the imaging core.
+
+**Deviations.** None new.
+
+**Crates / packages modified.** Folder viewer and browser proof. The
+optional Node.js service uses the standard library.
+
+**Tests added.** Service tests cover exact origins, invitation lifecycle,
+origin-bound membership, source matching, refusal of stale credentials
+sender identity and bounded forwarding. Adapter tests cover paced
+annotation replay and opt-in changes during an exchange.
+The real Chromium route covers a standalone viewer, independent reader
+contexts, delayed room creation, mismatched source refusal, renamed
+source files, accepted presentation, new marks, presence opt-out and Follow teardown, dropping and
+rejoining, membership expiry and replacing the source.
+
+**Fixture provenance.** The browser proof uses the existing synthetic
+grayscale stacks, with tied instance numbers and renamed fixture files
+for the series-identity control. No pixel or geometry arithmetic was added.
+
+**Verification.** The remote route ran through the built Folder viewer
+and actual optional service on loopback in Chromium 151.0.7922.34.
+The packaged React consumer also ran in Chromium without the room
+service. The display JavaScript bundle measured 19,070 bytes, up from
+14,267 in S74. The release presentation Wasm measured 128,845 bytes,
+equal to S74.
+
+**Tier coverage.** Metadata delivery is renderer-independent. The
+browser accepts and paints a local CPU grayscale stack.
+
+**LLD updated.** Viewport source admission, optional transport, member
+lifecycle, bounded delivery and the existing reducer boundaries.
+
+**User-facing documentation.** README, Use, More and changelog cover
+room setup, invitations and standalone operation.

@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Compare can create or join a room on an optional self-hosted service.
+  Single-use invitations expire within five minutes. Each reader opens the
+  same local files and can share presentation, new marks, and presence.
+
 - Compare's Participants panel lists viewers who opt into presence in a
   linked local session. Share your cursor and follow a selected viewer's
   slice, window settings, and inversion with independent camera controls.

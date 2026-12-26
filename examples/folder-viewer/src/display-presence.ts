@@ -1,3 +1,4 @@
+import { localRoomChannel, type RoomChannelFactory } from "./remote-room.js";
 import { samePresentation, type DisplayPresentation } from "./display-session.js";
 
 export type PresenceCursor = {
@@ -73,9 +74,10 @@ export function connectDisplayPresence(
   initial: DisplayPresentation,
   admit: (snapshot: Snapshot) => Snapshot | null,
   changed: (participants: readonly DisplayParticipant[]) => void,
+  openChannel: RoomChannelFactory = localRoomChannel,
 ) {
   const id = crypto.randomUUID();
-  const channel = new BroadcastChannel("ocelli.presence." + room);
+  const channel = openChannel("ocelli.presence." + room);
   const peers = new Map<string, Peer>();
   const pending = new Map<string, { nonce: string; expires: number }>();
   let presentation = initial;

@@ -1007,6 +1007,19 @@ for candidate in candidates {
     <p>In <strong>Compare → Participants</strong>, enable <strong>Share presence and cursor</strong> in each linked window that wants to participate. A shared cursor appears when the sender and receiver display the same frame. Use <strong>Follow participant</strong> to follow a viewer's slice, window settings, and inversion. Pan, zoom, rotation and flips stay local. Choose <strong>No one</strong> or navigate to stop following. Leaving, losing the source or closing the window clears its presence.</p>
     <p>On each viewer, choose <strong>Inspect → Display capabilities → Detect current display</strong>. Chrome reports the screen label, size in CSS pixels, device pixel ratio, colour depth and whether displays are extended. The report follows the window when it moves to a different display. DICOM Part 14 stays unassessed. Luminance measurements require an external instrument.</p>
   </section>
+  <section class="chapter" id="remote-collaboration">
+    <h2>Use a remote collaboration room</h2>
+    <p>Each reader opens the same local grayscale stack in Images. In <strong>Compare → Remote collaboration</strong>, choose <strong>Create room</strong> and send the code to one reader. That reader enters it in the same panel and chooses <strong>Join room</strong>. The code works once and expires within five minutes. Choose <strong>Issue invitation</strong> for each additional reader or to replace an unused code.</p>
+    <p>A room shares slice, scalar window and inversion. Use <strong>Share new marks</strong> and <strong>Share presence and cursor</strong> to opt into those features separately. Each reader keeps camera control and existing marks. <strong>Leave room</strong> returns a guest to their local stack. <strong>End room</strong> disconnects everyone. Rejoining requires a fresh invitation.</p>
+    <p>The room service compares a file fingerprint and relays presentation, shared marks and presence. It keeps room state in memory. Each person opens their own files, up to 1,024 distinct files, 64 MiB per file and 1 GiB total. Rooms support up to eight readers and expire after four hours. A lost connection requires a fresh invitation. Standalone viewers and embedded apps can run without the room service.</p>
+    <h3>Run the optional service</h3>
+    <p>Start the Node.js room service separately. For local testing, set its allowed viewer origin to your viewer's exact address. Start your viewer with <code>OCELLI_COLLABORATION_ORIGIN=http://127.0.0.1:4317</code> in its environment.</p>
+    <pre><code># Room service terminal
+OCELLI_ROOM_VIEWER_ORIGINS=http://127.0.0.1:8080 node examples/collaboration-server/rooms.mjs
+# Viewer terminal
+OCELLI_PORT=8080 OCELLI_COLLABORATION_ORIGIN=http://127.0.0.1:4317 npm run dev</code></pre>
+    <p>For other machines, publish the room listener through a trusted HTTPS reverse proxy. Set <code>OCELLI_ROOM_VIEWER_ORIGINS</code> to the exact viewer origins, separated by commas, and set <code>OCELLI_COLLABORATION_ORIGIN</code> to the room proxy's HTTPS origin. Serve the viewers over HTTPS so they can compute the local source fingerprint. Use a private network or access controls at the proxies to limit both services to your intended readers.</p>
+  </section>
   <section class="chapter" id="prompted-segmentation">
     <h2>Prompted segmentation</h2>
     <p>Open a local volume in <strong>Acquired</strong> MPR at zero slab thickness. In <strong>Segmentation</strong>, expand <strong>Prompted segmentation</strong> and choose a compatible local ONNX model up to 128 MiB. Choose <strong>Point</strong> and click a voxel, or choose <strong>Box</strong> and drag across the image. Each gesture applies a new mask. Select <strong>Propagate through volume</strong> before arming the next prompt to apply its mask across acquired slices.</p>

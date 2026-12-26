@@ -4048,6 +4048,48 @@
           "providerScope": "display-management"
         }
       ]
+    },
+    {
+      "workflow": "remote-collaboration-room",
+      "moreRow": "collaborative-reading",
+      "features": [
+        "F-157"
+      ],
+      "delivery": "partial",
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Remote rooms exchange collaboration metadata independently of the renderer."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Remote rooms exchange collaboration metadata independently of the renderer."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Remote rooms exchange collaboration metadata independently of the renderer."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Join an authenticated remote room with an invitation",
+        "reason": "No paired result is qualified for this route."
+      },
+      "sources": [
+        "local"
+      ],
+      "control": "#room-create",
+      "cases": [
+        {
+          "invocation": "displays/default",
+          "case": "authenticated-remote-viewer-room",
+          "source": "local",
+          "script": "examples/folder-viewer/tests/browser/displays.mjs",
+          "providerScope": "display-management"
+        }
+      ]
     }
   ],
   "referenceProfiles": []

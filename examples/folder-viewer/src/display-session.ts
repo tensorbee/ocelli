@@ -1,3 +1,4 @@
+import { localRoomChannel, type RoomChannel, type RoomChannelFactory } from "./remote-room.js";
 import type { AnnotationFactory } from "./shared-annotations.js";
 
 type DisplayFrame = {
@@ -73,12 +74,25 @@ export function samePresentation(a: DisplayPresentation, b: DisplayPresentation)
     a.fn === b.fn && a.invert === b.invert;
 }
 
-/** The room name goes only through the verified popup handoff. */
+export function displayRoomSeed(create: ReplicaFactory, presentation: DisplayPresentation) {
+  const replica = create(crypto.randomUUID(), JSON.stringify(presentation), false);
+  if (!replica) return null;
+  try {
+    const state = replica.state();
+    return state !== undefined ? { state, presentation } : null;
+  } finally {
+    replica.free();
+  }
+}
+
+/** Bind an admitted local or remote room to its presentation replica. */
 export function connectDisplaySession(
   create: ReplicaFactory,
   initial: DisplaySessionTicket | DisplayPresentation,
   admit: (source: DisplayAdmission) => boolean,
   apply: (presentation: DisplayPresentation) => void,
+  openChannel: RoomChannelFactory = localRoomChannel,
+  initialPaint?: DisplayPresentation,
 ) {
   const actor = crypto.randomUUID();
   const joining = "room" in initial;
@@ -95,10 +109,11 @@ export function connectDisplaySession(
   }
   const read = (): DisplayPresentation => JSON.parse(replica.presentation() ?? "null") as DisplayPresentation;
   let latest = read();
-  let painted = latest;
-  let channel: BroadcastChannel;
+  let painted = initialPaint ?? latest;
+  let awaitingPeer = initialPaint !== undefined;
+  let channel: RoomChannel;
   try {
-    channel = new BroadcastChannel("ocelli.display." + room);
+    channel = openChannel("ocelli.display." + room);
   } catch (error) {
     replica.free();
     throw error;
@@ -117,7 +132,10 @@ export function connectDisplaySession(
       return;
     }
     if (data.kind === "state" && typeof data.state === "string" && data.state.length <= MAX_RECORD_CHARS &&
-        admitted(data.state) && replica.merge(data.state)) update();
+        admitted(data.state)) {
+      if (replica.merge(data.state) || awaitingPeer) update();
+      awaitingPeer = false;
+    }
   };
   if (joining) channel.postMessage({ version: PROTOCOL_VERSION, kind: "join" });
 

@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-157 | E37.4 | Transport, auth and session lifecycle | Rust+TS | 11w | pending |
+| F-157 | E37.4 | Transport, auth and session lifecycle | Rust+TS | 11w | done |
 
 ## What this sprint is
 

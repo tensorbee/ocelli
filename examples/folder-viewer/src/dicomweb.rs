@@ -415,7 +415,7 @@ fn scheme_default_port(scheme_str: &str) -> Option<u16> {
 /// registered-name host, and no port when the port equals the scheme
 /// default. The URL is parsed
 /// exactly once. No parser errors are reflected to the caller.
-fn validate_full_http_url(value: &str) -> Result<String, ()> {
+pub(crate) fn validate_full_http_url(value: &str) -> Result<String, ()> {
     if value.is_empty() {
         return Err(());
     }
