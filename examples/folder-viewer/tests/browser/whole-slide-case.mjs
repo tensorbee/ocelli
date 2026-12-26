@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { observeServedAssets, receiptPrefix } from "./workflow-case-receipts.mjs";
+
+export const slideCase = Object.freeze({
+  workflow: "whole-slide-frames", invocation: "whole-slide/default", case: "whole-slide-visible-frame-lifecycle",
+  script: "examples/folder-viewer/tests/browser/whole-slide.mjs", source: "dicomweb",
+  control: "#remote-slide", providerScope: "slide-canvas",
+});
+
+const prefix = "/studies/2.25.1441/series/2.25.1442";
+const fine = prefix + "/instances/2.25.1443/frames/";
+const coarse = prefix + "/instances/2.25.1444/frames/";
+const sha = /^[a-f0-9]{64}$/u;
+const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+export function verifySlide(witness) {
+  assert.deepEqual(witness.initialRequests, [prefix + "/metadata", coarse + "1", coarse + "2"].sort());
+  assert(witness.zoomRequests.includes(fine + "2") && !witness.zoomRequests.includes(fine + "1"));
+  assert(witness.requests.includes(fine + "1") && witness.requests.every((path) =>
+    path === prefix + "/metadata" || /^\/studies\/2\.25\.1441\/series\/2\.25\.1442\/instances\/2\.25\.144[346]\/frames\/[1-9]\d*$/u.test(path)));
+  assert.equal(witness.coarseBeforeFit, 2);
+  assert.equal(witness.coarseAfterFit, witness.coarseBeforeFit);
+  assert(witness.delayedCount > 0);
+  assert.equal(witness.retriedLevel, "0");
+  assert.equal(witness.closed, true);
+  assert.equal(witness.planRefused, true);
+  assert.equal(witness.opticsRequests.length, 2);
+  for (const requests of witness.opticsRequests) {
+    assert(requests.length > 1);
+    assert(!requests.some((path) => path.includes(coarse)));
+  }
+  assert.deepEqual(witness.cached, { before: 200, bad: 400, after: 200, unchanged: true });
+  assert.deepEqual(witness.colors, [
+    [20, 180, 40], [20, 170, 190], [220, 15, 25], [17, 21, 27], [15, 25, 220], [125, 31, 180],
+    [17, 21, 27], [20, 180, 40], [17, 21, 27], [220, 15, 25], [17, 21, 27],
+  ]);
+  assert.match(witness.servedSlideSha256, sha);
+}
+
+export async function observeSlideProduct(viewerUrl, assets) {
+  const servedAssetsSha256 = await observeServedAssets(viewerUrl, assets);
+  const asset = await fetch(new URL("/slide-view.js", viewerUrl), { redirect: "error" });
+  assert.equal(asset.status, 200);
+  return { servedAssetsSha256, servedSlideSha256: hash(new Uint8Array(await asset.arrayBuffer())) };
+}
+
+export async function printSlide({ runId, binary, product, action, witness, print = console.log }) {
+  assert.match(runId, /^[a-f0-9]{32}$/u);
+  verifySlide(witness);
+  print(receiptPrefix + JSON.stringify({
+    invocation: slideCase.invocation, name: slideCase.case, runId, action, witness,
+    binarySha256: hash(await readFile(binary)), servedAssetsSha256: product.servedAssetsSha256,
+  }));
+}
+
+export function normalizeSlide(stdout, { before, after, status, signal }) {
+  assert.deepEqual([status, signal], [0, null]);
+  assert.deepEqual(before, after);
+  assert.deepEqual([before.invocation, before.script], [slideCase.invocation, slideCase.script]);
+  assert.match(before.tree, /^[a-f0-9]{40}$/u);
+  for (const key of ["artifactDigest", "acquisitionDigest", "scriptSha256", "binarySha256", "servedAssetsSha256"]) {
+    assert.match(before[key], sha);
+  }
+  const packets = stdout.split(/\r?\n/u).filter((line) => line.startsWith(receiptPrefix));
+  assert.equal(packets.length, 1);
+  const packet = JSON.parse(packets[0].slice(receiptPrefix.length));
+  for (const key of ["invocation", "runId", "binarySha256", "servedAssetsSha256"]) assert.equal(packet[key], before[key]);
+  assert.equal(packet.name, slideCase.case);
+  assert.deepEqual(packet.action, { selector: slideCase.control, visible: true, enabled: true });
+  verifySlide(packet.witness);
+  return { binding: before, viewerEvidence: [{
+    ...slideCase, tree: before.tree, artifactDigest: before.artifactDigest,
+    exit: status, settled: true, visible: true, enabled: true, forced: false, outcome: "observed",
+    routeWitness: packet.witness,
+  }], scopedObservations: [] };
+}

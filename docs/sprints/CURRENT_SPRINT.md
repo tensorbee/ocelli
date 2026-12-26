@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-144 | E35.2 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | pending |
+| F-144 | E35.2 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | done |
 
 ## What this sprint is
 

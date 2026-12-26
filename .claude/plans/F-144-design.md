@@ -30,7 +30,8 @@ Archives can transcode a stored compressed instance to the requested
 wire representation. F-145 owns the slide ICC pipeline, F-146 owns
 optical path blending, and F-147 owns a unified scene. Select a single
 optical path and focal plane automatically and keep that selection
-consistent across used levels. State the active scope in help and
+consistent across used levels by matching the declared optical channel
+and resolving one physical plane per level. State the active scope in help and
 the capability matrix.
 
 ## Problem and reproducer
@@ -129,9 +130,8 @@ comparison on the final staged tree.
 - Pixels across the Wasm boundary: none.
 - Render-loop allocation: none added to the existing renderer.
 - unsafe: none.
-- Tier A: supported through the native tile reader and browser canvas.
-- Tier B: same tile path.
-- Tier C: same tile path.
+The dedicated native frame and Canvas 2D route runs independently of the
+stack and volume renderer tiers.
 
 ## Tests
 

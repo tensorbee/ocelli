@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{ParseError, Tag};
+use crate::{MetadataElement, ParseError, Tag};
 
 const MAX_INSTANCES: usize = 4096;
 const MAX_SPARSE_FRAMES: usize = 1_048_576;
@@ -11,6 +11,18 @@ const MAX_FRAMES_PER_INSTANCE: u64 = 2_147_483_647;
 
 mod metadata;
 
+/// Explicit VR Little Endian, requested for remote slide frames.
+pub const SLIDE_NATIVE_SYNTAX: &str = "1.2.840.10008.1.2.1";
+
+/// Admitted native slide frame pixel layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlideSamples {
+    /// Unsigned 8-bit MONOCHROME2.
+    Grey8,
+    /// Unsigned 8-bit interleaved RGB.
+    Rgb8,
+}
+
 /// A structural refusal in whole-slide discovery. Errors retain no input values.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -18,6 +30,9 @@ pub enum SlidePyramidError {
     /// The Part 10 envelope or indexed data set was unreadable.
     #[error("could not read whole-slide Part 10 metadata")]
     Part10(#[from] ParseError),
+    /// The DICOM JSON metadata response was invalid.
+    #[error("could not read whole-slide DICOM JSON metadata")]
+    DicomJson(#[from] crate::SourceError),
     /// No VOLUME instance was supplied.
     #[error("no whole-slide volume metadata was supplied")]
     Empty,
@@ -82,6 +97,27 @@ pub struct SlideLevel {
     pub instances: Vec<SlideInstance>,
 }
 
+impl SlideLevel {
+    /// Resolve the selected source tile's focus once for this whole resolution.
+    #[must_use]
+    pub fn matching_focus(
+        &self,
+        reference: &SlideInstance,
+        tile: SlideTile<'_>,
+        reference_z: f64,
+    ) -> Option<f64> {
+        let target = reference.focus_um(tile, reference_z);
+        let computed = matches!(tile.focal_plane, SlideFocalPlane::Ordinal(_));
+        self.instances
+            .iter()
+            .filter(|instance| instance.same_optical_path(reference, tile.optical_path))
+            .filter_map(|instance| {
+                instance.matching_focus(tile.optical_path, target, self.origin[2], computed)
+            })
+            .min_by(|a, b| nearest_focus(*a, *b, target))
+    }
+}
+
 /// The available focal position evidence for a tile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SlideFocalPlane {
@@ -109,10 +145,12 @@ pub struct SlideTile<'a> {
 pub struct SlideInstance {
     uid: String,
     syntax: &'static str,
+    samples: Option<SlideSamples>,
     count: u32,
     matrix: [u32; 2],
     tile_size: [u32; 2],
     paths: Vec<String>,
+    optical_evidence: BTreeMap<String, Vec<(Tag, MetadataElement)>>,
     frames: FrameLocations,
 }
 
@@ -150,10 +188,16 @@ impl SlideInstance {
         &self.uid
     }
 
-    /// The Transfer Syntax UID declared by this Part 10 file.
+    /// The Part 10 Transfer Syntax UID, or the native syntax selected for remote retrieval.
     #[must_use]
     pub const fn transfer_syntax_uid(&self) -> &'static str {
         self.syntax
+    }
+
+    /// Native pixel layout admitted for the DICOMweb viewer route, when available.
+    #[must_use]
+    pub const fn native_samples(&self) -> Option<SlideSamples> {
+        self.samples
     }
 
     /// The number of frames in this SOP instance.
@@ -202,6 +246,156 @@ impl SlideInstance {
             focal_plane,
         })
     }
+
+    /// Physical focus in micrometers for a tile from this instance.
+    #[must_use]
+    pub fn focus_um(&self, tile: SlideTile<'_>, origin_z: f64) -> f64 {
+        match (&self.frames, tile.focal_plane) {
+            (_, SlideFocalPlane::Micrometers(z)) => z,
+            (FrameLocations::Full(layout), SlideFocalPlane::Ordinal(plane)) => {
+                origin_z + f64::from(plane) * layout.focal_step_mm * 1000.0
+            }
+            (FrameLocations::Sparse { .. }, SlideFocalPlane::Ordinal(_)) => origin_z,
+        }
+    }
+
+    /// Whether a SOP's optical path matches another SOP's declared channel.
+    ///
+    /// The identifier alone is local to the Optical Path Sequence. Across
+    /// instances, match the declared illumination, filters and sensor channel.
+    #[must_use]
+    pub fn same_optical_path(&self, other: &Self, path: &str) -> bool {
+        self.uid == other.uid
+            || self
+                .optical_evidence
+                .get(path)
+                .zip(other.optical_evidence.get(path))
+                .is_some_and(|(a, b)| a == b)
+    }
+
+    /// Resolve the requested physical focus to one focal plane in this instance.
+    ///
+    /// A focus calculated from a dense ordinal can match an explicit Z within
+    /// rounding tolerance. Explicit-to-explicit matching remains exact.
+    #[must_use]
+    fn matching_focus(
+        &self,
+        path: &str,
+        focus: f64,
+        origin_z: f64,
+        computed_focus: bool,
+    ) -> Option<f64> {
+        let path = self.paths.iter().position(|candidate| candidate == path)?;
+        match &self.frames {
+            FrameLocations::Full(layout) => {
+                let start = u64::from(layout.offset);
+                let end = start + u64::from(self.count);
+                let base = layout.channel_start(path, focus, origin_z)?;
+                (base < end && base + layout.tiles_per_plane > start).then_some(focus)
+            }
+            FrameLocations::Sparse { positions, .. } => positions
+                .iter()
+                .filter(|tile| usize::from(tile.path) == path)
+                .map(|tile| tile.z)
+                .filter(|z| {
+                    if computed_focus {
+                        same_focus(*z, focus)
+                    } else {
+                        exact_focus(*z, focus)
+                    }
+                })
+                .min_by(|a, b| nearest_focus(*a, *b, focus)),
+        }
+    }
+
+    /// Enumerate intersecting frames at a fixed optical path and physical focus.
+    /// Bounds are half-open, in column, row, end column, end row order.
+    pub fn visible_frames(
+        &self,
+        bounds: [u32; 4],
+        path: &str,
+        focus_um: f64,
+        origin_z: f64,
+        limit: usize,
+    ) -> Result<Vec<u32>, Error> {
+        let [left, top, right, bottom] = bounds;
+        let right = right.min(self.matrix[0]);
+        let bottom = bottom.min(self.matrix[1]);
+        let mut frames = Vec::new();
+        if left >= right || top >= bottom {
+            return Ok(frames);
+        }
+        let Some(path) = self.paths.iter().position(|candidate| candidate == path) else {
+            return Ok(frames);
+        };
+        let mut push = |index: u32| {
+            if frames.len() == limit {
+                return Err(Error::Budget);
+            }
+            frames.push(index + 1);
+            Ok(())
+        };
+        let [width, height] = self.tile_size;
+        match &self.frames {
+            FrameLocations::Sparse { positions, .. } => {
+                for (index, tile) in positions.iter().enumerate() {
+                    let [x, y] = tile.origin;
+                    if usize::from(tile.path) == path
+                        && exact_focus(tile.z, focus_um)
+                        && x < right
+                        && y < bottom
+                        && x.saturating_add(width) > left
+                        && y.saturating_add(height) > top
+                    {
+                        push(u32::try_from(index).map_err(|_| Error::Budget)?)?;
+                    }
+                }
+            }
+            FrameLocations::Full(layout) => {
+                let Some(base) = layout.channel_start(path, focus_um, origin_z) else {
+                    return Ok(frames);
+                };
+                let start = u64::from(layout.offset);
+                let end = start + u64::from(self.count);
+                let first = start.max(base);
+                let last = end.min(base + layout.tiles_per_plane);
+                if first >= last {
+                    return Ok(frames);
+                }
+                let columns = u64::from(layout.grid_columns);
+                let first_row = u64::from(top / height).max((first - base) / columns);
+                let last_row = u64::from((bottom - 1) / height).min((last - 1 - base) / columns);
+                for row in first_row..=last_row {
+                    let row_start = base + row * columns;
+                    let from = (row_start + u64::from(left / width)).max(first);
+                    let to = (row_start + u64::from(right.div_ceil(width))).min(last);
+                    for index in from..to {
+                        push(u32::try_from(index - start).map_err(|_| Error::Budget)?)?;
+                    }
+                }
+            }
+        }
+        Ok(frames)
+    }
+}
+
+/// Compare two candidate positions by distance to a requested focus. Prefer
+/// the lower position if the distances are equal.
+#[must_use]
+fn nearest_focus(a: f64, b: f64, focus: f64) -> std::cmp::Ordering {
+    (a - focus)
+        .abs()
+        .total_cmp(&(b - focus).abs())
+        .then_with(|| a.total_cmp(&b))
+}
+
+fn exact_focus(left: f64, right: f64) -> bool {
+    // Treat positive and negative zero as the same sparse plane.
+    (left + 0.0).to_bits() == (right + 0.0).to_bits()
+}
+
+fn same_focus(left: f64, right: f64) -> bool {
+    (left - right).abs() <= 1e-6
 }
 
 impl FullLayout {
@@ -231,6 +425,23 @@ impl FullLayout {
             tiles_per_path,
             total_frames,
         })
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn channel_start(self, path: usize, focus: f64, origin_z: f64) -> Option<u64> {
+        let step = self.focal_step_mm * 1000.0;
+        let plane = if self.focal_planes == 1 {
+            0.0
+        } else {
+            ((focus - origin_z) / step).round()
+        };
+        if !(0.0..f64::from(self.focal_planes)).contains(&plane)
+            || !same_focus(origin_z + plane * step, focus)
+        {
+            return None;
+        }
+        // The rounded ordinal is in the interval checked above, which fits u32.
+        Some(u64::try_from(path).ok()? * self.tiles_per_path + plane as u64 * self.tiles_per_plane)
     }
 
     // PS3.3 C.7.6.17.3: columns vary first, then rows, Z, and optical path.
@@ -299,6 +510,26 @@ pub fn discover_slide_pyramid(inputs: &[&[u8]]) -> Result<SlidePyramid, SlidePyr
     let mut sparse_remaining = MAX_SPARSE_FRAMES;
     for bytes in inputs {
         if let Some(candidate) = metadata::read_candidate(bytes, &mut sparse_remaining)? {
+            candidates.push(candidate);
+        }
+    }
+    assemble(candidates)
+}
+
+/// Discover a slide from PS3.18 series metadata without retrieving bulk data.
+///
+/// # Errors
+/// Refuses invalid DICOM JSON, unreadable tile metadata, or a source over the
+/// discovery budget.
+pub fn discover_slide_pyramid_json(bytes: &[u8]) -> Result<SlidePyramid, SlidePyramidError> {
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(Error::Budget);
+    }
+    let instances = crate::dicomweb::parse_qido_json(bytes, Some(MAX_INSTANCES))?;
+    let mut candidates = Vec::new();
+    let mut remaining = MAX_SPARSE_FRAMES;
+    for instance in &instances {
+        if let Some(candidate) = metadata::read_json(instance, &mut remaining)? {
             candidates.push(candidate);
         }
     }
@@ -537,4 +768,58 @@ fn check_sparse_layer(group: &[Candidate]) -> Result<(), Error> {
         return Err(Error::TileAddresses);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computed_dense_focus_selects_one_nearest_sparse_plane() -> Result<(), Error> {
+        // This SOP contributes the last frame of a concatenation.
+        let dense = FullLayout::new([1, 1], [1, 1], 4, 0.0001, 1, 3)?;
+        let instance = SlideInstance {
+            uid: "2.25.1441".to_owned(),
+            syntax: SLIDE_NATIVE_SYNTAX,
+            samples: None,
+            count: 1,
+            matrix: [1, 1],
+            tile_size: [1, 1],
+            paths: vec!["A".to_owned()],
+            optical_evidence: BTreeMap::new(),
+            frames: FrameLocations::Full(dense),
+        };
+        let tile = instance.tile(1).ok_or(Error::TileAddresses)?;
+        let computed = instance.focus_um(tile, 0.0);
+        let sparse = SlideInstance {
+            count: 2,
+            frames: FrameLocations::Sparse {
+                anchor: [0, 0],
+                positions: vec![
+                    SparsePosition {
+                        origin: [0, 0],
+                        z: 0.3,
+                        path: 0,
+                    },
+                    SparsePosition {
+                        origin: [0, 0],
+                        z: 0.300_000_5,
+                        path: 0,
+                    },
+                ],
+            },
+            ..instance
+        };
+        // The computed coordinate and the DS decimal express the same focus.
+        assert_ne!(computed.to_bits(), 0.3_f64.to_bits());
+        let selected = sparse
+            .matching_focus("A", computed, 0.0, true)
+            .ok_or(Error::TileAddresses)?;
+        assert_eq!(
+            sparse.visible_frames([0, 0, 1, 1], "A", selected, 0.0, 2)?,
+            [1]
+        );
+        assert!(sparse.matching_focus("A", computed, 0.0, false).is_none());
+        Ok(())
+    }
 }

@@ -266,7 +266,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   };
   const context = createContext({ syncAxisControls: () => false,
     displayBinding: null,
-    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null,
     promptArm: null, promptGesture: null, promptFlight: null, promptPreview: { hidden: true },
     segEditGesture: null, segEditJob: null, syncSegEditor: vi.fn(), retireSegFile: vi.fn(),
     Error, Number, Map, Set, Promise, Object, Array, String, Boolean, Math, JSON, BigInt, TextEncoder, performance: {now:()=>1000},

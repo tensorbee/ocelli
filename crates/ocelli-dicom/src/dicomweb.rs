@@ -13,7 +13,7 @@ use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Number, Value};
-use uriparse::URIReference;
+use uriparse::{URI, URIReference};
 
 use crate::{
     MetadataElement, MetadataSet, OverlayPart10, ParseError, ParseLimits, ParsedDicom, PersonName,
@@ -722,12 +722,98 @@ impl SeriesSource for DicomwebSource {
 #[derive(Debug)]
 struct MultipartPart {
     media_type: String,
+    location: String,
+    native_binary: bool,
     range: Range<usize>,
 }
 
 struct PartHeaders {
     media_type: String,
+    location: String,
+    native_binary: bool,
     content_length: Option<usize>,
+}
+
+/// Validate one native slide frame and borrow its raw pixel payload.
+///
+/// The location must identify the requested frame on the configured resource.
+/// URI references resolve against the requested frame before comparison.
+/// Both media levels must agree with the native syntax when they declare it.
+pub fn native_slide_frame<'a>(
+    bytes: &'a [u8],
+    content_type: &str,
+    location: &str,
+    expected_size: usize,
+) -> Result<&'a [u8], SourceError> {
+    const OCTETS: &str = "application/octet-stream";
+    let (base, parameters) =
+        normalized_media_type(content_type).ok_or(SourceError::InvalidMultipart)?;
+    let mut has_boundary = false;
+    let mut octets = false;
+    let mut syntax = false;
+    for (name, value) in &parameters {
+        match name.as_str() {
+            "boundary" if !has_boundary => has_boundary = true,
+            "type" if !octets && value == OCTETS => octets = true,
+            "transfer-syntax" if !syntax && value == crate::SLIDE_NATIVE_SYNTAX => syntax = true,
+            _ => return Err(SourceError::UnsupportedRepresentation),
+        }
+    }
+    if base != "multipart/related" || !octets {
+        return Err(SourceError::UnsupportedRepresentation);
+    }
+    // MIME parameters are normalized above for comparison, but the boundary
+    // is case-sensitive in the body.
+    let boundary = media_type_parameter(content_type, "boundary")
+        .filter(|_| has_boundary)
+        .ok_or(SourceError::InvalidMultipartBoundary)?;
+    let parts = parse_multipart_with_workspace(bytes, boundary, Some(1), Some(256 * 1024))?;
+    let part = parts.first().ok_or(SourceError::InvalidMultipart)?;
+    if !media_type_is(&part.media_type, OCTETS)
+        && !media_type_is(
+            &part.media_type,
+            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1",
+        )
+    {
+        return Err(SourceError::InvalidPartMediaType { part: 0 });
+    }
+    let mut expected = URI::try_from(location).map_err(|_| SourceError::InvalidMultipart)?;
+    let reference = URIReference::try_from(part.location.as_str())
+        .map_err(|_| SourceError::InvalidMultipart)?;
+    let mut served = expected.resolve(&reference);
+    served.normalize();
+    expected.normalize();
+    if !same_frame_resource(&served, &expected) {
+        return Err(SourceError::InvalidMultipart);
+    }
+    if !part.native_binary {
+        return Err(SourceError::UnsupportedRepresentation);
+    }
+    let payload = bytes
+        .get(part.range.clone())
+        .ok_or(SourceError::InvalidMultipart)?;
+    if payload.len() == expected_size {
+        return Ok(payload);
+    }
+    Err(SourceError::InvalidMultipart)
+}
+
+fn same_frame_resource(left: &URI<'_>, right: &URI<'_>) -> bool {
+    let port = |uri: &URI<'_>| {
+        uri.port().or(match uri.scheme().as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        })
+    };
+    left.scheme() == right.scheme()
+        && left.host() == right.host()
+        && left.username() == right.username()
+        && left.password() == right.password()
+        && port(left) == port(right)
+        && left.path() == right.path()
+        && left.query() == right.query()
+        && left.fragment() == right.fragment()
 }
 
 fn parse_multipart(
@@ -817,6 +903,8 @@ fn parse_multipart_with_workspace(
         }
         parts.push(MultipartPart {
             media_type: headers.media_type,
+            location: headers.location,
+            native_binary: headers.native_binary,
             range: payload_start..payload_end,
         });
         cursor = after_marker;
@@ -884,6 +972,13 @@ fn parse_part_headers(bytes: &[u8]) -> Result<PartHeaders, SourceError> {
     };
     Ok(PartHeaders {
         media_type: content_type.1.to_owned(),
+        location: content_location.1.to_owned(),
+        native_binary: (content_length.is_some()
+            || length_or_encoding.1.eq_ignore_ascii_case("binary"))
+            && !headers.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case("content-encoding")
+                    || name.eq_ignore_ascii_case("content-transfer-encoding")
+            }),
         content_length,
     })
 }
@@ -956,7 +1051,10 @@ fn media_type_parameter<'a>(media_type: &'a str, requested: &str) -> Option<&'a 
     })
 }
 
-fn parse_qido_json(bytes: &[u8], max_rows: Option<usize>) -> Result<Vec<MetadataSet>, SourceError> {
+pub(crate) fn parse_qido_json(
+    bytes: &[u8],
+    max_rows: Option<usize>,
+) -> Result<Vec<MetadataSet>, SourceError> {
     let DuplicateCheckedValue(value) = match max_rows {
         None => serde_json::from_slice(bytes).map_err(|_| SourceError::InvalidJson)?,
         Some(max_rows) => {

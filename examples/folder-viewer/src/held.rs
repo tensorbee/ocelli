@@ -1203,6 +1203,7 @@ pub(crate) struct InflightStep {
 
 /// One process-local cache of posted files and decoded frames.
 pub struct Viewer {
+    pub(crate) slides: Mutex<crate::slide::Sessions>,
     pub(crate) statistics: crate::statistics::Statistics,
     generation: u64,
     serial: AtomicU64,
@@ -1355,6 +1356,7 @@ impl Viewer {
         let (recycle_tx, recycle_rx) = std::sync::mpsc::channel();
         Self {
             statistics: crate::statistics::Statistics::default(),
+            slides: Mutex::default(),
             generation: mix_generation(),
             serial: AtomicU64::new(0),
             cache_bytes: config.cache_bytes,

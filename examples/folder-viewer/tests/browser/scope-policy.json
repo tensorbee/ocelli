@@ -574,6 +574,14 @@
       "leaves": [
         "remote-collaboration-room"
       ]
+    },
+    {
+      "fid": "F-144",
+      "sprint": "S77",
+      "kind": "workflow",
+      "leaves": [
+        "whole-slide-frames"
+      ]
     }
   ]
 }

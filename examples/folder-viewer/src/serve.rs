@@ -110,6 +110,7 @@ struct Request {
     region: Option<String>,
     /// Typed metadata for the two native DICOMweb POST routes, else `None`.
     dicweb: Option<DicwebRequestHeaders>,
+    slide_media: Option<String>,
     video_reply: Option<Reply>,
     close: bool,
     /// Capacity charged to inflight for this body.
@@ -632,6 +633,13 @@ fn connection_session(
             if request.method == "GET" && request.path == "/collaboration/config" {
                 retire_request_body(&charge, request.body);
                 (dicweb_json_reply(&serde_json::json!(room_origin)), None)
+            } else if request.path.starts_with("/slide/") {
+                let reply = dicomweb.map_or_else(
+                    || text_reply(404, None, "not found"),
+                    |config| slide_reply(viewer, &request, config),
+                );
+                retire_request_body(&charge, request.body);
+                (reply, None)
             } else if request.method == "GET" && request.path == "/dicweb/config" {
                 match dicomweb {
                     Some(config) => {
@@ -941,6 +949,102 @@ fn dicweb_route(request: Request, charge: &mut BodyCharge<'_>) -> Reply {
     reply
 }
 
+fn slide_body_cap(path: &str) -> usize {
+    if path.starts_with("/slide/open/") {
+        crate::slide::METADATA_MAX
+    } else if path.starts_with("/slide/frame/") {
+        crate::slide::RESPONSE_MAX
+    } else {
+        512
+    }
+}
+
+fn slide_refusal(error: crate::slide::Error) -> Reply {
+    use crate::slide::Error;
+    let (status, code) = match error {
+        Error::Invalid => (400, "invalid-slide"),
+        Error::Scope => (409, "slide-scope"),
+        Error::NotFound => (404, "slide-not-found"),
+        Error::Budget => (413, "slide-budget"),
+    };
+    text_reply(status, Some(code), "The whole-slide request was refused.")
+}
+
+fn slide_reply(
+    viewer: &Viewer,
+    request: &Request,
+    config: &crate::dicomweb::ViewerDicomwebConfig,
+) -> Reply {
+    use crate::slide::{Error, Session};
+    let run = || -> Result<Reply, Error> {
+        let mut path = request.path.split('/').skip(2);
+        let operation = path.next().ok_or(Error::Invalid)?;
+        let nonce = path
+            .next()
+            .filter(|token| crate::dicomweb::qido_nonce_is_valid(token))
+            .ok_or(Error::Invalid)?;
+        let lock = || viewer.slides.lock().map_err(|_| Error::NotFound);
+        match (
+            request.method.as_str(),
+            operation,
+            path.collect::<Vec<_>>().as_slice(),
+        ) {
+            ("POST", "open", [study, series])
+                if crate::dicomweb::is_valid_uid(study)
+                    && crate::dicomweb::is_valid_uid(series) =>
+            {
+                let ticket = lock()?.begin(nonce)?;
+                let source = Session::new(&request.body, study, series);
+                let size = lock()?.finish(nonce, &ticket, source)?;
+                Ok(dicweb_json_reply(&serde_json::json!({ "size": size })))
+            }
+            ("POST", "reserve", []) if request.body.is_empty() => {
+                lock()?.reserve(nonce)?;
+                Ok(bare(200, "application/octet-stream", Vec::new()))
+            }
+            ("POST", "close", []) if request.body.is_empty() => {
+                lock()?.close(nonce);
+                Ok(bare(200, "application/octet-stream", Vec::new()))
+            }
+            ("POST", "plan", []) => {
+                let camera = serde_json::from_slice(&request.body).map_err(|_| Error::Invalid)?;
+                let mut sessions = lock()?;
+                let plan = sessions.get(nonce)?.plan(camera)?;
+                let bytes = serde_json::to_vec(&plan).map_err(|_| Error::Invalid)?;
+                Ok(bare(200, "application/json", bytes))
+            }
+            (method @ ("GET" | "POST"), "frame", [sop, frame])
+                if crate::dicomweb::is_valid_uid(sop) =>
+            {
+                let frame = frame
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|frame| *frame > 0)
+                    .ok_or(Error::Invalid)?;
+                let mut sessions = lock()?;
+                let source = sessions.get(nonce)?;
+                let pixels = if method == "GET" {
+                    let Some(pixels) = source.cached(sop, frame) else {
+                        return Ok(bare(204, "application/octet-stream", Vec::new()));
+                    };
+                    pixels
+                } else {
+                    source.admit(
+                        sop,
+                        frame,
+                        &request.body,
+                        request.slide_media.as_deref().ok_or(Error::Invalid)?,
+                        &config.studies_service_url,
+                    )?
+                };
+                Ok(shared(200, "application/octet-stream", pixels))
+            }
+            _ => Err(Error::NotFound),
+        }
+    };
+    run().unwrap_or_else(slide_refusal)
+}
+
 fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     if request.path == "/held" {
         return held_reply(viewer);
@@ -960,6 +1064,9 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     }
     if request.path == "/mark-documents.mjs" {
         return library_reply(&library_root(), &request.path, test_arming());
+    }
+    if request.path == "/slide-view.js" {
+        return worker_script_reply(include_str!("slide-view.js"));
     }
     if request.path == "/render-worker.js" {
         return worker_script_reply(RENDER_WORKER);
@@ -4460,6 +4567,7 @@ fn text_reply(status: u16, error: Option<&'static str>, message: &str) -> Reply 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
         410 => "Gone",
@@ -4976,6 +5084,7 @@ fn read_request_charged(
             shape: None,
             region: None,
             dicweb: None,
+            slide_media: None,
             video_reply: Some(reply),
             close,
             body_charge: 0,
@@ -5088,6 +5197,11 @@ fn read_request_charged(
                 "the point list is not usable",
             )));
         }
+        Some(value)
+            if parsed.path.starts_with("/slide/") && value > slide_body_cap(&parsed.path) =>
+        {
+            return Err(ReadStop::Reply(slide_refusal(crate::slide::Error::Budget)));
+        }
         Some(value) if value > BODY_CAP => {
             return Err(ReadStop::Reply(text_reply(
                 400,
@@ -5116,6 +5230,19 @@ fn read_request_charged(
         match parse_dicweb_headers(&parsed.path, &header) {
             Ok(typed) => Some(typed),
             Err(error) => return Err(ReadStop::Reply(dicweb_refusal_reply(error))),
+        }
+    } else {
+        None
+    };
+    let slide_media = if parsed.method == "POST" && parsed.path.starts_with("/slide/frame/") {
+        let mut values = header.split("\r\n").skip(1).filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim())
+        });
+        match (values.next(), values.next()) {
+            (Some(value), None) if value.len() <= 512 => Some(value.to_owned()),
+            _ => return Err(ReadStop::Reply(slide_refusal(crate::slide::Error::Invalid))),
         }
     } else {
         None
@@ -5190,6 +5317,7 @@ fn read_request_charged(
         shape: parsed.shape,
         region: parsed.region,
         dicweb,
+        slide_media,
         video_reply: None,
         close: parsed.close,
         body_charge: final_charge,
@@ -7473,6 +7601,7 @@ mod tests {
                 shape: None,
                 region: None,
                 dicweb: None,
+                slide_media: None,
                 video_reply: None,
                 close: true,
                 body_charge: capacity,
@@ -8287,6 +8416,7 @@ mod tests {
             shape: None,
             region: None,
             dicweb: None,
+            slide_media: None,
             video_reply: None,
             close: true,
             body_charge: 0,
@@ -9112,6 +9242,7 @@ mod tests {
                 shape: None,
                 region: None,
                 dicweb: None,
+                slide_media: None,
                 video_reply: None,
                 close: true,
                 body_charge: capacity,

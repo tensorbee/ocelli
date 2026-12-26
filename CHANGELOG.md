@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- The Folder viewer can open compatible whole slides from DICOMweb.
+  Pan, Zoom and Fit request visible frames and reuse recently viewed tiles.
+
 - Rust callers can discover whole-slide pyramid levels and tile addresses
   from DICOM metadata, including sparse tiles and split instances.
 

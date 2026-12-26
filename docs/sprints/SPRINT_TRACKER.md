@@ -356,3 +356,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-156 | Presence: cursors, viewport follow, participant list | S74 | 10w | not measured | 2026-12-25 |
 | F-157 | Transport, auth and session lifecycle | S75 | 11w | not measured | 2026-12-26 |
 | F-143 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | S76 | 10w | not measured | 2026-12-26 |
+| F-144 | Frame-level DICOMweb tile retrieval and tile cache | S77 | 10w | not measured | 2026-12-26 |

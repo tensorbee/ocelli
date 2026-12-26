@@ -9,7 +9,7 @@ const source = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(name: string, globals: Record<string, unknown>) {
-  const context = createContext({ syncAxisControls: () => false, acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, ...globals });
+  const context = createContext({ syncAxisControls: () => false, acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null, ...globals });
   // mprCell is the page-wide MPR predicate, injected beside the function
   // under test the way remoteOwns is, so a fixture that reads it reads the
   // actual page function and reads false for a stack cell.
@@ -95,12 +95,12 @@ function signalHarness() {
     defaultWaveformView: vi.fn(defaultWaveformView), drawWaveform: vi.fn(drawWaveform), readWaveformPoint: vi.fn(readWaveformPoint), caliperReadout: vi.fn(caliperReadout) };
   const context = createContext({ syncAxisControls: () => false, Number, Math, Error, Uint8Array, ArrayBuffer, AbortController, Promise, Object,
     displayBinding: null,
-    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null,
     remoteOwners: new Map(), remoteOwnerAt: () => null, remoteReadingActive: () => false, remotePendingAt: () => false, remotePairs: new Map(), remoteStillOwner: () => false,
     remoteDisplayTarget: null, remoteRelease: vi.fn(), remoteState: vi.fn(), remoteSyncViewportChrome: vi.fn(),
     remoteBrowseOwner: null, remoteStudyPage: null, remoteReadingSlots: { current: null, prior: null },
     document: { getElementById: (id: string) =>
-      id === "prior-next-page" || id === "remote-list" ? { hidden: false, replaceChildren: vi.fn() } : null },
+      ["prior-next-page", "remote-list", "remote-slide"].includes(id) ? { hidden: false, replaceChildren: vi.fn() } : null },
     activeViewport: () => vp,
     currentImage: () => state.image, remoteOwns: () => state.remote, openFiles: new WeakSet([a.file, b.file]), changedFiles: new Set(),
     filePosts, loadLibrary: vi.fn(async () => core), ensureFile: vi.fn(async (file: object) => {
@@ -898,7 +898,7 @@ describe("committed local waveform through remote waveform activation", () => {
       remoteBrowseOwner:null,remoteStudyPage:null,remoteReadingSlots:{current:null,prior:null},
       remoteHeaders:null,remoteHeadersSheet:null,remoteShutdownOwner:vi.fn(),remoteSyncActions:vi.fn(),
       positionRemotePanel:vi.fn(),syncControls:vi.fn(),commitLabels:vi.fn(),
-      document:{getElementById:(id:string)=>["prior-next-page","remote-list","remote"].includes(id)
+      document:{getElementById:(id:string)=>["prior-next-page","remote-list","remote","remote-slide"].includes(id)
         ? {hidden:false,replaceChildren:vi.fn()} : null},
       activeViewport:()=>h.vp,seriesOf:()=>({key:"waveform",images:[h.a]}),positions:new Map(),
       remoteOwns:(vp:{remoteDisplayed?:boolean})=>Boolean(vp.remoteDisplayed)});

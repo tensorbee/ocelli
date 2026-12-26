@@ -1,7 +1,7 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319
-**Last updated:** 2026-12-13
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144
+**Last updated:** 2026-12-26
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and
@@ -343,6 +343,22 @@ layer, at a fixed
 16 MiB reply with a 2 MiB query body cap, a 32 MiB encoded instance cap and a
 128 MiB decoded cap. The parser limits live in `crates/ocelli-dicom`, and
 `docs/lld/dicom-ingest.md` records their signatures.
+
+## Whole-slide frame delivery
+
+The showcase has a dedicated lazy controller for slides. It appends the
+Studies, Series and metadata or Frames resource segments to the same
+configured service root as the DICOMweb browser. Browser requests use
+CORS without credentials and reject redirects. Native `/slide/` routes
+accept the bounded response bodies from the browser and do not connect
+to the archive. The session nonce scopes planning, admission and reuse
+to the open slide. The browser reserves the nonce before retrieving
+metadata. A close cancels both pending admission and a live session.
+Frame cache misses return an empty response and
+the controller fetches the requested frame from the archive.
+
+The [whole-slide DICOM ingest contract](dicom-ingest.md#dicomweb-whole-slide-tiles)
+defines admitted metadata, frame identity and cache bounds.
 
 ## Targets
 

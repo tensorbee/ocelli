@@ -1,6 +1,6 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143, F-144
 **Last updated:** 2026-12-26
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
@@ -98,6 +98,43 @@ The parser uses each input's declared transfer syntax. The output
 retains the syntax UID and does not materialize a pixel array.
 Coordinates inside the matrix use zero-based columns and rows.
 Frame lookup uses one-based SOP-local frame numbers.
+
+## DICOMweb whole-slide tiles
+
+The Folder viewer requests series metadata from the configured DICOMweb
+service when the user opens a whole slide. The native JSON reader uses
+the same pyramid admission as Part 10. It accepts at most 16 MiB of JSON
+and binds the admitted Study and Series Instance UIDs to the selection.
+
+The native view planner projects the camera into each level's physical
+geometry. It chooses the coarsest admitted resolution that supplies at
+least one source pixel per backing pixel on both axes, up to the finest
+available. When a plan exceeds 256 tiles, it tries coarser admitted
+levels. Full layouts enumerate intersecting rows and columns within
+the SOP's frame interval. Sparse layouts preserve their explicit gaps.
+The first admitted tile supplies the optical path and physical focus.
+Across SOP instances, the same path identifier must also have matching
+declared illumination, filters and channel descriptions. Sparse focal
+coordinates select exactly one retained position. When a dense ordinal
+supplies the reference focus, each sparse level resolves it to its closest
+declared plane within the numerical tolerance.
+Each tile records both the nominal encoded dimensions and the visible
+extent clipped to the matrix.
+
+The browser requests each missing SOP-local frame with an Explicit VR
+Little Endian multipart Accept header. The native route admits just one
+part, resolves its Content-Location against the request URL, and checks
+its native media type and exact byte count. Compatible tiles are unsigned
+8-bit RGB interleaved or MONOCHROME2. Other representations refuse.
+[PS3.18 10.4](https://dicom.nema.org/medical/Dicom/current/output/chtml/part18/sect_10.4.html)
+defines series metadata and frame retrieval.
+
+Each source session has a 32 MiB in-memory least recently used cache
+keyed by SOP Instance UID and frame number. The viewer holds up to four
+sessions and expires inactive entries. The browser limits itself to
+four in-flight frame requests, paints in plan order and publishes only
+the current camera's result. Closing the slide releases its session.
+The dedicated Canvas 2D route does not load a new Wasm module.
 
 ## Coded SR measurements
 
