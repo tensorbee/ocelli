@@ -717,5 +717,20 @@
     "prefixes": {
       "F262_WORKFLOW_CASE ": 6
     }
+  },
+  "whole-slide/default": {
+    "bindings": {
+      "OCELLI_WORKFLOW_SLIDE_RUN": "run"
+    },
+    "normalizers": [
+      {
+        "export": "normalizeSlide",
+        "module": "whole-slide-case.mjs"
+      }
+    ],
+    "pilot": false,
+    "prefixes": {
+      "F262_WORKFLOW_CASE ": 1
+    }
   }
 }

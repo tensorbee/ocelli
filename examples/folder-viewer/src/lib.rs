@@ -34,6 +34,7 @@ mod segmentation;
 mod series_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod serve;
+mod slide;
 #[cfg(not(target_arch = "wasm32"))]
 mod time_groups;
 #[cfg(not(target_arch = "wasm32"))]

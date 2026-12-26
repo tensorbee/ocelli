@@ -1,14 +1,19 @@
 //! DICOM attributes and functional-group admission for slide discovery.
 
+use std::collections::BTreeMap;
+
 use super::{
     Candidate, Concatenation, Error, FrameLocations, FullLayout, Geometry, SlideIdentity,
-    SlideInstance, SparsePosition,
+    SlideInstance, SlideSamples, SparsePosition,
 };
 use crate::{
-    Tag, VR,
+    MetadataElement, MetadataSet, MetadataValue, Tag, VR,
     dicomweb::validated_instance_uid_text,
     frame_geometry::{parse_decimal_components, positions_coincide},
-    parse::overlay::{ByteOrder, DataSet, Element, Envelope, IndexError, Items, Part10},
+    parse::overlay::{
+        ByteOrder, DataSet as NativeSet, Element as NativeElement, Envelope, IndexError,
+        Items as NativeItems,
+    },
 };
 
 const STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.6";
@@ -67,23 +72,87 @@ pub(super) fn read_candidate(
             IndexError::Budget => Error::Budget,
             IndexError::Allocation => Error::Allocation,
         })?;
-    let dataset = part10.data_set();
+    let dataset = DataSet::Native(part10.data_set(), part10.byte_order());
     if uid(dataset, CLASS)? != envelope.sop_class_uid()
         || uid(dataset, INSTANCE)? != envelope.sop_instance_uid()
     {
         return Err(Error::Identity);
     }
-    let image_type = text(required(dataset, IMAGE_TYPE)?, VR::CS, IMAGE_TYPE)?;
-    match image_type.split('\\').nth(2).map(str::trim) {
-        Some("VOLUME") => Ok(Some(read_instance(&part10, sparse_remaining)?)),
-        Some("THUMBNAIL" | "LABEL" | "OVERVIEW" | "LOCALIZER") => Ok(None),
+    candidate(
+        dataset,
+        part10.envelope().transfer_syntax().uid(),
+        None,
+        sparse_remaining,
+    )
+}
+
+pub(super) fn read_json(
+    data: &MetadataSet,
+    sparse_remaining: &mut usize,
+) -> Result<Option<Candidate>, Error> {
+    let dataset = DataSet::Json(data);
+    let pixel_data = Tag(0x7fe0, 0x0010);
+    if data.get(pixel_data).is_some_and(|element| {
+        !matches!(
+            element.value(),
+            MetadataValue::BulkDataUri(_) | MetadataValue::Empty
+        )
+    }) {
+        return Err(Error::Attribute(pixel_data));
+    }
+    if uid(dataset, CLASS)? != STORAGE {
+        return Ok(None);
+    }
+    candidate(
+        dataset,
+        super::SLIDE_NATIVE_SYNTAX,
+        samples(dataset),
+        sparse_remaining,
+    )
+}
+
+fn candidate(
+    dataset: DataSet<'_>,
+    syntax: &'static str,
+    samples: Option<SlideSamples>,
+    sparse_remaining: &mut usize,
+) -> Result<Option<Candidate>, Error> {
+    match text_at(required(dataset, IMAGE_TYPE)?, VR::CS, IMAGE_TYPE, 2)?.trim_matches(' ') {
+        "VOLUME" => Ok(Some(read_instance(
+            dataset,
+            syntax,
+            samples,
+            sparse_remaining,
+        )?)),
+        "THUMBNAIL" | "LABEL" | "OVERVIEW" | "LOCALIZER" => Ok(None),
         _ => Err(Error::Attribute(IMAGE_TYPE)),
     }
 }
 
-fn read_instance(part: &Part10<'_>, sparse_remaining: &mut usize) -> Result<Candidate, Error> {
-    let data = part.data_set();
-    let order = part.byte_order();
+fn samples(data: DataSet<'_>) -> Option<SlideSamples> {
+    let sample_count = short(data, Tag(0x0028, 0x0002)).ok()?;
+    let photo = Tag(0x0028, 0x0004);
+    let photo = text(required(data, photo).ok()?, VR::CS, photo)
+        .ok()?
+        .trim_matches(' ');
+    for (tag, expected) in [(0x0100, 8), (0x0101, 8), (0x0102, 7), (0x0103, 0)] {
+        if short(data, Tag(0x0028, tag)).ok()? != expected {
+            return None;
+        }
+    }
+    match (sample_count, photo) {
+        (1, "MONOCHROME2") => Some(SlideSamples::Grey8),
+        (3, "RGB") if short(data, Tag(0x0028, 0x0006)).ok()? == 0 => Some(SlideSamples::Rgb8),
+        _ => None,
+    }
+}
+
+fn read_instance(
+    data: DataSet<'_>,
+    syntax: &'static str,
+    samples: Option<SlideSamples>,
+    sparse_remaining: &mut usize,
+) -> Result<Candidate, Error> {
     let count = text(required(data, FRAMES)?, VR::IS, FRAMES)?
         .trim_matches(' ')
         .parse::<i32>()
@@ -95,7 +164,7 @@ fn read_instance(part: &Part10<'_>, sparse_remaining: &mut usize) -> Result<Cand
     let measures = groups
         .macro_for(None, PIXEL_MEASURES)?
         .ok_or(Error::Attribute(PIXEL_MEASURES))?;
-    let geometry = geometry(data, pixel_spacing(measures)?, order)?;
+    let geometry = geometry(data, pixel_spacing(measures)?)?;
     let full = match optional(data, ORGANIZATION)?
         .map(|element| text(element, VR::CS, ORGANIZATION))
         .transpose()?
@@ -106,15 +175,15 @@ fn read_instance(part: &Part10<'_>, sparse_remaining: &mut usize) -> Result<Cand
         _ => return Err(Error::Attribute(ORGANIZATION)),
     };
     let tile_size = [
-        positive(u32::from(short(data, COLUMNS, order)?), COLUMNS)?,
-        positive(u32::from(short(data, ROWS, order)?), ROWS)?,
+        positive(u32::from(short(data, COLUMNS)?), COLUMNS)?,
+        positive(u32::from(short(data, ROWS)?), ROWS)?,
     ];
-    let paths = optical_paths(data, order, full)?;
-    let concatenation = read_concatenation(data, order)?;
+    let paths = optical_paths(data, full)?;
+    let optical_evidence = optical_evidence(data)?;
+    let concatenation = read_concatenation(data)?;
     let matrix = geometry.size;
     let setup = FrameSetup {
         groups,
-        order,
         geometry,
         size: tile_size,
         count,
@@ -136,19 +205,21 @@ fn read_instance(part: &Part10<'_>, sparse_remaining: &mut usize) -> Result<Cand
         },
         geometry,
         instance: SlideInstance {
-            uid: part.envelope().sop_instance_uid().to_owned(),
-            syntax: part.envelope().transfer_syntax().uid(),
+            uid: uid(data, INSTANCE)?.to_owned(),
+            syntax,
+            samples,
             count,
             matrix,
             tile_size,
             paths,
+            optical_evidence,
             frames,
         },
         concatenation,
     })
 }
 
-fn geometry(data: DataSet<'_>, spacing: [f64; 2], order: ByteOrder) -> Result<Geometry, Error> {
+fn geometry(data: DataSet<'_>, spacing: [f64; 2]) -> Result<Geometry, Error> {
     let origin_item = item(required(data, MATRIX_ORIGIN)?, MATRIX_ORIGIN)?;
     let origin = [
         decimal(origin_item, X)?,
@@ -171,8 +242,8 @@ fn geometry(data: DataSet<'_>, spacing: [f64; 2], order: ByteOrder) -> Result<Ge
     }
     Ok(Geometry {
         size: [
-            positive(word(data, MATRIX_COLUMNS, order)?, MATRIX_COLUMNS)?,
-            positive(word(data, MATRIX_ROWS, order)?, MATRIX_ROWS)?,
+            positive(word(data, MATRIX_COLUMNS)?, MATRIX_COLUMNS)?,
+            positive(word(data, MATRIX_ROWS)?, MATRIX_ROWS)?,
         ],
         spacing,
         origin,
@@ -180,13 +251,13 @@ fn geometry(data: DataSet<'_>, spacing: [f64; 2], order: ByteOrder) -> Result<Ge
     })
 }
 
-fn optical_paths(data: DataSet<'_>, order: ByteOrder, full: bool) -> Result<Vec<String>, Error> {
+fn optical_paths(data: DataSet<'_>, full: bool) -> Result<Vec<String>, Error> {
     let items = sequence(required(data, OPTICAL_PATHS)?, OPTICAL_PATHS)?;
     if items.len() == 0 || items.len() > MAX_PATHS {
         return Err(Error::Attribute(OPTICAL_PATHS));
     }
     let count = optional(data, OPTICAL_PATH_COUNT)?
-        .map(|element| read_word(element, OPTICAL_PATH_COUNT, order))
+        .map(|element| read_word(element, OPTICAL_PATH_COUNT))
         .transpose()?;
     if (full && count.is_none()) || count.is_some_and(|count| count as usize != items.len()) {
         return Err(Error::Attribute(OPTICAL_PATH_COUNT));
@@ -205,7 +276,76 @@ fn optical_paths(data: DataSet<'_>, order: ByteOrder, full: bool) -> Result<Vec<
     Ok(paths)
 }
 
-fn read_concatenation(data: DataSet<'_>, order: ByteOrder) -> Result<Option<Concatenation>, Error> {
+// Objective magnification can change by resolution. This projection pairs
+// the acquired illumination, filter stack and channels, leaving colour
+// calibration and lens characteristics to later stages.
+fn optical_evidence(
+    data: DataSet<'_>,
+) -> Result<BTreeMap<String, Vec<(Tag, MetadataElement)>>, Error> {
+    const TYPE: Tag = Tag(0x0022, 0x0016);
+    const WAVELENGTH: Tag = Tag(0x0022, 0x0055);
+    const COLOUR: Tag = Tag(0x0048, 0x0108);
+    const CHANNEL_TAGS: [Tag; 12] = [
+        TYPE,
+        WAVELENGTH,
+        COLOUR,
+        Tag(0x0048, 0x0100),
+        Tag(0x0048, 0x0107),
+        Tag(0x0022, 0x0017),
+        Tag(0x0022, 0x0018),
+        Tag(0x0022, 0x001a),
+        Tag(0x0022, 0x0001),
+        Tag(0x0022, 0x0002),
+        Tag(0x0022, 0x0003),
+        Tag(0x0022, 0x0004),
+    ];
+    let mut evidence = BTreeMap::new();
+    if let DataSet::Json(data) = data {
+        let paths = sequence(required(DataSet::Json(data), OPTICAL_PATHS)?, OPTICAL_PATHS)?;
+        for path in paths {
+            let DataSet::Json(item) = path else { continue };
+            let sequence_present = |tag, maximum| {
+                item.get(tag).is_some_and(|value| {
+                    matches!(value.value(),
+                    MetadataValue::Sequence(items) if !items.is_empty()
+                        && items.len() <= maximum && items.iter().all(coded_identity))
+                })
+            };
+            let has_wavelength = item.get(WAVELENGTH).is_some_and(|value| {
+                matches!(value.value(), MetadataValue::Float32(values) if matches!(values.as_slice(), [wavelength] if wavelength.is_finite() && *wavelength > 0.0))
+            });
+            if sequence_present(TYPE, usize::MAX) && (has_wavelength || sequence_present(COLOUR, 1))
+            {
+                let declaration = CHANNEL_TAGS
+                    .into_iter()
+                    .filter_map(|tag| item.get(tag).map(|value| (tag, value.clone())))
+                    .collect();
+                evidence.insert(path_identifier(path)?.to_owned(), declaration);
+            }
+        }
+    }
+    Ok(evidence)
+}
+
+fn coded_identity(code: &MetadataSet) -> bool {
+    let present = |tag, vr| {
+        text(required(DataSet::Json(code), tag).ok()?, vr, tag)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let scheme = present(Tag(0x0008, 0x0102), VR::SH).is_some();
+    let short = present(Tag(0x0008, 0x0100), VR::SH).is_some();
+    let long = present(Tag(0x0008, 0x0119), VR::UC).is_some();
+    let urn = present(Tag(0x0008, 0x0120), VR::UR).is_some();
+    matches!((short, long, urn), (false, false, true))
+        || (scheme
+            && matches!(
+                (short, long, urn),
+                (true, false, false) | (false, true, false)
+            ))
+}
+
+fn read_concatenation(data: DataSet<'_>) -> Result<Option<Concatenation>, Error> {
     let Some(value) = optional(data, CONCAT_UID)? else {
         if [CONCAT_SOURCE, CONCAT_OFFSET, CONCAT_NUMBER, CONCAT_TOTAL]
             .into_iter()
@@ -215,10 +355,10 @@ fn read_concatenation(data: DataSet<'_>, order: ByteOrder) -> Result<Option<Conc
         }
         return Ok(None);
     };
-    let number = short(data, CONCAT_NUMBER, order)?;
-    let offset = word(data, CONCAT_OFFSET, order)?;
+    let number = short(data, CONCAT_NUMBER)?;
+    let offset = word(data, CONCAT_OFFSET)?;
     let total = optional(data, CONCAT_TOTAL)?
-        .map(|value| read_short(value, CONCAT_TOTAL, order))
+        .map(|value| read_short(value, CONCAT_TOTAL))
         .transpose()?;
     if number == 0
         || (number == 1) != (offset == 0)
@@ -285,7 +425,6 @@ impl<'a> FrameGroups<'a> {
 
 struct FrameSetup<'a, 'p> {
     groups: FrameGroups<'a>,
-    order: ByteOrder,
     geometry: Geometry,
     size: [u32; 2],
     count: u32,
@@ -306,10 +445,7 @@ impl<'a> FrameSetup<'a, '_> {
         measures: DataSet<'_>,
         concatenation: Option<&Concatenation>,
     ) -> Result<FrameLocations, Error> {
-        let focal = positive(
-            word(data, FOCAL_PLANE_COUNT, self.order)?,
-            FOCAL_PLANE_COUNT,
-        )?;
+        let focal = positive(word(data, FOCAL_PLANE_COUNT)?, FOCAL_PLANE_COUNT)?;
         let focal_step = optional(measures, FOCAL_STEP)?
             .map(|value| decimals::<1>(value, FOCAL_STEP).map(|[mm]| mm))
             .transpose()?;
@@ -367,7 +503,7 @@ impl<'a> FrameSetup<'a, '_> {
             .address(index, self.size)
             .ok_or(Error::TileAddresses)?;
         if let Some(item) = self.groups.macro_for(frame, SLIDE_POSITION)? {
-            let (explicit, measured) = position(item, self.order, self.geometry.size)?;
+            let (explicit, measured) = position(item, self.geometry.size)?;
             if explicit != origin
                 || !self.full_position_agrees(origin, plane, layout.focal_step_mm, measured)
             {
@@ -442,7 +578,7 @@ impl<'a> FrameSetup<'a, '_> {
             .groups
             .macro_for(frame, SLIDE_POSITION)?
             .ok_or(Error::Attribute(SLIDE_POSITION))?;
-        let (origin, [_, _, z]) = position(tile, self.order, self.geometry.size)?;
+        let (origin, [_, _, z]) = position(tile, self.geometry.size)?;
         let z = if z == 0.0 { 0.0 } else { z };
         let path = self
             .groups
@@ -462,17 +598,21 @@ impl<'a> FrameSetup<'a, '_> {
     }
 }
 
-fn position(
-    data: DataSet<'_>,
-    order: ByteOrder,
-    matrix: [u32; 2],
-) -> Result<([u32; 2], [f64; 3]), Error> {
+fn position(data: DataSet<'_>, matrix: [u32; 2]) -> Result<([u32; 2], [f64; 3]), Error> {
     let coordinate = |tag, limit| {
         let element = required(data, tag)?;
-        let raw = order
-            .u32(value(element, VR::SL, tag)?)
-            .ok_or(Error::Attribute(tag))?;
-        let signed = i32::from_ne_bytes(raw.to_ne_bytes());
+        let signed = match element {
+            Element::Native(element, order) => {
+                let raw = order
+                    .u32(native_value(element, VR::SL, tag)?)
+                    .ok_or(Error::Attribute(tag))?;
+                i32::from_ne_bytes(raw.to_ne_bytes())
+            }
+            Element::Json(value) => match value.value() {
+                MetadataValue::Signed32(values) if value.vr() == VR::SL => only(values, tag)?,
+                _ => return Err(Error::Attribute(tag)),
+            },
+        };
         u32::try_from(signed)
             .ok()
             .and_then(|value| value.checked_sub(1))
@@ -509,12 +649,61 @@ fn path_identifier(data: DataSet<'_>) -> Result<&str, Error> {
     Ok(id)
 }
 
-fn optional(data: DataSet<'_>, tag: Tag) -> Result<Option<Element<'_>>, Error> {
-    match data.get_unique(tag) {
-        Some(element) => Ok(Some(element)),
-        None if data.get(tag).is_some() => Err(Error::Attribute(tag)),
-        None => Ok(None),
+#[derive(Clone, Copy)]
+enum DataSet<'a> {
+    Native(NativeSet<'a>, ByteOrder),
+    Json(&'a MetadataSet),
+}
+
+impl<'a> DataSet<'a> {
+    fn get(self, tag: Tag) -> Option<Element<'a>> {
+        match self {
+            Self::Native(set, order) => set.get(tag).map(|element| Element::Native(element, order)),
+            Self::Json(set) => set.get(tag).map(Element::Json),
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Element<'a> {
+    Native(NativeElement<'a>, ByteOrder),
+    Json(&'a MetadataElement),
+}
+
+#[derive(Clone)]
+enum Items<'a> {
+    Native(NativeItems<'a>, ByteOrder),
+    Json(std::slice::Iter<'a, MetadataSet>),
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = DataSet<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Native(items, order) => items.next().map(|set| DataSet::Native(set, *order)),
+            Self::Json(items) => items.next().map(DataSet::Json),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Native(items, _) => items.size_hint(),
+            Self::Json(items) => items.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for Items<'_> {}
+
+fn optional(data: DataSet<'_>, tag: Tag) -> Result<Option<Element<'_>>, Error> {
+    if let DataSet::Native(set, _) = data
+        && set.get_unique(tag).is_none()
+        && set.get(tag).is_some()
+    {
+        return Err(Error::Attribute(tag));
+    }
+    Ok(data.get(tag))
 }
 
 fn required(data: DataSet<'_>, tag: Tag) -> Result<Element<'_>, Error> {
@@ -522,7 +711,16 @@ fn required(data: DataSet<'_>, tag: Tag) -> Result<Element<'_>, Error> {
 }
 
 fn sequence(element: Element<'_>, tag: Tag) -> Result<Items<'_>, Error> {
-    element.items().ok_or(Error::Attribute(tag))
+    match element {
+        Element::Native(element, order) => element.items().map(|items| Items::Native(items, order)),
+        Element::Json(element) => match element.value() {
+            MetadataValue::Sequence(items) if element.vr() == VR::SQ => {
+                Some(Items::Json(items.iter()))
+            }
+            _ => None,
+        },
+    }
+    .ok_or(Error::Attribute(tag))
 }
 
 fn item(element: Element<'_>, tag: Tag) -> Result<DataSet<'_>, Error> {
@@ -533,7 +731,7 @@ fn item(element: Element<'_>, tag: Tag) -> Result<DataSet<'_>, Error> {
     items.next().ok_or(Error::Attribute(tag))
 }
 
-fn value(element: Element<'_>, vr: VR, tag: Tag) -> Result<&[u8], Error> {
+fn native_value(element: NativeElement<'_>, vr: VR, tag: Tag) -> Result<&[u8], Error> {
     element
         .value()
         .filter(|_| element.vr() == vr)
@@ -541,9 +739,35 @@ fn value(element: Element<'_>, vr: VR, tag: Tag) -> Result<&[u8], Error> {
 }
 
 fn text(element: Element<'_>, vr: VR, tag: Tag) -> Result<&str, Error> {
-    std::str::from_utf8(value(element, vr, tag)?).map_err(|_| Error::Attribute(tag))
+    match element {
+        Element::Native(element, _) => {
+            std::str::from_utf8(native_value(element, vr, tag)?).map_err(|_| Error::Attribute(tag))
+        }
+        Element::Json(element) => match element.value() {
+            MetadataValue::Text(values) if element.vr() == vr => match values.as_slice() {
+                [value] => Ok(value),
+                _ => Err(Error::Attribute(tag)),
+            },
+            _ => Err(Error::Attribute(tag)),
+        },
+    }
 }
 
+fn text_at(element: Element<'_>, vr: VR, tag: Tag, index: usize) -> Result<&str, Error> {
+    match element {
+        Element::Native(_, _) => text(element, vr, tag)?
+            .split('\\')
+            .nth(index)
+            .ok_or(Error::Attribute(tag)),
+        Element::Json(element) => match element.value() {
+            MetadataValue::Text(values) if element.vr() == vr => values
+                .get(index)
+                .map(String::as_str)
+                .ok_or(Error::Attribute(tag)),
+            _ => Err(Error::Attribute(tag)),
+        },
+    }
+}
 fn uid(data: DataSet<'_>, tag: Tag) -> Result<&str, Error> {
     checked_uid(required(data, tag)?, tag)
 }
@@ -556,29 +780,58 @@ fn positive(value: u32, tag: Tag) -> Result<u32, Error> {
     (value > 0).then_some(value).ok_or(Error::Attribute(tag))
 }
 
-fn word(data: DataSet<'_>, tag: Tag, order: ByteOrder) -> Result<u32, Error> {
-    read_word(required(data, tag)?, tag, order)
+fn only<T: Copy>(values: &[T], tag: Tag) -> Result<T, Error> {
+    match values {
+        [value] => Ok(*value),
+        _ => Err(Error::Attribute(tag)),
+    }
 }
 
-fn read_word(element: Element<'_>, tag: Tag, order: ByteOrder) -> Result<u32, Error> {
-    order
-        .u32(value(element, VR::UL, tag)?)
-        .ok_or(Error::Attribute(tag))
+fn word(data: DataSet<'_>, tag: Tag) -> Result<u32, Error> {
+    read_word(required(data, tag)?, tag)
 }
 
-fn short(data: DataSet<'_>, tag: Tag, order: ByteOrder) -> Result<u16, Error> {
-    read_short(required(data, tag)?, tag, order)
+fn read_word(element: Element<'_>, tag: Tag) -> Result<u32, Error> {
+    match element {
+        Element::Native(element, order) => order
+            .u32(native_value(element, VR::UL, tag)?)
+            .ok_or(Error::Attribute(tag)),
+        Element::Json(element) => match element.value() {
+            MetadataValue::Unsigned32(values) if element.vr() == VR::UL => only(values, tag),
+            _ => Err(Error::Attribute(tag)),
+        },
+    }
 }
 
-fn read_short(element: Element<'_>, tag: Tag, order: ByteOrder) -> Result<u16, Error> {
-    order
-        .u16(value(element, VR::US, tag)?)
-        .ok_or(Error::Attribute(tag))
+fn short(data: DataSet<'_>, tag: Tag) -> Result<u16, Error> {
+    read_short(required(data, tag)?, tag)
+}
+
+fn read_short(element: Element<'_>, tag: Tag) -> Result<u16, Error> {
+    match element {
+        Element::Native(element, order) => order
+            .u16(native_value(element, VR::US, tag)?)
+            .ok_or(Error::Attribute(tag)),
+        Element::Json(element) => match element.value() {
+            MetadataValue::Unsigned16(values) if element.vr() == VR::US => only(values, tag),
+            _ => Err(Error::Attribute(tag)),
+        },
+    }
 }
 
 fn decimals<const N: usize>(element: Element<'_>, tag: Tag) -> Result<[f64; N], Error> {
-    parse_decimal_components(text(element, VR::DS, tag)?.split('\\'), tag)
-        .map_err(|_| Error::Attribute(tag))
+    let result = match element {
+        Element::Native(_, _) => {
+            parse_decimal_components(text(element, VR::DS, tag)?.split('\\'), tag)
+        }
+        Element::Json(element) => match element.value() {
+            MetadataValue::Text(values) if element.vr() == VR::DS => {
+                parse_decimal_components(values.iter().map(String::as_str), tag)
+            }
+            _ => return Err(Error::Attribute(tag)),
+        },
+    };
+    result.map_err(|_| Error::Attribute(tag))
 }
 
 fn decimal(data: DataSet<'_>, tag: Tag) -> Result<f64, Error> {

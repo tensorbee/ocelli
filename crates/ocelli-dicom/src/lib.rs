@@ -70,7 +70,7 @@ pub use dicomweb::{
     SourceResponse, SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS,
     VIDEO_RESPONSE_DECODED_MAX, VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError,
     VideoInstanceRequest, VideoResponseRepresentation, compose_video_instance, instance_identity,
-    is_valid_uid, requested_instance_identity,
+    is_valid_uid, native_slide_frame, requested_instance_identity,
 };
 pub use display_aspect::{
     DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,
@@ -159,8 +159,9 @@ pub use series_open::{
     SeriesOpenReason, SpatialOrder, assemble_display, cine_timing, declared_frame_count,
 };
 pub use slide_pyramid::{
-    SlideFocalPlane, SlideIdentity, SlideInstance, SlideLevel, SlidePyramid, SlidePyramidError,
-    SlideTile, discover_slide_pyramid,
+    SLIDE_NATIVE_SYNTAX, SlideFocalPlane, SlideIdentity, SlideInstance, SlideLevel, SlidePyramid,
+    SlidePyramidError, SlideSamples, SlideTile, discover_slide_pyramid,
+    discover_slide_pyramid_json,
 };
 pub use source_geometry::{SourceExportMetadata, SourceGeometry};
 pub use surface_segmentation::{

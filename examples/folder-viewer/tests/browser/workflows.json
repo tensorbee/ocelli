@@ -4090,6 +4090,48 @@
           "providerScope": "display-management"
         }
       ]
+    },
+    {
+      "workflow": "whole-slide-frames",
+      "moreRow": "whole-slide-viewing",
+      "features": [
+        "F-144"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Whole-slide tiles use the dedicated native frame route and Canvas 2D."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Whole-slide tiles use the dedicated native frame route and Canvas 2D."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Whole-slide tiles use the dedicated native frame route and Canvas 2D."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Open and navigate a tiled whole slide",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "#remote-slide",
+      "cases": [
+        {
+          "invocation": "whole-slide/default",
+          "case": "whole-slide-visible-frame-lifecycle",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/whole-slide.mjs",
+          "providerScope": "slide-canvas"
+        }
+      ]
     }
   ],
   "referenceProfiles": []

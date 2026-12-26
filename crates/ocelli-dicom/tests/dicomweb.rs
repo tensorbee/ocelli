@@ -1054,3 +1054,79 @@ fn f241_requested_identity_refuses_each_static_fault() {
         );
     }
 }
+
+#[test]
+fn native_slide_frame_requires_the_requested_resource_and_native_pixels() {
+    use ocelli_dicom::native_slide_frame;
+
+    let expected = "https://archive.test/studies/2.25.1/series/2.25.2/instances/2.25.3/frames/1";
+    let octets = "application/octet-stream";
+    let media = "multipart/related; type=\"application/octet-stream\"; boundary=Frame_144";
+    let body = |location: &str, part_media: &str, length: &str, value: &[u8]| {
+        [
+            format!("--Frame_144\r\nContent-Type: {part_media}\r\nContent-Location: {location}\r\n{length}\r\n\r\n").as_bytes(),
+            value,
+            b"\r\n--Frame_144--\r\n",
+        ].concat()
+    };
+    let samples = [1, 2, 3, 4];
+    for location in [
+        expected,
+        "https://archive.test:443/studies/2.25.1/series/2.25.2/instances/2.25.3/frames/1",
+        "/studies/2.25.1/series/2.25.2/instances/2.25.3/frames/1",
+        "1",
+    ] {
+        assert_eq!(
+            native_slide_frame(
+                &body(location, octets, "Content-Length: 4", &samples),
+                media,
+                expected,
+                4
+            ),
+            Ok(samples.as_slice())
+        );
+    }
+    for location in [
+        "2",
+        "https://wrong.test/studies/2.25.1/series/2.25.2/instances/2.25.3/frames/1",
+        "https://archive.test:444/studies/2.25.1/series/2.25.2/instances/2.25.3/frames/1",
+    ] {
+        assert!(
+            native_slide_frame(
+                &body(location, octets, "Content-Length: 4", &samples),
+                media,
+                expected,
+                4
+            )
+            .is_err()
+        );
+    }
+    for (part_media, length) in [
+        ("image/jpeg", "Content-Length: 4"),
+        (
+            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.4.50",
+            "Content-Length: 4",
+        ),
+        (octets, "Content-Length: 3"),
+        (octets, "Transfer-Encoding: base64"),
+    ] {
+        assert!(
+            native_slide_frame(
+                &body(expected, part_media, length, &samples),
+                media,
+                expected,
+                4
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        native_slide_frame(
+            &body(expected, octets, "Content-Length: 4", &samples),
+            media,
+            expected,
+            6
+        )
+        .is_err()
+    );
+}

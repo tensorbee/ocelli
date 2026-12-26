@@ -13,7 +13,7 @@ const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map
 function page(names: string[], globals: Record<string, unknown> = {}) {
   const context = createContext({ syncAxisControls: () => false, seriesOf: () => null, Error, Number, Map, Set, Uint8Array, AbortController, AbortSignal, TextDecoder,
     displayBinding: null, publishDisplayPresentation: vi.fn(),
-    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null,
+    acquiredSeg: null, acquiredSegJob: null, acquiredSegControls: null, remoteConfig: null, slideView: null,
     segEditSessions: new Map(), segEditJob: null, retireSegFile: vi.fn(),
     // F-313's page default, the seg-stale refusal the pump last wrote, none.
     segStaleNotice: null,

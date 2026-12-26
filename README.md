@@ -137,6 +137,11 @@ Choose **DICOMweb** to open the browser in the left **Series** column. Select
 a study, series and instance, then choose **Display remote frame** after the
 fetch completes. The service must allow requests from the viewer's origin.
 
+For compatible microscopy series, choose **Open whole slide** after
+selecting the series. Use **Pan**, **Zoom**, and **Fit** in Navigate.
+The archive must provide DICOM JSON series metadata and native 8-bit
+RGB or MONOCHROME2 frames through WADO-RS.
+
 To read two studies side by side, enter an exact **Patient ID** and an
 optional **Study date or range** in the DICOMweb panel. Choose **Current**
 or **Prior**, select an instance and display it in that reading cell.

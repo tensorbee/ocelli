@@ -300,7 +300,7 @@ fn sparse_frame_addresses_keep_input_order_paths_and_focal_positions() -> Fixtur
         (0x5200, 0x9230),
         vec![
             frame(5, 5, "B", "-7.5"),
-            frame(1, 1, "A", "2"),
+            frame(1, 1, "A", "0.0000005"),
             frame(1, 1, "A", "0"),
         ],
     );
@@ -314,6 +314,11 @@ fn sparse_frame_addresses_keep_input_order_paths_and_focal_positions() -> Fixtur
         .instances
         .first()
         .ok_or("expected discovered record")?;
+    assert_eq!(a.visible_frames([0, 0, 1, 1], "A", 0.0, 0.0, 2)?, [3]);
+    assert_eq!(
+        a.visible_frames([0, 0, 1, 1], "A", 0.000_000_5, 0.0, 2)?,
+        [2]
+    );
     let b = layer.instances.get(1).ok_or("expected discovered record")?;
     assert_eq!(
         a.tile(1),
@@ -326,7 +331,7 @@ fn sparse_frame_addresses_keep_input_order_paths_and_focal_positions() -> Fixtur
     );
     assert_eq!(
         a.tile(2).ok_or("second encoded frame")?.focal_plane,
-        SlideFocalPlane::Micrometers(2.0)
+        SlideFocalPlane::Micrometers(0.000_000_5)
     );
     assert_eq!(
         a.tile(3).ok_or("third encoded frame")?.focal_plane,
@@ -452,16 +457,23 @@ fn counts_large_implicit_layouts_without_dense_expansion() -> FixtureResult {
     );
     full(&mut huge, 1, 1);
     let result = discover_slide_pyramid(&[&bytes(huge, LE)])?;
-    let last = result
+    let instance = result
         .levels
         .first()
         .ok_or("expected discovered record")?
         .instances
         .first()
-        .ok_or("expected discovered record")?
-        .tile(1_350_000_000)
-        .ok_or("last frame")?;
+        .ok_or("expected discovered record")?;
+    let last = instance.tile(1_350_000_000).ok_or("last frame")?;
     assert_eq!(last.origin, [44_999, 29_999]);
+    assert_eq!(
+        instance.visible_frames([44_998, 29_998, 45_000, 30_000], "A", 0.0, 0.0, 4)?,
+        [1_349_954_999, 1_349_955_000, 1_349_999_999, 1_350_000_000]
+    );
+    assert!(matches!(
+        instance.visible_frames([0, 0, 45_000, 30_000], "A", 0.0, 0.0, 4),
+        Err(SlidePyramidError::Budget)
+    ));
     let sparse = volume(
         "2.25.14361",
         [45_000, 30_000],

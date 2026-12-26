@@ -310,6 +310,24 @@
     touch-action: none;
     overscroll-behavior: none;
   }
+  #slide-panel {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    background: #11151b;
+  }
+  #slide-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  #slide-panel[data-tool="zoom"] #slide-canvas { cursor: zoom-in; }
+  #slide-panel footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 8px;
+    background: var(--raised);
+  }
   .cell {
     position: relative;
     min-width: 0;
@@ -1233,6 +1251,7 @@
       <button type="button" id="remote-local" hidden>Show local</button>
     </div>
     <ol id="remote-list"></ol>
+    <button id="remote-slide" type="button" hidden>Open whole slide</button>
     <button type="button" id="prior-next-page" hidden>Next page</button>
     <div id="remote-presets" hidden aria-label="Remote source presets"></div>
   </section>
@@ -1505,6 +1524,10 @@
   </div>
 </template>
 <div class="canvas-wrap" id="wrap">
+  <section id="slide-panel" aria-label="Whole slide" data-tool="pan" hidden>
+    <canvas id="slide-canvas" tabindex="0" aria-label="Whole-slide image"></canvas>
+    <footer><output role="status"></output><button type="button">Close whole slide</button></footer>
+  </section>
   <div id="empty">
     <h2>Open a study</h2>
     <p>Open a folder of DICOM files from this computer, or open the generated CT to try the tools. Files stay where they are.</p>
@@ -2275,6 +2298,7 @@ let seriesList = [];
 const seriesByKey = new Map();
 let sourceMode = "";
 let remoteConfig = null;
+let slideView = null;
 let remoteConfigSettled = false;
 const positions = new Map();
 const cache = new Map();
@@ -3239,6 +3263,7 @@ function remoteReleaseCell(vp) {
 }
 
 function remoteRelease() {
+  slideView?.close();
   remoteHeadersRelease(true);
   remoteEpoch += 1;
   const staged = remoteStagedMeta;
@@ -3372,6 +3397,7 @@ function priorStudyFilters(rawId, rawDate) {
 }
 
 function remoteClearBrowse() {
+  document.getElementById("remote-slide").hidden = true;
   remoteBrowseOwner?.controller.abort();
   remoteBrowseOwner = null;
   remoteFetchOwner = null;
@@ -3504,6 +3530,21 @@ async function remoteOpenSeries(studyUid, studyPage) {
 async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
   const provider = remoteProvider;
   const attempt = remoteBeginBrowse(studyPage.query === null);
+  const slideButton = document.getElementById("remote-slide");
+  slideButton.hidden = false;
+  slideButton.onclick = async () => {
+    slideButton.disabled = true;
+    try {
+      const { mountSlide } = await import("/slide-view.js");
+      if (!remoteBrowseCurrent(attempt)) return;
+      slideView ??= mountSlide(document.getElementById("slide-panel"), remoteState, syncToolButtons);
+      await slideView.open(remoteConfig.studiesServiceUrl, studyUid, seriesUid);
+    } catch {
+      if (remoteBrowseCurrent(attempt)) remoteState("The whole-slide viewer is unavailable.");
+    } finally {
+      slideButton.disabled = false;
+    }
+  };
   remoteState("Searching instances.");
   try {
     const result = await provider.searchInstances(studyUid, seriesUid, { signal: attempt.controller.signal });
@@ -3513,7 +3554,7 @@ async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
       if (remoteBrowseSelection(attempt)) remoteFetchInstance(studyUid, seriesUid, row.instanceUid, remoteReadingTarget());
     });
     document.getElementById("remote-list").prepend(remoteBackItem(studyPage, attempt));
-    remoteState(result.rows.length ? "Choose an instance." : "No instances were found.");
+    if (!slideView?.active()) remoteState(result.rows.length ? "Choose an instance." : "No instances were found.");
   } catch (error) {
     if (!remoteBrowseCurrent(attempt)) return;
     attempt.settled = true;
@@ -3545,6 +3586,7 @@ function remoteReadingTarget() {
 }
 
 async function remoteFetchInstance(studyUid, seriesUid, instanceUid, reading = null) {
+  slideView?.close();
   const provider = remoteProvider;
   if (!provider) return;
   if (reading && !reading.vp) {
@@ -3603,6 +3645,7 @@ function remoteOwnerAt(vp) {
 // User-intent gate only. Background painters and promise continuations must
 // use remoteOwns directly, so a stale local reply cannot cancel Display.
 function remoteLocalAction(vp) {
+  if (slideView?.active()) return false;
   if (!vp) return false;
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
     remoteState("Show local before using the local image controls.");
@@ -3914,6 +3957,7 @@ function remoteFailOwner(owner, pair, text) {
 // Every await is followed by the epoch, spawn and viewport-load ownership
 // check before any status or DOM write.
 async function remoteDisplay(target, role = null) {
+  slideView?.close();
   const provider = remoteProvider;
   if (!provider) {
     remoteState("The DICOMweb library is not available.");
@@ -7199,6 +7243,11 @@ function isDraw(name) {
 }
 
 function setTool(next) {
+  if (slideView?.active()) {
+    if (next === "pan" || next === "zoom") slideView.tool(next);
+    else remoteState("Use Pan, Zoom, or Fit on the whole slide.");
+    return;
+  }
   const vp = activeViewport();
   if (vp?.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (remoteOwns(vp) && !vp.mprRemote?.shown) {
@@ -7250,7 +7299,8 @@ function setTool(next) {
 // The tool buttons and the tile button, from the active viewport.
 function syncToolButtons() {
   const vp = activeViewport();
-  const activeTool = remoteOwns(vp) && !vp.mprRemote?.shown ? remoteOwnerAt(vp)?.tool : tool;
+  const activeTool = slideView?.active() ? document.getElementById("slide-panel").dataset.tool
+    : remoteOwns(vp) && !vp.mprRemote?.shown ? remoteOwnerAt(vp)?.tool : tool;
   for (const name of TOOLS) {
     const button = document.getElementById("tool-" + name);
     button.classList.toggle("active", name === activeTool);
@@ -12371,6 +12421,10 @@ function nextUnshownKey() {
 }
 
 function fitView(vp, options = {}) {
+  if (slideView?.active()) {
+    slideView.fit();
+    return;
+  }
   if (vp?.mprMode === "ray" || vp?.mprMode === "solid") { volumeSetRayControls(vp, volumeRayFit()); return; }
   if (!options.remoteActivation && vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (!options.remoteActivation && vp.mprRemote?.shown) { volumeLayout(vp); return; }
