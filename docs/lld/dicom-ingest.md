@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135
-**Last updated:** 2026-12-24
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143
+**Last updated:** 2026-12-26
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -57,6 +57,47 @@ The order is fixed by DICOM PS3.10 sections 7 and 7.1.
 
 There is no retry with Explicit VR Little Endian and no alternate-syntax
 fallback.
+
+## Whole-slide pyramid discovery
+
+`ocelli_dicom::discover_slide_pyramid` takes a selected set of
+VL Whole Slide Microscopy Part 10 inputs. Only VOLUME instances
+contribute levels. Their study, series, slide frame of reference
+and optional Pyramid UID must agree. For legacy input without a
+Pyramid UID, the caller selects one coherent set from the series.
+Pixel spacing determines the level order. The returned spacing and
+relative scale are in column, row order. Matrix origin and slide
+orientation are retained per level.
+
+For TILED_FULL, the instance-local frame number selects a compact
+interval. The concatenation offset places that interval in the
+layer's implicit column, row, focal plane and optical path order.
+The pieces must agree on the original source instance as well as the
+addressing attributes. One result admits only one representation of
+each original SOP. An unsupplied interval stays absent. Full layers
+require the optical path count and spacing for multiple focal planes.
+Any explicit full frame location is checked against its implicit address
+and physical position with the existing geometry tolerance.
+
+For TILED_SPARSE or when
+Dimension Organization Type is absent, the index retains each
+encoded position, optical path and Z offset. A frame's tile size
+comes from its own SOP instance. Exact duplicate sparse positions
+in the same path and focal plane are refused. Distinct sparse tile
+origins can overlap across SOP instances. Within one SOP, the tile
+origins must share the row and column grid residues, including across
+pieces of one original SOP. The pixel measures come from the shared
+functional group. The returned extent is clipped to the matrix
+while the nominal tile size remains available on the instance.
+
+The source index caps its temporary workspace per input at 64 MiB.
+Discovery accepts up to 4,096 inputs and retains up to 1,048,576
+explicit sparse frames per pyramid. Dense metadata size depends on
+the number of supplied instances, independent of grid dimensions.
+The parser uses each input's declared transfer syntax. The output
+retains the syntax UID and does not materialize a pixel array.
+Coordinates inside the matrix use zero-based columns and rows.
+Frame lookup uses one-based SOP-local frame numbers.
 
 ## Coded SR measurements
 

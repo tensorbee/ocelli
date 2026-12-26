@@ -22,8 +22,9 @@ paths use [PS3.3 C.8.12.6](https://dicom.nema.org/medical/dicom/current/output/c
 Sparse or absent organization uses explicit positions. Full order
 varies column first, then row, focal plane, and optical path, in the
 sequence's order. [PS3.3 C.7.6.17.3](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_c.7.6.17.3.html)
-Logical concatenation offsets are zero-based. SOP-local frame numbers for
-consumers are one-based. [PS3.3 C.7.6.16](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.16.html)
+Logical concatenation offsets are zero-based, and the original SOP Instance
+UID must agree across pieces. SOP-local frame numbers for consumers are
+one-based. [PS3.3 C.7.6.16](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.16.html)
 
 ## What the specification does not cover
 
@@ -56,11 +57,14 @@ Part 10 source index. The output owns a set of `SlideLevel` records, their
 SOP and transfer-syntax references, local frame counts and geometry.
 `SlideInstance::tile(frame_number)` returns the tile's zero-based
 column/row origin, edge-clipped extent, optical path and focal position.
-Sparse z positions retain the encoded numeric coordinate. Full focal
+Sparse z positions retain the encoded numeric coordinate. Each SOP uses
+its own aligned sparse grid under PS3.3 A.32.8.4. Full focal
 planes preserve their implicit zero-based ordinal. Expose an iterator
 over discovered levels and instances through their record fields.
 Bounds apply to instance count, metadata parser workspace per instance
-and retained explicit sparse tiles. Full frame intervals stay compact.
+and retained explicit sparse tiles. Full frame intervals stay compact. Validate supplied physical positions
+using slide orientation, pixel spacing, and focal spacing, with the existing
+DICOM geometry tolerance. Require Number of Optical Paths for TILED_FULL.
 Tile retrieval, rendering, colour and the unified scene remain their
 scheduled consumers. Neither the folder viewer nor existing readers
 gain a new path in this story.
@@ -78,7 +82,9 @@ gain a new path in this story.
 Discovery produces a complete result or a structural refusal. It publishes
 no partially admitted level. Full layers come from one complete standalone
 instance or one concatenation whose supplied intervals do not overlap.
-A missing concatenation member leaves a hole. Within a layer, full instances
+A missing concatenation member leaves a hole. Concatenation pieces
+must share the original SOP UID and common grid. One result admits a
+single representation of each original SOP. Within a layer, full instances
 must agree on their implicit frame layout and cannot be combined with
 sparse groups. Explicit full positions and optical paths, when supplied,
 must agree with the implicit address.
@@ -107,6 +113,7 @@ Add the story to `ocelli-dicom`. Reuse the existing Part 10 `Envelope`,
 `DataSet`, byte order and decimal parser. Keep full ranges and a vector of
 sparse frame positions in the instance model. Resolve sparse macros from
 per-frame or shared groups, with a structural refusal for both at once.
+Read Pixel Measures only from its mandatory shared group.
 Build levels using exact numeric spacing and validate structural identity
 before granting frame lookup. DICOMweb frame selection, pixel decoding
 and scene composition are deferred to their assigned stories.
@@ -158,8 +165,8 @@ Update `docs/lld/dicom-ingest.md` with admission and addressing.
 
 ## User-facing documentation impact
 
-No change. F-143 delivers a Rust metadata API. The user-facing matrix
-continues to describe whole-slide viewing as planned.
+The changelog describes the Rust metadata API. The viewer help and
+capability matrix continue to describe whole-slide viewing as planned.
 
 ## Open questions
 

@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Rust callers can discover whole-slide pyramid levels and tile addresses
+  from DICOM metadata, including sparse tiles and split instances.
+
 - Compare can create or join a room on an optional self-hosted service.
   Single-use invitations expire within five minutes. Each reader opens the
   same local files and can share presentation, new marks, and presence.

@@ -1,0 +1,586 @@
+//! DICOM attributes and functional-group admission for slide discovery.
+
+use super::{
+    Candidate, Concatenation, Error, FrameLocations, FullLayout, Geometry, SlideIdentity,
+    SlideInstance, SparsePosition,
+};
+use crate::{
+    Tag, VR,
+    dicomweb::validated_instance_uid_text,
+    frame_geometry::{parse_decimal_components, positions_coincide},
+    parse::overlay::{ByteOrder, DataSet, Element, Envelope, IndexError, Items, Part10},
+};
+
+const STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.6";
+const MAX_PATHS: usize = 256;
+const INDEX_BYTES: usize = 64 * 1024 * 1024;
+
+const IMAGE_TYPE: Tag = Tag(0x0008, 0x0008);
+const CLASS: Tag = Tag(0x0008, 0x0016);
+const INSTANCE: Tag = Tag(0x0008, 0x0018);
+const FOCAL_STEP: Tag = Tag(0x0018, 0x0088);
+const PYRAMID: Tag = Tag(0x0008, 0x0019);
+const STUDY: Tag = Tag(0x0020, 0x000d);
+const SERIES: Tag = Tag(0x0020, 0x000e);
+const REFERENCE: Tag = Tag(0x0020, 0x0052);
+const CONCAT_SOURCE: Tag = Tag(0x0020, 0x0242);
+const CONCAT_UID: Tag = Tag(0x0020, 0x9161);
+const CONCAT_NUMBER: Tag = Tag(0x0020, 0x9162);
+const CONCAT_TOTAL: Tag = Tag(0x0020, 0x9163);
+const CONCAT_OFFSET: Tag = Tag(0x0020, 0x9228);
+const ORGANIZATION: Tag = Tag(0x0020, 0x9311);
+const FRAMES: Tag = Tag(0x0028, 0x0008);
+const ROWS: Tag = Tag(0x0028, 0x0010);
+const COLUMNS: Tag = Tag(0x0028, 0x0011);
+const SPACING: Tag = Tag(0x0028, 0x0030);
+const PIXEL_MEASURES: Tag = Tag(0x0028, 0x9110);
+const X: Tag = Tag(0x0040, 0x072a);
+const Y: Tag = Tag(0x0040, 0x073a);
+const Z: Tag = Tag(0x0040, 0x074a);
+const MATRIX_COLUMNS: Tag = Tag(0x0048, 0x0006);
+const MATRIX_ROWS: Tag = Tag(0x0048, 0x0007);
+const MATRIX_ORIGIN: Tag = Tag(0x0048, 0x0008);
+const ORIENTATION: Tag = Tag(0x0048, 0x0102);
+const OPTICAL_PATHS: Tag = Tag(0x0048, 0x0105);
+const OPTICAL_PATH_ID: Tag = Tag(0x0048, 0x0106);
+const OPTICAL_PATH_GROUP: Tag = Tag(0x0048, 0x0207);
+const SLIDE_POSITION: Tag = Tag(0x0048, 0x021a);
+const COLUMN_POSITION: Tag = Tag(0x0048, 0x021e);
+const ROW_POSITION: Tag = Tag(0x0048, 0x021f);
+const OPTICAL_PATH_COUNT: Tag = Tag(0x0048, 0x0302);
+const FOCAL_PLANE_COUNT: Tag = Tag(0x0048, 0x0303);
+const SHARED: Tag = Tag(0x5200, 0x9229);
+const PER_FRAME: Tag = Tag(0x5200, 0x9230);
+
+pub(super) fn read_candidate(
+    bytes: &[u8],
+    sparse_remaining: &mut usize,
+) -> Result<Option<Candidate>, Error> {
+    let envelope = Envelope::read(bytes)?;
+    if envelope.sop_class_uid() != STORAGE {
+        return Ok(None);
+    }
+    let part10 = envelope
+        .index_source(INDEX_BYTES)
+        .map_err(|error| match error {
+            IndexError::Part10(error) => Error::Part10(error),
+            IndexError::Budget => Error::Budget,
+            IndexError::Allocation => Error::Allocation,
+        })?;
+    let dataset = part10.data_set();
+    if uid(dataset, CLASS)? != envelope.sop_class_uid()
+        || uid(dataset, INSTANCE)? != envelope.sop_instance_uid()
+    {
+        return Err(Error::Identity);
+    }
+    let image_type = text(required(dataset, IMAGE_TYPE)?, VR::CS, IMAGE_TYPE)?;
+    match image_type.split('\\').nth(2).map(str::trim) {
+        Some("VOLUME") => Ok(Some(read_instance(&part10, sparse_remaining)?)),
+        Some("THUMBNAIL" | "LABEL" | "OVERVIEW" | "LOCALIZER") => Ok(None),
+        _ => Err(Error::Attribute(IMAGE_TYPE)),
+    }
+}
+
+fn read_instance(part: &Part10<'_>, sparse_remaining: &mut usize) -> Result<Candidate, Error> {
+    let data = part.data_set();
+    let order = part.byte_order();
+    let count = text(required(data, FRAMES)?, VR::IS, FRAMES)?
+        .trim_matches(' ')
+        .parse::<i32>()
+        .ok()
+        .and_then(|count| u32::try_from(count).ok())
+        .filter(|count| *count > 0)
+        .ok_or(Error::Attribute(FRAMES))?;
+    let groups = FrameGroups::new(data, count)?;
+    let measures = groups
+        .macro_for(None, PIXEL_MEASURES)?
+        .ok_or(Error::Attribute(PIXEL_MEASURES))?;
+    let geometry = geometry(data, pixel_spacing(measures)?, order)?;
+    let full = match optional(data, ORGANIZATION)?
+        .map(|element| text(element, VR::CS, ORGANIZATION))
+        .transpose()?
+        .map(str::trim)
+    {
+        Some("TILED_FULL") => true,
+        Some("TILED_SPARSE") | None => false,
+        _ => return Err(Error::Attribute(ORGANIZATION)),
+    };
+    let tile_size = [
+        positive(u32::from(short(data, COLUMNS, order)?), COLUMNS)?,
+        positive(u32::from(short(data, ROWS, order)?), ROWS)?,
+    ];
+    let paths = optical_paths(data, order, full)?;
+    let concatenation = read_concatenation(data, order)?;
+    let matrix = geometry.size;
+    let setup = FrameSetup {
+        groups,
+        order,
+        geometry,
+        size: tile_size,
+        count,
+        paths: &paths,
+    };
+    let frames = if full {
+        setup.full(data, measures, concatenation.as_ref())?
+    } else {
+        setup.sparse(sparse_remaining)?
+    };
+    Ok(Candidate {
+        identity: SlideIdentity {
+            study_uid: uid(data, STUDY)?.to_owned(),
+            series_uid: uid(data, SERIES)?.to_owned(),
+            frame_of_reference_uid: uid(data, REFERENCE)?.to_owned(),
+            pyramid_uid: optional(data, PYRAMID)?
+                .map(|element| checked_uid(element, PYRAMID).map(str::to_owned))
+                .transpose()?,
+        },
+        geometry,
+        instance: SlideInstance {
+            uid: part.envelope().sop_instance_uid().to_owned(),
+            syntax: part.envelope().transfer_syntax().uid(),
+            count,
+            matrix,
+            tile_size,
+            paths,
+            frames,
+        },
+        concatenation,
+    })
+}
+
+fn geometry(data: DataSet<'_>, spacing: [f64; 2], order: ByteOrder) -> Result<Geometry, Error> {
+    let origin_item = item(required(data, MATRIX_ORIGIN)?, MATRIX_ORIGIN)?;
+    let origin = [
+        decimal(origin_item, X)?,
+        decimal(origin_item, Y)?,
+        optional(origin_item, Z)?
+            .map(|value| decimals::<1>(value, Z).map(|[z]| z))
+            .transpose()?
+            .unwrap_or(0.0),
+    ];
+    let orientation = decimals::<6>(required(data, ORIENTATION)?, ORIENTATION)?;
+    let [rx, ry, rz, cx, cy, cz] = orientation;
+    let row = glam::DVec3::new(rx, ry, rz);
+    let column = glam::DVec3::new(cx, cy, cz);
+    let tolerance = ocelli_pixel::DIRECTION_COSINE_TOLERANCE;
+    if (row.length() - 1.0).abs() > tolerance
+        || (column.length() - 1.0).abs() > tolerance
+        || row.dot(column).abs() > tolerance
+    {
+        return Err(Error::Attribute(ORIENTATION));
+    }
+    Ok(Geometry {
+        size: [
+            positive(word(data, MATRIX_COLUMNS, order)?, MATRIX_COLUMNS)?,
+            positive(word(data, MATRIX_ROWS, order)?, MATRIX_ROWS)?,
+        ],
+        spacing,
+        origin,
+        orientation,
+    })
+}
+
+fn optical_paths(data: DataSet<'_>, order: ByteOrder, full: bool) -> Result<Vec<String>, Error> {
+    let items = sequence(required(data, OPTICAL_PATHS)?, OPTICAL_PATHS)?;
+    if items.len() == 0 || items.len() > MAX_PATHS {
+        return Err(Error::Attribute(OPTICAL_PATHS));
+    }
+    let count = optional(data, OPTICAL_PATH_COUNT)?
+        .map(|element| read_word(element, OPTICAL_PATH_COUNT, order))
+        .transpose()?;
+    if (full && count.is_none()) || count.is_some_and(|count| count as usize != items.len()) {
+        return Err(Error::Attribute(OPTICAL_PATH_COUNT));
+    }
+    let mut paths = Vec::new();
+    paths
+        .try_reserve_exact(items.len())
+        .map_err(|_| Error::Allocation)?;
+    for path in items {
+        let id = path_identifier(path)?;
+        if paths.iter().any(|known| known == id) {
+            return Err(Error::Attribute(OPTICAL_PATH_ID));
+        }
+        paths.push(id.to_owned());
+    }
+    Ok(paths)
+}
+
+fn read_concatenation(data: DataSet<'_>, order: ByteOrder) -> Result<Option<Concatenation>, Error> {
+    let Some(value) = optional(data, CONCAT_UID)? else {
+        if [CONCAT_SOURCE, CONCAT_OFFSET, CONCAT_NUMBER, CONCAT_TOTAL]
+            .into_iter()
+            .any(|tag| data.get(tag).is_some())
+        {
+            return Err(Error::Attribute(CONCAT_UID));
+        }
+        return Ok(None);
+    };
+    let number = short(data, CONCAT_NUMBER, order)?;
+    let offset = word(data, CONCAT_OFFSET, order)?;
+    let total = optional(data, CONCAT_TOTAL)?
+        .map(|value| read_short(value, CONCAT_TOTAL, order))
+        .transpose()?;
+    if number == 0
+        || (number == 1) != (offset == 0)
+        || total.is_some_and(|total| total < 2 || total < number)
+    {
+        return Err(Error::TileAddresses);
+    }
+    Ok(Some(Concatenation {
+        uid: checked_uid(value, CONCAT_UID)?.to_owned(),
+        source_uid: uid(data, CONCAT_SOURCE)?.to_owned(),
+        number,
+        total,
+        offset,
+    }))
+}
+
+struct FrameGroups<'a> {
+    shared: Option<DataSet<'a>>,
+    per_frame: Option<Items<'a>>,
+}
+
+impl<'a> FrameGroups<'a> {
+    fn new(data: DataSet<'a>, count: u32) -> Result<Self, Error> {
+        let shared = optional(data, SHARED)?
+            .map(|element| sequence(element, SHARED))
+            .transpose()?;
+        if shared.as_ref().is_some_and(|items| items.len() > 1) {
+            return Err(Error::Attribute(SHARED));
+        }
+        let per_frame = optional(data, PER_FRAME)?
+            .map(|element| sequence(element, PER_FRAME))
+            .transpose()?;
+        if per_frame
+            .as_ref()
+            .is_some_and(|items| items.len() != count as usize)
+        {
+            return Err(Error::Attribute(PER_FRAME));
+        }
+        Ok(Self {
+            shared: shared.and_then(|mut items| items.next()),
+            per_frame,
+        })
+    }
+
+    fn macro_for(
+        &self,
+        frame: Option<DataSet<'a>>,
+        tag: Tag,
+    ) -> Result<Option<DataSet<'a>>, Error> {
+        let from = |place: Option<DataSet<'a>>| {
+            place
+                .map(|place| optional(place, tag))
+                .transpose()
+                .map(Option::flatten)
+        };
+        let local = from(frame)?;
+        let shared = from(self.shared)?;
+        if local.is_some() && shared.is_some() {
+            return Err(Error::Attribute(tag));
+        }
+        local.or(shared).map(|group| item(group, tag)).transpose()
+    }
+}
+
+struct FrameSetup<'a, 'p> {
+    groups: FrameGroups<'a>,
+    order: ByteOrder,
+    geometry: Geometry,
+    size: [u32; 2],
+    count: u32,
+    paths: &'p [String],
+}
+
+impl<'a> FrameSetup<'a, '_> {
+    fn check_measures_placement(frame: Option<DataSet<'a>>) -> Result<(), Error> {
+        if frame.is_some_and(|frame| frame.get(PIXEL_MEASURES).is_some()) {
+            return Err(Error::Attribute(PIXEL_MEASURES));
+        }
+        Ok(())
+    }
+
+    fn full(
+        self,
+        data: DataSet<'_>,
+        measures: DataSet<'_>,
+        concatenation: Option<&Concatenation>,
+    ) -> Result<FrameLocations, Error> {
+        let focal = positive(
+            word(data, FOCAL_PLANE_COUNT, self.order)?,
+            FOCAL_PLANE_COUNT,
+        )?;
+        let focal_step = optional(measures, FOCAL_STEP)?
+            .map(|value| decimals::<1>(value, FOCAL_STEP).map(|[mm]| mm))
+            .transpose()?;
+        let focal_step_mm = if focal > 1 {
+            focal_step
+                .filter(|step| *step > 0.0)
+                .ok_or(Error::Attribute(FOCAL_STEP))?
+        } else {
+            0.0
+        };
+        if focal_step.is_some_and(|step| step < 0.0)
+            || !(f64::from(focal - 1) * focal_step_mm).is_finite()
+        {
+            return Err(Error::Attribute(FOCAL_STEP));
+        }
+        let layout = FullLayout::new(
+            self.geometry.size,
+            self.size,
+            focal,
+            focal_step_mm,
+            self.paths.len(),
+            concatenation.map_or(0, |c| c.offset),
+        )?;
+        let end = u64::from(layout.offset) + u64::from(self.count);
+        if end > layout.total_frames || (concatenation.is_none() && end != layout.total_frames) {
+            return Err(Error::TileAddresses);
+        }
+        if let Some(frames) = self.groups.per_frame.clone() {
+            for (index, frame) in (0..self.count).zip(frames) {
+                self.check_full_frame(layout, index, Some(frame))?;
+            }
+        } else if self.groups.macro_for(None, SLIDE_POSITION)?.is_some()
+            || self.groups.macro_for(None, OPTICAL_PATH_GROUP)?.is_some()
+        {
+            // A shared macro is constant. For the monotone full address
+            // ordering compare the first and last values without expanding it.
+            self.check_full_frame(layout, 0, None)?;
+            let position = self.groups.macro_for(None, SLIDE_POSITION)?.is_some();
+            if position && self.count > 1 && layout.tiles_per_path > 1 {
+                return Err(Error::TileAddresses);
+            }
+            self.check_full_frame(layout, self.count - 1, None)?;
+        }
+        Ok(FrameLocations::Full(layout))
+    }
+
+    fn check_full_frame(
+        &self,
+        layout: FullLayout,
+        index: u32,
+        frame: Option<DataSet<'a>>,
+    ) -> Result<(), Error> {
+        Self::check_measures_placement(frame)?;
+        let (origin, path, plane) = layout
+            .address(index, self.size)
+            .ok_or(Error::TileAddresses)?;
+        if let Some(item) = self.groups.macro_for(frame, SLIDE_POSITION)? {
+            let (explicit, measured) = position(item, self.order, self.geometry.size)?;
+            if explicit != origin
+                || !self.full_position_agrees(origin, plane, layout.focal_step_mm, measured)
+            {
+                return Err(Error::TileAddresses);
+            }
+        }
+        if let Some(item) = self.groups.macro_for(frame, OPTICAL_PATH_GROUP)?
+            && Some(path_identifier(item)?) != self.paths.get(path).map(String::as_str)
+        {
+            return Err(Error::TileAddresses);
+        }
+        Ok(())
+    }
+
+    fn full_position_agrees(
+        &self,
+        origin: [u32; 2],
+        plane: u32,
+        step: f64,
+        measured: [f64; 3],
+    ) -> bool {
+        // PS3.3 C.8.12.2 and C.8.12.14: translate the top-left pixel
+        // centre along the slide row and column vectors. The implicit
+        // depth order increases along positive slide Z, PS3.3 C.7.6.17.3.
+        let [rx, ry, rz, cx, cy, cz] = self.geometry.orientation;
+        let [x, y, z_um] = self.geometry.origin;
+        let column_mm = f64::from(origin[0]) * self.geometry.spacing[0];
+        let row_mm = f64::from(origin[1]) * self.geometry.spacing[1];
+        let expected = [
+            x + rx * column_mm + cx * row_mm,
+            y + ry * column_mm + cy * row_mm,
+            z_um / 1000.0 + rz * column_mm + cz * row_mm + f64::from(plane) * step,
+        ];
+        let [x, y, z_um] = measured;
+        expected
+            .into_iter()
+            .zip([x, y, z_um / 1000.0])
+            .all(|(value, measured)| positions_coincide(value, measured))
+    }
+
+    fn sparse(self, remaining: &mut usize) -> Result<FrameLocations, Error> {
+        *remaining = remaining
+            .checked_sub(self.count as usize)
+            .ok_or(Error::Budget)?;
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(self.count as usize)
+            .map_err(|_| Error::Allocation)?;
+        if let Some(frames) = self.groups.per_frame.clone() {
+            for frame in frames {
+                positions.push(self.sparse_frame(Some(frame))?);
+            }
+        } else if self.count == 1 {
+            positions.push(self.sparse_frame(None)?);
+        } else {
+            return Err(Error::Attribute(PER_FRAME));
+        }
+        let residue = |[column, row]: [u32; 2]| [column % self.size[0], row % self.size[1]];
+        let start = residue(positions.first().ok_or(Error::TileAddresses)?.origin);
+        if positions.iter().any(|pos| residue(pos.origin) != start) {
+            return Err(Error::TileAddresses);
+        }
+        Ok(FrameLocations::Sparse {
+            positions,
+            anchor: start,
+        })
+    }
+
+    fn sparse_frame(&self, frame: Option<DataSet<'a>>) -> Result<SparsePosition, Error> {
+        Self::check_measures_placement(frame)?;
+        let tile = self
+            .groups
+            .macro_for(frame, SLIDE_POSITION)?
+            .ok_or(Error::Attribute(SLIDE_POSITION))?;
+        let (origin, [_, _, z]) = position(tile, self.order, self.geometry.size)?;
+        let z = if z == 0.0 { 0.0 } else { z };
+        let path = self
+            .groups
+            .macro_for(frame, OPTICAL_PATH_GROUP)?
+            .ok_or(Error::Attribute(OPTICAL_PATH_GROUP))?;
+        let id = path_identifier(path)?;
+        let path = self
+            .paths
+            .iter()
+            .position(|known| known == id)
+            .ok_or(Error::Attribute(OPTICAL_PATH_ID))?;
+        Ok(SparsePosition {
+            origin,
+            z,
+            path: u16::try_from(path).map_err(|_| Error::Budget)?,
+        })
+    }
+}
+
+fn position(
+    data: DataSet<'_>,
+    order: ByteOrder,
+    matrix: [u32; 2],
+) -> Result<([u32; 2], [f64; 3]), Error> {
+    let coordinate = |tag, limit| {
+        let element = required(data, tag)?;
+        let raw = order
+            .u32(value(element, VR::SL, tag)?)
+            .ok_or(Error::Attribute(tag))?;
+        let signed = i32::from_ne_bytes(raw.to_ne_bytes());
+        u32::try_from(signed)
+            .ok()
+            .and_then(|value| value.checked_sub(1))
+            .filter(|value| *value < limit)
+            .ok_or(Error::Attribute(tag))
+    };
+    let origin = [
+        coordinate(COLUMN_POSITION, matrix[0])?,
+        coordinate(ROW_POSITION, matrix[1])?,
+    ];
+    Ok((
+        origin,
+        [decimal(data, X)?, decimal(data, Y)?, decimal(data, Z)?],
+    ))
+}
+
+fn pixel_spacing(measures: DataSet<'_>) -> Result<[f64; 2], Error> {
+    let [row, column] = decimals(required(measures, SPACING)?, SPACING)?;
+    if row <= 0.0 || column <= 0.0 {
+        return Err(Error::Attribute(SPACING));
+    }
+    Ok([column, row])
+}
+
+fn path_identifier(data: DataSet<'_>) -> Result<&str, Error> {
+    let id = text(required(data, OPTICAL_PATH_ID)?, VR::SH, OPTICAL_PATH_ID)?.trim_matches(' ');
+    if id.is_empty()
+        || id.chars().count() > 16
+        || id.contains('\\')
+        || id.chars().any(char::is_control)
+    {
+        return Err(Error::Attribute(OPTICAL_PATH_ID));
+    }
+    Ok(id)
+}
+
+fn optional(data: DataSet<'_>, tag: Tag) -> Result<Option<Element<'_>>, Error> {
+    match data.get_unique(tag) {
+        Some(element) => Ok(Some(element)),
+        None if data.get(tag).is_some() => Err(Error::Attribute(tag)),
+        None => Ok(None),
+    }
+}
+
+fn required(data: DataSet<'_>, tag: Tag) -> Result<Element<'_>, Error> {
+    optional(data, tag)?.ok_or(Error::Attribute(tag))
+}
+
+fn sequence(element: Element<'_>, tag: Tag) -> Result<Items<'_>, Error> {
+    element.items().ok_or(Error::Attribute(tag))
+}
+
+fn item(element: Element<'_>, tag: Tag) -> Result<DataSet<'_>, Error> {
+    let mut items = sequence(element, tag)?;
+    if items.len() != 1 {
+        return Err(Error::Attribute(tag));
+    }
+    items.next().ok_or(Error::Attribute(tag))
+}
+
+fn value(element: Element<'_>, vr: VR, tag: Tag) -> Result<&[u8], Error> {
+    element
+        .value()
+        .filter(|_| element.vr() == vr)
+        .ok_or(Error::Attribute(tag))
+}
+
+fn text(element: Element<'_>, vr: VR, tag: Tag) -> Result<&str, Error> {
+    std::str::from_utf8(value(element, vr, tag)?).map_err(|_| Error::Attribute(tag))
+}
+
+fn uid(data: DataSet<'_>, tag: Tag) -> Result<&str, Error> {
+    checked_uid(required(data, tag)?, tag)
+}
+
+fn checked_uid(element: Element<'_>, tag: Tag) -> Result<&str, Error> {
+    validated_instance_uid_text(text(element, VR::UI, tag)?).map_err(|_| Error::Attribute(tag))
+}
+
+fn positive(value: u32, tag: Tag) -> Result<u32, Error> {
+    (value > 0).then_some(value).ok_or(Error::Attribute(tag))
+}
+
+fn word(data: DataSet<'_>, tag: Tag, order: ByteOrder) -> Result<u32, Error> {
+    read_word(required(data, tag)?, tag, order)
+}
+
+fn read_word(element: Element<'_>, tag: Tag, order: ByteOrder) -> Result<u32, Error> {
+    order
+        .u32(value(element, VR::UL, tag)?)
+        .ok_or(Error::Attribute(tag))
+}
+
+fn short(data: DataSet<'_>, tag: Tag, order: ByteOrder) -> Result<u16, Error> {
+    read_short(required(data, tag)?, tag, order)
+}
+
+fn read_short(element: Element<'_>, tag: Tag, order: ByteOrder) -> Result<u16, Error> {
+    order
+        .u16(value(element, VR::US, tag)?)
+        .ok_or(Error::Attribute(tag))
+}
+
+fn decimals<const N: usize>(element: Element<'_>, tag: Tag) -> Result<[f64; N], Error> {
+    parse_decimal_components(text(element, VR::DS, tag)?.split('\\'), tag)
+        .map_err(|_| Error::Attribute(tag))
+}
+
+fn decimal(data: DataSet<'_>, tag: Tag) -> Result<f64, Error> {
+    decimals(required(data, tag)?, tag).map(|[value]| value)
+}
