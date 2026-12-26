@@ -367,6 +367,32 @@ pub(crate) struct ViewerDicomwebConfig {
     pub(crate) studies_service_url: String,
     pub(crate) wado_uri_url: String,
     pub(crate) connect_origin: String,
+    pub(crate) annotations: Option<StudyArchive>,
+    pub(crate) ai: Option<StudyArchive>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StudyArchive {
+    pub(crate) studies: String,
+    pub(crate) origin: String,
+}
+
+impl StudyArchive {
+    pub(crate) fn from_os(value: Option<&std::ffi::OsStr>) -> io::Result<Option<Self>> {
+        let Some(value) = value else { return Ok(None) };
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a study result archive requires a valid absolute HTTP or HTTPS Studies Service URL",
+            )
+        };
+        let studies = value.to_str().ok_or_else(invalid)?;
+        let origin = validate_full_http_url(studies).map_err(|()| invalid())?;
+        Ok(Some(Self {
+            studies: studies.to_owned(),
+            origin,
+        }))
+    }
 }
 
 /// Restricts the host so the derived connect origin is safe for a single CSP
@@ -522,6 +548,8 @@ pub(crate) fn viewer_dicomweb_config_from_pair(
                 studies_service_url: studies.to_owned(),
                 wado_uri_url: wado.to_owned(),
                 connect_origin: studies_origin,
+                annotations: None,
+                ai: None,
             }))
         }
         _ => Err(io::Error::new(

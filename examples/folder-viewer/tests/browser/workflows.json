@@ -4218,6 +4218,48 @@
           "providerScope": "point-correlation"
         }
       ]
+    },
+    {
+      "workflow": "multi-archive-study",
+      "moreRow": "whole-slide-viewing",
+      "features": [
+        "F-149"
+      ],
+      "delivery": "partial",
+      "sources": [
+        "dicomweb"
+      ],
+      "tiers": {
+        "A": {
+          "state": "not-applicable",
+          "reason": "Study result selection uses the native parsers and the existing image and slide display routes."
+        },
+        "B": {
+          "state": "not-applicable",
+          "reason": "Study result selection uses the native parsers and the existing image and slide display routes."
+        },
+        "C": {
+          "state": "not-applicable",
+          "reason": "Study result selection uses the native parsers and the existing image and slide display routes."
+        }
+      },
+      "reference": {
+        "method": "unverified",
+        "label": "Unverified",
+        "version": "5.8.2",
+        "claim": "Open study results from separate archives",
+        "reason": "No paired result is qualified for this route."
+      },
+      "control": "[data-study-browse]",
+      "cases": [
+        {
+          "invocation": "study-sources/default",
+          "case": "multi-archive-study-results",
+          "source": "dicomweb",
+          "script": "examples/folder-viewer/tests/browser/study-sources.mjs",
+          "providerScope": "study-sources"
+        }
+      ]
     }
   ],
   "referenceProfiles": []

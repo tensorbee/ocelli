@@ -2,6 +2,7 @@
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
 import { correlationCase, mixedCase, slideCase, verifyCorrelation, verifyMixed, verifySlide } from "./whole-slide-case.mjs";
+import { studySourcesCase, verifyStudySources } from "./study-sources-case.mjs";
 import { fileURLToPath } from "node:url";
 import { displayAnnotationCase, displayCase, displayLinkCase, displayPresenceCase, displayReportCase, displayRoomCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
@@ -117,7 +118,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78", "S79", "S80", "S81"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78", "S79", "S80", "S81", "S82"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -376,7 +377,7 @@ function validate({
         }
       }
     }
-    const slideRoute = [slideCase, mixedCase, correlationCase].find(expected =>
+    const slideRoute = [slideCase, mixedCase, correlationCase, studySourcesCase].find(expected =>
       key === expected.workflow || row.cases.some(item => item.providerScope === expected.providerScope));
     if (slideRoute) {
       const [item] = row.cases;
@@ -785,14 +786,15 @@ function validate({
         try { verifyBetweenLifecycle(receipt.routeWitness); }
         catch (error) { throw new Error(`${key}: invalid held Folder fractional lifecycle witness`, { cause: error }); }
       } else if (slideRoute) {
-        const args = slideRoute === slideCase ? [] : ["--" + slideRoute.invocation.split("/")[1]];
+        const args = slideRoute === slideCase || slideRoute === studySourcesCase ? [] : ["--" + slideRoute.invocation.split("/")[1]];
         const argumentsMatch = invocation.args?.length === args.length && args.every((arg, index) => invocation.args[index] === arg);
         requireFact(argumentsMatch && route && action &&
           receipt.providerScope === slideRoute.providerScope && receipt.forced === false &&
           !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider"),
         key, "missing exact tier-independent whole-slide evidence");
         try {
-          if (slideRoute === correlationCase) verifyCorrelation(receipt.routeWitness);
+          if (slideRoute === studySourcesCase) verifyStudySources(receipt.routeWitness);
+          else if (slideRoute === correlationCase) verifyCorrelation(receipt.routeWitness);
           else if (slideRoute === mixedCase) verifyMixed(receipt.routeWitness);
           else verifySlide(receipt.routeWitness);
         }

@@ -196,6 +196,18 @@ impl Sessions {
 }
 
 impl Session {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn annotation_matrix(&self, study: &str, sop: &str) -> Option<[u32; 2]> {
+        let first = self.pyramid.levels.first()?;
+        // Restrict this projection to the unshifted finest total pixel matrix.
+        (self.pyramid.identity.study_uid == study
+            && first
+                .instances
+                .iter()
+                .any(|item| item.matrix_source_uid() == sop))
+        .then_some(first.size)
+    }
+
     pub(crate) fn frame_of_reference_uid(&self) -> &str {
         &self.pyramid.identity.frame_of_reference_uid
     }

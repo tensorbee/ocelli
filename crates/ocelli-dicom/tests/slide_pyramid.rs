@@ -246,6 +246,7 @@ fn locates_dense_sop_frames_across_a_missing_concatenation_part() -> FixtureResu
         return Err("expected two supplied concatenation parts".into());
     };
     assert_eq!(first.instance_uid(), "2.25.14320");
+    assert_eq!(first.matrix_source_uid(), "2.25.14306");
     assert_eq!(first.tile(4).ok_or("next row")?.origin, [0, 2]);
     assert_eq!(
         first.tile(6),
@@ -257,6 +258,7 @@ fn locates_dense_sop_frames_across_a_missing_concatenation_part() -> FixtureResu
         })
     );
     assert_eq!(last.instance_uid(), "2.25.14322");
+    assert_eq!(last.matrix_source_uid(), "2.25.14306");
     assert_eq!(
         last.tile(1),
         Some(SlideTile {

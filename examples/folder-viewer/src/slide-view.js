@@ -196,6 +196,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
     work.height = 1;
     panel.removeAttribute("data-level");
     if (previous) {
+      previous.annotationLayer?.remove();
       previous.controller.abort();
       release(previous);
       closed();
@@ -213,7 +214,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
     const base = service.replace(/\/$/, "") + "/studies/" + study + "/series/" + series;
     const controller = new AbortController();
     const nonce = crypto.randomUUID().replaceAll("-", "");
-    const owner = { base, nonce, controller, size: null, channels: [], composite: false, revision: 0 };
+    const owner = { base, study, nonce, controller, size: null, channels: [], composite: false, revision: 0 };
     source = owner;
     tool("pan");
     panel.hidden = false;
@@ -283,6 +284,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
     placement = revision;
     job?.abort();
     drag = null;
+    retireAnnotationCamera();
     target.append(panel);
     if (view?.fitted) fit();
     else if (view) schedule();
@@ -398,13 +400,17 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
       const scratch = document.createElement("canvas");
       const scratchContext = scratch.getContext("2d", { alpha: false, colorSpace: "srgb" });
       let failures = 0;
+      let tileShown = false;
       if (composite) {
         for (const [index, tile] of plan.groups.entries()) {
           if (!current()) return;
           const result = await blended(owner, tile, index, plan.revision, signal);
           if (!current()) return;
           failures += result.missing;
-          if (result.rgb.length) draw(workContext, camera, { ...tile, components: 3 }, result.rgb, scratch, scratchContext);
+          if (result.rgb.length) {
+            draw(workContext, camera, { ...tile, components: 3 }, result.rgb, scratch, scratchContext);
+            tileShown = true;
+          }
         }
       } else {
         // Native plan order decides overlap. Bound in-flight bodies while
@@ -419,6 +425,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
               failures++;
             } else {
               draw(workContext, camera, tile, result.value, scratch, scratchContext);
+              tileShown = true;
               drawn.add(statuses.get(tile.sop));
               tile.presented = true;
             }
@@ -431,6 +438,8 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
       context.drawImage(work, 0, 0);
       owner.displayed = settings;
       owner.displayedView = presentedView;
+      owner.annotationCamera = tileShown ? camera : null;
+      paintAnnotations(owner);
       owner.observation = composite ? null : {
         level: plan.level, camera, tiles: plan.tiles,
       };
@@ -458,6 +467,8 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
           return;
         }
         owner.observation = null;
+        owner.annotationCamera = null;
+        owner.annotationLayer?.hide();
         presented();
         canvas.width = 1;
         canvas.height = 1;
@@ -514,6 +525,24 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
     return { x: rect.left + x, y: rect.top + y };
   }
 
+  function paintAnnotations(owner) {
+    if (!owner.annotationLayer) return;
+    if (!annotationCameraFits(owner)) { owner.annotationLayer.hide(); return; }
+    const { origin, scale, viewport: [width, height] } = owner.annotationCamera;
+    owner.annotationLayer.show([scale, 0, 0, scale, -origin[0] * scale, -origin[1] * scale], width, height);
+  }
+
+  function annotationCameraFits(owner) {
+    return owner?.annotationCamera && viewport().every((value, axis) => value === owner.annotationCamera.viewport[axis]);
+  }
+
+  function retireAnnotationCamera() {
+    if (!source?.annotationCamera) return;
+    source.annotationCamera = null;
+    source.annotationLayer?.hide();
+    presented();
+  }
+
   function reveal(pixel) {
     if (!view) return false;
     view.origin = viewport().map((size, axis) => pixel[axis] - size / view.scale / 2);
@@ -555,6 +584,7 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
   panel.querySelector("button").addEventListener("click", close);
   new ResizeObserver(() => {
     if (!view) return;
+    if (!annotationCameraFits(source)) retireAnnotationCamera();
     if (view.fitted) fit();
     else schedule();
   }).observe(canvas);
@@ -567,6 +597,12 @@ export function mountSlide(panel, inspect, status, syncTools, openView, focus, c
   return {
     open, close, fit, place, observed, point, pointClient, reveal, active: () => source !== null, tool,
     placement: () => source?.frame ? { kind: "pyramid", id: source.nonce, frame: source.frame } : null,
+    annotationTarget: () => annotationCameraFits(source) ? { key: source, study: source.study, nonce: source.nonce } : null,
+    setAnnotationLayer(owner, layer) {
+      if (owner !== source) { layer?.remove(); return; }
+      owner.annotationLayer = layer;
+      paintAnnotations(owner);
+    },
   };
 
 }

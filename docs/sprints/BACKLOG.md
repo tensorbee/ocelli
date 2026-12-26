@@ -597,7 +597,7 @@ Radiology and pathology in one scene graph, sharing one annotation coordinate mo
 | F-146 | E35.4 | S79 | Additive multi-channel blending for immunofluorescence | Rust | 10w | F-145 | done |
 | F-147 | E35.5 | S80 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | F-144 | done |
 | F-148 | E35.6 | S81 | Cross-modality annotation correlation | Rust | 12w | F-147 | done |
-| F-149 | E35.7 | S82 | Multi-server data sources within one study | Rust | 8w | F-144 | pending |
+| F-149 | E35.7 | S82 | Multi-server data sources within one study | Rust | 8w | F-144 | done |
 
 ### Roadmap, Phase 2 and Phase 3
 

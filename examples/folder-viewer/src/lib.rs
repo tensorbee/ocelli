@@ -38,6 +38,8 @@ mod series_window;
 mod serve;
 mod slide;
 #[cfg(not(target_arch = "wasm32"))]
+mod study_results;
+#[cfg(not(target_arch = "wasm32"))]
 mod time_groups;
 #[cfg(not(target_arch = "wasm32"))]
 mod video_source;

@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Browse a study's results from separate administrator-configured DICOMweb
+  archives. Display matching SR measurements and binary SEG outlines on
+  acquired remote images, and supported 2D ANN graphics on whole slides.
+
 - Correlate point annotations between a whole slide and a local volume
   in Compare. Load a matching registration JSON file to project points
   in either direction, or mark a corresponding point in each view to

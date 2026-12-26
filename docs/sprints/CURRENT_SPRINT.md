@@ -1,40 +1,42 @@
-# Current sprint, S81
+# Current sprint, S82
 
 **Milestone**: M18, Whole-slide imaging and the unified scene graph.
-**Branch**: `sprint/s81`
+**Branch**: `sprint/s82`
 **Opened**: 2026-12-26
-**Goal**: Cross-modality annotation correlation.
+**Goal**: Multi-server data sources within one study.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-148 | E35.6 | Cross-modality annotation correlation | Rust | 12w | done |
+| F-149 | E35.7 | Multi-server data sources within one study | Rust | 8w | done |
 
 ## What this sprint is
 
-Correlate annotations across whole-slide and volume viewports. Keep
-correlation controls with the selected annotation in Annotations and use
-Compare for linked viewports.
+Allow one study in the Folder viewer to use images, annotations and AI
+results from separate DICOMweb servers. Keep study-source selection with
+the existing source controls. If the viewer reports the active image's
+source, show it in Inspect.
 
 ## What is carried in
 
-S80 closed at tag `s80` with F-147 complete. Compare can place a whole
-slide and a local volume in the same grid with independent navigation.
+S81 closed at tag `s81` with F-148 complete. Mixed Compare supports point
+correlation through a matching registration file or a manual point pair.
 F-152 and F-153 remain deferred.
 
 ## Dependency order
 
-F-148 depends on the unified viewport model delivered by F-147 in S80.
+F-149 depends on DICOMweb frame retrieval and tile caching, delivered by
+F-144 in S77.
 
 ## The defect class this sprint is exposed to
 
-A point in slide coordinates can look plausible after being projected
-into the wrong patient frame, especially when axes, units or registration
-direction are confused. A delayed result can also outlive its source
-or the selected annotation.
+When objects or responses come from different servers, a cache or late
+response can attach an image, annotation or AI result to the wrong study
+or viewport if it loses the identity of its source.
 
 ## What done means
 
-Exercise correlation from the selected annotation in the Folder viewer
-with synthetic sources and known spatial coordinates. Verify the expected
-position in the linked viewport and show what happens when the required
-correlation is unavailable or the source changes.
+Use the Folder viewer to open one study backed by separate synthetic
+DICOMweb endpoints for images, annotations and AI results. Verify source
+selection and ownership through the relevant viewer controls. Exercise
+source changes and an unavailable source, then update the capability
+matrix and standing browser acceptance.

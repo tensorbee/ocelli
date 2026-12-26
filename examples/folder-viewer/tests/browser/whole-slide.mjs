@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { observeImagesControl } from "./rendered-workflows.mjs";
 import { correlationCase, mixedCase, observeSlideProduct, printSlide, slideCase } from "./whole-slide-case.mjs";
 import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
 import { viewerAction } from "./viewer-tool.mjs";
@@ -95,7 +96,7 @@ function frame(x, y) {
   };
 }
 
-function metadata(uid, width, height, spacing, positions) {
+export function metadata(uid, width, height, spacing, positions) {
   const photometric = "RGB";
   const result = {
     "00080008": value("CS", "ORIGINAL", "PRIMARY", "VOLUME", "NONE"),
@@ -1113,4 +1114,4 @@ export async function verifyWholeSlide() {
   }
 }
 
-await verifyWholeSlide();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await verifyWholeSlide();

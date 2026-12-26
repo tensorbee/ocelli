@@ -398,7 +398,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   runInContext(scaleSizes.getText(parsed), context);
   for (const node of parsed.statements) {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
-      && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending",
+      && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending", "studySources", "studyOverlayTools",
         // F-252. The cursor's own state, the pending entries and the two
         // follow-refusal words the painters read.
         "cursorPending", "cursorState", "cursorFrame",
@@ -406,6 +406,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "remoteOwns", "remoteOwnerAt", "remoteReadingActive", "remoteReadingPeer", "remoteReadingConflict", "remotePendingAt", "remoteState", "remoteError", "remoteClearBrowse",
     "remoteCancelDisplay", "remoteRestoreCell", "remoteReleaseCell", "volumeLeaveRemotePeers", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
+    "syncStudySources", "paintRemoteStudyLayer",
     // F-246. The selector state paintOverlays and the lifecycle resync.
     "updateInterpControl", "setViewerSelect", "syncVolumeBar", "mprCell", "timingButtonTarget", ...names])) {
     const text = functions.get(name);

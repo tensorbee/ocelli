@@ -620,6 +620,10 @@
     display: block;
     image-rendering: pixelated;
   }
+  .study-overlay { position: absolute; inset: 0 auto auto 0; width: 100%; pointer-events: none; }
+  .study-overlay path { fill: none; stroke-width: 2px; stroke-linecap: round; stroke-linejoin: round; }
+  .study-overlay .study-annotation { stroke: #34e4ea; }
+  .study-overlay .study-ai-outline { stroke: #ffd15b; }
   /* F-203. The MPR cell's dedicated plane canvas and its orientation bar.
      The wrap covers the frame like the remote wrap does but lets the
      pointer through, so the probe and the tools read the plane the volume
@@ -1283,6 +1287,15 @@
     </div>
     <ol id="remote-list"></ol>
     <button id="remote-slide" type="button" hidden>Open whole slide</button>
+    <fieldset id="remote-study-results" hidden>
+      <legend>Study results</legend>
+      <label>Result source <select></select></label>
+      <button type="button" data-study-browse>Browse study results</button>
+      <button type="button" data-study-clear>Clear study results</button>
+      <output role="status"></output>
+      <ol></ol>
+      <ul aria-label="Loaded measurements"></ul>
+    </fieldset>
     <button type="button" id="prior-next-page" hidden>Next page</button>
     <div id="remote-presets" hidden aria-label="Remote source presets"></div>
   </section>
@@ -1395,6 +1408,7 @@
   </div>
   <div role="tabpanel" id="ribbon-panel-inspect" aria-labelledby="ribbon-tab-inspect" class="ribbon-panel" hidden>
     <output id="slide-icc-inspect" role="status" hidden></output>
+    <output id="study-image-source" hidden></output>
     <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
     <button type="button" class="icon" id="toggle-cross" aria-label="Pointer cross" data-key="C"><svg class="i"><use href="#i-cross"/></svg><span class="sr">Pointer cross</span></button>
     <button type="button" class="icon" id="tool-probe" aria-label="Probe" data-key="X"><svg class="i"><use href="#i-probe"/></svg><span class="sr">Probe</span></button>
@@ -2367,6 +2381,8 @@ const mixedVolumes = new Set();
 const slidePanel = document.getElementById("slide-panel");
 const mixedStatus = document.getElementById("mixed-compare-status");
 let remoteConfigSettled = false;
+let studySources = null;
+let studyOverlayTools = null;
 const positions = new Map();
 const cache = new Map();
 const inflight = new Map();
@@ -3220,9 +3236,78 @@ async function probeRemoteSource() {
   if (config) {
     remoteConfig = config;
     document.getElementById("source-dicomweb").hidden = false;
+    void probeStudySources();
   }
 }
 probeRemoteSource();
+
+async function probeStudySources() {
+  try {
+    const response = await fetch("/dicweb/study-sources", { cache: "no-store" });
+    const sources = response.ok ? await response.json() : null;
+    const archives = Object.fromEntries(["annotations", "ai"].flatMap(role => {
+      const url = sources?.[role];
+      return typeof url === "string" && url ? [[role, url]] : [];
+    }));
+    if (!Object.keys(archives).length) return;
+    studyOverlayTools = await import("/study-sources.js");
+    studySources = studyOverlayTools.mountStudySources(document.getElementById("remote-study-results"), archives, {
+      context: studyResultContext,
+      providerFor: async (url) => {
+        const core = await loadLibrary();
+        return new core.DicomwebProvider({ studiesServiceUrl: url, wadoUriUrl: url,
+          fetch: (input, init) => fetch(input, { ...init, redirect: "error", credentials: "omit" }),
+        });
+      },
+      marksFor: loadMarksModule,
+      paint: paintStudyResults,
+    });
+    syncStudySources();
+  } catch {}
+}
+
+function studyResultContext() {
+  const vp = activeViewport();
+  if (slideView?.active() && (!mixedScene || slideOwns(vp))) return slideView.annotationTarget();
+  const owner = remoteOwnerAt(vp);
+  if (!owner?.volumeSource || owner.cancelled || owner.publishedFrame !== 0 || vp.mprRemote?.shown) return null;
+  return { key: owner, study: owner.identity.studyUid, image: owner.volumeSource,
+    columns: owner.publishedFacts.columns, rows: owner.publishedFacts.rows };
+}
+
+function syncStudySources() {
+  if (!studySources) return;
+  const target = studySources.sync();
+  const output = document.getElementById("study-image-source");
+  output.hidden = !target;
+  if (target) output.textContent = "Image archive: " + new URL(remoteConfig.studiesServiceUrl).origin;
+}
+
+function paintStudyResults(target, results) {
+  if (target.nonce) {
+    slideView.setAnnotationLayer(target.key, studyOverlayTools.overlayLayer(slidePanel, results));
+  } else {
+    const owner = target.key;
+    owner.studyLayer = studyOverlayTools.overlayLayer(owner.vp.dom.remoteWrap, results);
+    const pair = remotePairs.get(owner.spawn);
+    if (pair) paintRemoteStudyLayer(owner, pair);
+  }
+}
+
+function paintRemoteStudyLayer(owner, pair) {
+  if (!owner.studyLayer) return;
+  const published = owner.studyPublication;
+  if (!published || published.choice !== owner.choice || published.generation !== owner.renderGeneration ||
+      published.frame !== owner.frame || pair.boundWidth !== published.width || pair.boundHeight !== published.height) {
+    owner.studyLayer.hide();
+    return;
+  }
+  const { facts, camera, aspect, width, height } = published;
+  const matrix = studyOverlayTools.fittedOverlayMatrix(camera, width, height,
+    facts.columns, facts.rows, [aspect.columnStep, aspect.rowStep]);
+  if (matrix.every(Number.isFinite)) owner.studyLayer.show(matrix, width, height);
+  else owner.studyLayer.hide();
+}
 
 let remoteProvider = null;
 let remoteProviderPromise = null;
@@ -3611,7 +3696,8 @@ async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
         }, () => {
           const slot = mixedScene?.placements.find(({ source }) => source.kind === "pyramid");
           if (slot) setActive(slot.cell);
-        }, closeMixedCompare, () => pointCorrelation?.paint());
+        }, () => { closeMixedCompare(); syncStudySources(); },
+        () => { pointCorrelation?.paint(); syncStudySources(); });
       await slideView.open(remoteConfig.studiesServiceUrl, studyUid, seriesUid);
     } catch {
       if (remoteBrowseCurrent(attempt)) remoteState("The whole-slide viewer is unavailable.");
@@ -3913,6 +3999,7 @@ function remoteSyncActions() {
     ? !owner && !remotePendingAt(vp)
     : remoteOwners.size === 0 && !remoteDisplayBusy && !retry;
   remoteSyncPresets();
+  syncStudySources();
 }
 
 // The paired-worker cohort for one spawn. The pair outlives a Show local so
@@ -4587,6 +4674,7 @@ function remoteFactsRelay(pair, reply) {
     return;
   }
   owner.facts = facts;
+  owner.aspect = reply.aspect;
   // AC36, the page half of the window_source 2 ruling. The record carries
   // the no-window disposition, centre 0 and width 0, so only the image's
   // own window was refused and the samples transferred. The page applies
@@ -5402,6 +5490,7 @@ function remoteQueueBatch(pair, owner, commands, remoteWindow, gesture, remotePr
   const packed = owner.core.packCommands(REMOTE_VIEWPORT, commands);
   const choice = remoteNextChoice(owner, pair, gesture);
   if (choice === null) return;
+  owner.studyLayer?.hide();
   owner.frameFailed = false;
   pair.batch = { owner, spawn: pair.spawn, generation: owner.renderGeneration,
     intent: owner.intent, frame: owner.frame, choice, windowChoice: owner.vp.windowChoice || 0,
@@ -5571,6 +5660,15 @@ function remoteFlushBatch(pair) {
           return;
         }
       }
+      const previous = batch.owner.studyPublication;
+      // A correlated command refusal has not published new pixels. Keep
+      // the annotation camera of the still-displayed image, not the draft.
+      if (reply?.kind === "status" && reply.ok === false && previous &&
+          remoteOwnerAt(batch.owner.vp) === batch.owner && batch.owner.vp.dom.remoteWrap.firstChild === pair.canvas &&
+          batch.owner.publishedFrame === previous.frame && batch.intent === previous.intent) {
+        previous.choice = batch.choice;
+        paintRemoteStudyLayer(batch.owner, pair);
+      }
       remoteFailOwner(batch.owner, pair, "The remote presentation could not be applied.");
       return;
     }
@@ -5629,6 +5727,19 @@ function remoteSettleReply(pair, owner, reply, generation, intent, frame, choice
   owner.paintedFilter = owner.sentFilter || 0;
   owner.publishedFrame = frame;
   owner.publishedFacts = owner.facts;
+  if (owner.volumeSource) {
+    owner.studyPublication ??= {};
+    const published = owner.studyPublication;
+    published.choice = choice;
+    published.intent = intent;
+    published.frame = frame;
+    published.generation = generation;
+    published.width = pair.boundWidth;
+    published.height = pair.boundHeight;
+    published.camera = owner.camera;
+    published.facts = owner.facts;
+    published.aspect = owner.aspect;
+  }
   owner.captureStamp = reply.captureSettled === true && reply.captureFrame === frame &&
     [reply.captureRevision, reply.captureWidth, reply.captureHeight].every((value) =>
       Number.isSafeInteger(value) && value > 0)
@@ -5636,6 +5747,8 @@ function remoteSettleReply(pair, owner, reply, generation, intent, frame, choice
       width: reply.captureWidth, height: reply.captureHeight }
     : null;
   showRemoteFrame(owner.vp, owner);
+  paintRemoteStudyLayer(owner, pair);
+  syncStudySources();
   if (!owner.done) { owner.done = true; owner.deferred.resolve(true); }
 }
 
@@ -5797,6 +5910,7 @@ function remoteReleaseRender(pair, owner) {
 // reply still reaches its finalizer and releases the generation it actually
 // acquired, while its ownership check keeps it from touching a newer source.
 function remoteShutdownOwner(owner) {
+  owner.studyLayer?.remove();
   if (owner.vp?.pendingCapture?.owner === owner) retireCapture(owner.vp);
   if (owner.waveform) remoteClearWaveformInput(owner.vp, owner.waveform);
   owner.waveform = null; owner.waveformPublished = false;

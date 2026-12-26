@@ -159,6 +159,11 @@ matching registration JSON file to calculate corresponding points, or
 select one point in each view to save a manual pair. **Show counterpart**
 takes the selected point to its location on the other view.
 
+An administrator can configure separate DICOMweb Studies Service URLs
+for annotations and AI results. Open an image or whole slide from the
+image archive, then use **Study results** in the DICOMweb panel to load
+supported measurements, AI outlines or whole-slide annotations for that study.
+
 To read two studies side by side, enter an exact **Patient ID** and an
 optional **Study date or range** in the DICOMweb panel. Choose **Current**
 or **Prior**, select an instance and display it in that reading cell.

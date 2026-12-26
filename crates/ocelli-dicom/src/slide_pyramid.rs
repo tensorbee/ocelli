@@ -166,6 +166,7 @@ pub struct SlideTile<'a> {
 #[derive(Debug)]
 pub struct SlideInstance {
     uid: String,
+    concatenation_source_uid: Option<String>,
     syntax: &'static str,
     samples: Option<SlideSamples>,
     identity_monochrome: bool,
@@ -208,6 +209,16 @@ struct SparsePosition {
 }
 
 impl SlideInstance {
+    /// The referenced image UID for coordinates relative to the total matrix.
+    /// PS3.3 C.37.1.2.1.1 names the source of a concatenation here, while
+    /// tile requests use the member SOP Instance UID.
+    #[must_use]
+    pub fn matrix_source_uid(&self) -> &str {
+        self.concatenation_source_uid
+            .as_deref()
+            .unwrap_or(&self.uid)
+    }
+
     /// The SOP Instance UID used with an instance-local frame number.
     #[must_use]
     pub fn instance_uid(&self) -> &str {
@@ -916,6 +927,7 @@ mod tests {
         let dense = FullLayout::new([1, 1], [1, 1], 4, 0.0001, 1, 3)?;
         let instance = SlideInstance {
             uid: "2.25.1441".to_owned(),
+            concatenation_source_uid: None,
             syntax: SLIDE_NATIVE_SYNTAX,
             samples: None,
             identity_monochrome: false,
