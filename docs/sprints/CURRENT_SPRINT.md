@@ -1,43 +1,45 @@
-# Current sprint, S77
+# Current sprint, S78
 
 **Milestone**: M18, Whole-slide imaging and the unified scene graph.
-**Branch**: `sprint/s77`
+**Branch**: `sprint/s78`
 **Opened**: 2026-12-26
-**Goal**: Frame-level DICOMweb tile retrieval and tile cache.
+**Goal**: ICC colour management pipeline.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-144 | E35.2 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | done |
+| F-145 | E35.3 | ICC colour management pipeline | Rust | 10w | pending |
 
 ## What this sprint is
 
-Retrieve and cache the individual DICOMweb frames that supply visible
-whole-slide tiles. Use the discovered pyramid to select a resolution
-and request only the frames needed for the view. Exercise tile loading
-through the existing Navigate zoom and pan controls.
+Apply embedded ICC profiles to the whole-slide display path so scanner
+RGB is converted through the profile connection space into sRGB.
+Apply supported lookup profiles to the existing stack colour path too.
+Place slide colour-management details in Inspect.
 
 ## What is carried in
 
-S76 closed at tag `s76` with F-143 complete. The Rust metadata API
-provides the discovered levels, per-instance tile sizes and SOP-local
-frame addresses. Sparse positions and missing frames are represented
-explicitly. F-152 and F-153 remain deferred.
+S77 closed at tag `s77` with F-144 complete. The Folder viewer retrieves
+visible DICOMweb slide tiles, caches validated frames, and presents
+compatible 8-bit slides in the dedicated canvas. F-152 and F-153 remain
+deferred.
 
 ## Dependency order
 
-F-144 depends on F-143, which is done. F-147 and F-149 depend on F-144.
+The operator approved completed F-240 and F-144 as the practical
+prerequisites for F-145. The original E4.9 reference remains recorded
+as an import defect. F-146 is scheduled after F-145.
 
 ## The defect class this sprint is exposed to
 
-A request or cache entry can confuse the same frame number from two
-different SOP instances, or a tile from a different resolution or
-optical path. A late response after pan or zoom can also fill the
-current view with tiles selected for the previous view.
+A profile can be selected for the wrong optical path or applied twice,
+which changes the displayed colour while leaving the tile geometry
+intact. A profile that the pipeline cannot interpret can also leave
+the viewer reporting managed colour for device RGB values.
 
 ## What done means
 
-Through the showcase viewer, zoom and pan a synthetic whole-slide
-source against DICOMweb. Observe requests for the individual visible
-frames, cache reuse when returning to a view, and correct handling of
-missing tiles and late responses. Verify that the viewer uses
-frame retrieval throughout this workflow.
+Open a compatible whole slide in the Folder viewer and verify that
+embedded profiles produce the expected displayed colour across visible
+tiles. Exercise Pan and Zoom to check that cache reuse and level changes
+preserve colour handling. Report profile refusals accurately and update
+the viewer capability matrix and browser acceptance evidence.
