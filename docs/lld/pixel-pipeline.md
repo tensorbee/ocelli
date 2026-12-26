@@ -4,7 +4,7 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314, F-325, F-145
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247, F-241, F-277, F-300, F-303, F-314, F-325, F-145, F-146
 **Last updated:** 2026-12-26
 
 Living current-state document. It describes what the code does today.
@@ -824,8 +824,20 @@ The first input channel varies least rapidly in the encoded samples.
 Legacy and v4 PCS encodings are decoded before the shared D50
 XYZ-to-sRGB function, which clips gamut and encodes each channel once.
 Native and Wasm stack preparation reuse the same profile parser and
-colour transform. The whole-slide native tile cache stores the converted
-sRGB bytes after profile and frame admission.
+colour transform. For RGB frames, the whole-slide native tile cache
+stores the converted sRGB bytes after profile and frame admission.
+
+### Whole-slide channel composition
+
+Unsigned monochrome samples use the full 8-bit or 16-bit sample range.
+An assigned pseudocolour is decoded from sRGB into linear RGB before
+multiplying by normalized intensity and gain. An optical-path palette
+instead maps the original stored sample to RGB device values, then its
+ICC converts those values to linear sRGB before gain. Each palette
+channel keeps its declared 8-bit or 16-bit depth. The native compositor adds the selected contributions in channel order. It clips
+the sum and encodes it into sRGB once, with the slide byte rounding
+rule. The cache retains monochrome inputs, while the composite belongs
+to the active slide plan.
 
 ### The matrix and tone-curve subset, F-240
 

@@ -419,7 +419,7 @@ impl IccTransform {
 
     /// The tone curves, then the matrix rows. The body of both `apply` and
     /// the featured `linear`.
-    fn linear_values(&self, device: Rgb, depths: [u16; 3]) -> [f32; 3] {
+    pub(crate) fn linear_values(&self, device: Rgb, depths: [u16; 3]) -> [f32; 3] {
         let (curves, matrix) = match &self.model {
             Model::Matrix { curves, matrix } => (curves, matrix),
             Model::Lookup(lookup) => return lookup.linear_rgb(device, depths),

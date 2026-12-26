@@ -135,16 +135,44 @@ fn samples(data: DataSet<'_>) -> Option<SlideSamples> {
     let photo = text(required(data, photo).ok()?, VR::CS, photo)
         .ok()?
         .trim_matches(' ');
-    for (tag, expected) in [(0x0100, 8), (0x0101, 8), (0x0102, 7), (0x0103, 0)] {
+    let bits = short(data, Tag(0x0028, 0x0100)).ok()?;
+    if !matches!(bits, 8 | 16) {
+        return None;
+    }
+    for (tag, expected) in [(0x0101, bits), (0x0102, bits - 1), (0x0103, 0)] {
         if short(data, Tag(0x0028, tag)).ok()? != expected {
             return None;
         }
     }
-    match (sample_count, photo) {
-        (1, "MONOCHROME2") => Some(SlideSamples::Grey8),
-        (3, "RGB") if short(data, Tag(0x0028, 0x0006)).ok()? == 0 => Some(SlideSamples::Rgb8),
+    match (sample_count, photo, bits) {
+        (1, "MONOCHROME2", 8) => Some(SlideSamples::Grey8),
+        (1, "MONOCHROME2", 16) => Some(SlideSamples::Grey16),
+        (3, "RGB", 8) if short(data, Tag(0x0028, 0x0006)).ok()? == 0 => Some(SlideSamples::Rgb8),
         _ => None,
     }
+}
+
+// PS3.3 C.8.12.4 defines identity Rescale and Presentation LUT for
+// MONOCHROME2. Legacy metadata can omit identity defaults. A declared
+// alternative must not enter the composite as direct intensity samples.
+fn identity_monochrome(data: DataSet<'_>, samples: Option<SlideSamples>) -> bool {
+    if !matches!(samples, Some(SlideSamples::Grey8 | SlideSamples::Grey16)) {
+        return false;
+    }
+    let equals = |tag, expected: f64| match optional(data, tag) {
+        Ok(None) => true,
+        Ok(Some(value)) => {
+            decimals::<1>(value, tag).is_ok_and(|[value]| (value - expected).abs() == 0.0)
+        }
+        Err(_) => false,
+    };
+    let shape = Tag(0x2050, 0x0020);
+    let identity = match optional(data, shape) {
+        Ok(None) => true,
+        Ok(Some(value)) => text(value, VR::CS, shape).is_ok_and(|shape| shape.trim() == "IDENTITY"),
+        Err(_) => false,
+    };
+    identity && equals(Tag(0x0028, 0x1052), 0.0) && equals(Tag(0x0028, 0x1053), 1.0)
 }
 
 fn read_instance(
@@ -179,7 +207,7 @@ fn read_instance(
         positive(u32::from(short(data, ROWS)?), ROWS)?,
     ];
     let paths = optical_paths(data, full)?;
-    let (optical_evidence, optical_profiles) = optical_evidence(data)?;
+    let optics = optical_evidence(data)?;
     let concatenation = read_concatenation(data)?;
     let matrix = geometry.size;
     let setup = FrameSetup {
@@ -208,12 +236,14 @@ fn read_instance(
             uid: uid(data, INSTANCE)?.to_owned(),
             syntax,
             samples,
+            identity_monochrome: identity_monochrome(data, samples),
             count,
             matrix,
             tile_size,
             paths,
-            optical_evidence,
-            optical_profiles,
+            optical_evidence: optics.evidence,
+            optical_profiles: optics.profiles,
+            optical_palettes: optics.palettes,
             frames,
         },
         concatenation,
@@ -280,10 +310,14 @@ fn optical_paths(data: DataSet<'_>, full: bool) -> Result<Vec<String>, Error> {
 // Objective magnification can change by resolution. This projection pairs
 // the acquired illumination, filter stack and channels, leaving colour
 // calibration and lens characteristics to later stages.
-type OpticalEvidence = BTreeMap<String, Vec<(Tag, MetadataElement)>>;
-type OpticalProfiles = BTreeMap<String, MetadataElement>;
+#[derive(Default)]
+struct Optics {
+    evidence: BTreeMap<String, Vec<(Tag, MetadataElement)>>,
+    profiles: BTreeMap<String, MetadataElement>,
+    palettes: BTreeMap<String, MetadataElement>,
+}
 
-fn optical_evidence(data: DataSet<'_>) -> Result<(OpticalEvidence, OpticalProfiles), Error> {
+fn optical_evidence(data: DataSet<'_>) -> Result<Optics, Error> {
     const TYPE: Tag = Tag(0x0022, 0x0016);
     const WAVELENGTH: Tag = Tag(0x0022, 0x0055);
     const COLOUR: Tag = Tag(0x0048, 0x0108);
@@ -301,15 +335,21 @@ fn optical_evidence(data: DataSet<'_>) -> Result<(OpticalEvidence, OpticalProfil
         Tag(0x0022, 0x0003),
         Tag(0x0022, 0x0004),
     ];
-    let mut evidence = BTreeMap::new();
-    let mut profiles = BTreeMap::new();
+    let mut optics = Optics::default();
     if let DataSet::Json(data) = data {
         let paths = sequence(required(DataSet::Json(data), OPTICAL_PATHS)?, OPTICAL_PATHS)?;
         for path in paths {
             let DataSet::Json(item) = path else { continue };
             let identifier = path_identifier(path)?;
             if let Some(profile) = item.get(Tag(0x0028, 0x2000)) {
-                profiles.insert(identifier.to_owned(), profile.clone());
+                optics
+                    .profiles
+                    .insert(identifier.to_owned(), profile.clone());
+            }
+            if let Some(palette) = item.get(Tag(0x0048, 0x0120)) {
+                optics
+                    .palettes
+                    .insert(identifier.to_owned(), palette.clone());
             }
             let sequence_present = |tag, maximum| {
                 item.get(tag).is_some_and(|value| {
@@ -327,11 +367,11 @@ fn optical_evidence(data: DataSet<'_>) -> Result<(OpticalEvidence, OpticalProfil
                     .into_iter()
                     .filter_map(|tag| item.get(tag).map(|value| (tag, value.clone())))
                     .collect();
-                evidence.insert(identifier.to_owned(), declaration);
+                optics.evidence.insert(identifier.to_owned(), declaration);
             }
         }
     }
-    Ok((evidence, profiles))
+    Ok(optics)
 }
 
 fn coded_identity(code: &MetadataSet) -> bool {
@@ -532,23 +572,27 @@ impl<'a> FrameSetup<'a, '_> {
         step: f64,
         measured: [f64; 3],
     ) -> bool {
-        // PS3.3 C.8.12.2 and C.8.12.14: translate the top-left pixel
-        // centre along the slide row and column vectors. The implicit
-        // depth order increases along positive slide Z, PS3.3 C.7.6.17.3.
-        let [rx, ry, rz, cx, cy, cz] = self.geometry.orientation;
-        let [x, y, z_um] = self.geometry.origin;
-        let column_mm = f64::from(origin[0]) * self.geometry.spacing[0];
-        let row_mm = f64::from(origin[1]) * self.geometry.spacing[1];
-        let expected = [
-            x + rx * column_mm + cx * row_mm,
-            y + ry * column_mm + cy * row_mm,
-            z_um / 1000.0 + rz * column_mm + cz * row_mm + f64::from(plane) * step,
-        ];
+        let [x, y, z] = self.matrix_position(origin);
+        let expected = [x, y, z + f64::from(plane) * step];
         let [x, y, z_um] = measured;
         expected
             .into_iter()
             .zip([x, y, z_um / 1000.0])
             .all(|(value, measured)| positions_coincide(value, measured))
+    }
+
+    fn matrix_position(&self, [col, row]: [u32; 2]) -> [f64; 3] {
+        // PS3.3 C.8.12.2 and C.8.12.14. Translate from the first pixel
+        // centre along the slide's row and column direction cosines.
+        let [rx, ry, rz, cx, cy, cz] = self.geometry.orientation;
+        let [x, y, z_um] = self.geometry.origin;
+        let column_mm = f64::from(col) * self.geometry.spacing[0];
+        let row_mm = f64::from(row) * self.geometry.spacing[1];
+        [
+            x + rx * column_mm + cx * row_mm,
+            y + ry * column_mm + cy * row_mm,
+            z_um / 1000.0 + rz * column_mm + cz * row_mm,
+        ]
     }
 
     fn sparse(self, remaining: &mut usize) -> Result<FrameLocations, Error> {
@@ -585,7 +629,9 @@ impl<'a> FrameSetup<'a, '_> {
             .groups
             .macro_for(frame, SLIDE_POSITION)?
             .ok_or(Error::Attribute(SLIDE_POSITION))?;
-        let (origin, [_, _, z]) = position(tile, self.geometry.size)?;
+        let (origin, [x, y, z]) = position(tile, self.geometry.size)?;
+        let [expected_x, expected_y, _] = self.matrix_position(origin);
+        let xy_consistent = positions_coincide(expected_x, x) && positions_coincide(expected_y, y);
         let z = if z == 0.0 { 0.0 } else { z };
         let path = self
             .groups
@@ -601,6 +647,7 @@ impl<'a> FrameSetup<'a, '_> {
             origin,
             z,
             path: u16::try_from(path).map_err(|_| Error::Budget)?,
+            xy_consistent,
         })
     }
 }

@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-146 | E35.4 | Additive multi-channel blending for immunofluorescence | Rust | 10w | pending |
+| F-146 | E35.4 | Additive multi-channel blending for immunofluorescence | Rust | 10w | done |
 
 ## What this sprint is
 

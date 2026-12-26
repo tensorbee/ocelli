@@ -590,6 +590,14 @@
       "leaves": [
         "whole-slide-frames"
       ]
+    },
+    {
+      "fid": "F-146",
+      "sprint": "S79",
+      "kind": "workflow",
+      "leaves": [
+        "whole-slide-frames"
+      ]
     }
   ]
 }

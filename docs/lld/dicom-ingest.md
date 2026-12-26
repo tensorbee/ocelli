@@ -1,6 +1,6 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143, F-144, F-145
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143, F-144, F-145, F-146
 **Last updated:** 2026-12-26
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
@@ -112,7 +112,7 @@ least one source pixel per backing pixel on both axes, up to the finest
 available. When a plan exceeds 256 tiles, it tries coarser admitted
 levels. Full layouts enumerate intersecting rows and columns within
 the SOP's frame interval. Sparse layouts preserve their explicit gaps.
-The first admitted tile supplies the optical path and physical focus.
+The first supported tile supplies the ordinary view's optical path and physical focus.
 Across SOP instances, the same path identifier must also have matching
 declared illumination, filters and channel descriptions. Sparse focal
 coordinates select exactly one retained position. When a dense ordinal
@@ -124,8 +124,8 @@ extent clipped to the matrix.
 The browser requests each missing SOP-local frame with an Explicit VR
 Little Endian multipart Accept header. The native route admits just one
 part, resolves its Content-Location against the request URL, and checks
-its native media type and exact byte count. Compatible tiles are unsigned
-8-bit RGB interleaved or MONOCHROME2. Other representations refuse.
+its native media type and exact byte count. Compatible tiles use
+unsigned MONOCHROME2 or 8-bit interleaved RGB. Other representations refuse.
 [PS3.18 10.4](https://dicom.nema.org/medical/Dicom/current/output/chtml/part18/sect_10.4.html)
 defines series metadata and frame retrieval.
 
@@ -145,6 +145,26 @@ and the native session parses profiles for the scopes it admits.
 Fresh RGB frames are converted to sRGB before their bytes enter the
 display cache. Unsupported or missing profiles produce an explicit
 visible disposition rather than a managed-colour claim.
+
+The optional slide-channel plan admits unsigned 8-bit and 16-bit
+MONOCHROME2 as specified in PS3.3 C.8.12.4. It groups frames by
+acquired optical path and exact tile placement on the shared focal
+plane. Channel mode requires multiple acquired paths on at least one
+compatible resolution. A compatible resolution has a common nominal
+tile grid. The planner prefers the grid with the most distinct
+verified optical paths at the shared focus. Sparse
+frames must agree with explicit physical X/Y. When the anchor focal
+plane is computed from a dense ordinal, the nearest explicit focus
+within the existing tolerance becomes the shared value for that
+resolution. Other explicit focal planes remain separate. Explicit
+non-identity monochrome declarations are excluded from intensity blending.
+The native frame cache retains monochrome samples at their original
+precision. Compositing uses those samples and the current appearance,
+so a changed gain or colour can reuse cache entries. An untagged
+channel uses its assigned display colour. An inline unsegmented
+optical-path palette uses its supported ICC transform. Unsupported
+authored colour and missing channel frames are disclosed in the slide
+status and contribute no samples.
 
 ## Coded SR measurements
 

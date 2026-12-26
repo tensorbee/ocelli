@@ -8,6 +8,10 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Whole-slide fluorescence views can blend aligned optical paths with
+  adjustable brightness and display colours. Supported archive palettes
+  use their optical-path ICC profiles.
+
 - Whole-slide and stack views apply compatible RGB ICC lookup-table
   profiles. Inspect reports ICC colour handling for the visible slide tiles.
 

@@ -162,7 +162,7 @@ pub use series_open::{
 pub use slide_pyramid::{
     SLIDE_NATIVE_SYNTAX, SlideFocalPlane, SlideIdentity, SlideInstance, SlideLevel, SlidePyramid,
     SlidePyramidError, SlideSamples, SlideTile, discover_slide_pyramid,
-    discover_slide_pyramid_json,
+    discover_slide_pyramid_json, slide_optical_palette,
 };
 pub use source_geometry::{SourceExportMetadata, SourceGeometry};
 pub use surface_segmentation::{

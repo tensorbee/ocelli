@@ -358,3 +358,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-143 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | S76 | 10w | not measured | 2026-12-26 |
 | F-144 | Frame-level DICOMweb tile retrieval and tile cache | S77 | 10w | not measured | 2026-12-26 |
 | F-145 | ICC colour management pipeline | S78 | 10w | not measured | 2026-12-26 |
+| F-146 | Additive multi-channel blending for immunofluorescence | S79 | 10w | not measured | 2026-12-26 |

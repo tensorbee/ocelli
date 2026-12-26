@@ -952,10 +952,12 @@ fn dicweb_route(request: Request, charge: &mut BodyCharge<'_>) -> Reply {
 fn slide_body_cap(path: &str) -> usize {
     if path.starts_with("/slide/open/") {
         crate::slide::METADATA_MAX
-    } else if path.starts_with("/slide/frame/") {
+    } else if path.starts_with("/slide/frame/") || path.starts_with("/slide/blend-input/") {
         crate::slide::RESPONSE_MAX
-    } else if path.starts_with("/slide/profile/") {
+    } else if path.starts_with("/slide/profile/") || path.starts_with("/slide/blend-profile/") {
         crate::slide::PROFILE_RESPONSE_MAX
+    } else if path.starts_with("/slide/blend-plan/") {
+        4096
     } else {
         512
     }
@@ -998,8 +1000,8 @@ fn slide_reply(
                 let ticket = lock()?.begin(nonce)?;
                 let source =
                     Session::new(&request.body, study, series, &config.studies_service_url);
-                let size = lock()?.finish(nonce, &ticket, source)?;
-                Ok(dicweb_json_reply(&serde_json::json!({ "size": size })))
+                let opened = lock()?.finish(nonce, &ticket, source)?;
+                Ok(dicweb_json_reply(&opened))
             }
             ("POST", "reserve", []) if request.body.is_empty() => {
                 lock()?.reserve(nonce)?;
@@ -1015,6 +1017,52 @@ fn slide_reply(
                 let plan = sessions.get(nonce)?.plan(camera)?;
                 let bytes = serde_json::to_vec(&plan).map_err(|_| Error::Invalid)?;
                 Ok(bare(200, "application/json", bytes))
+            }
+            ("POST", "blend-plan", []) => {
+                let plan = serde_json::from_slice(&request.body).map_err(|_| Error::Invalid)?;
+                let bytes = lock()?.get(nonce)?.blend_plan(plan)?;
+                Ok(bare(200, "application/json", bytes))
+            }
+            ("POST", "blend-profile", [sop, channel]) if crate::dicomweb::is_valid_uid(sop) => {
+                let channel = channel.parse::<usize>().map_err(|_| Error::Invalid)?;
+                let reply = request
+                    .slide_media
+                    .as_deref()
+                    .filter(|_| !request.body.is_empty())
+                    .map(|media| (request.body.as_slice(), media));
+                let status = lock()?.get(nonce)?.blend_profile(sop, channel, reply)?;
+                Ok(dicweb_json_reply(&serde_json::json!({ "status": status })))
+            }
+            (method @ ("GET" | "POST"), "blend-input", [revision, group, input]) => {
+                let revision = revision.parse::<u64>().map_err(|_| Error::Invalid)?;
+                let group = group.parse::<usize>().map_err(|_| Error::Invalid)?;
+                let input = input.parse::<usize>().map_err(|_| Error::Invalid)?;
+                let reply = if method == "POST" {
+                    Some((
+                        request.body.as_slice(),
+                        request.slide_media.as_deref().ok_or(Error::Invalid)?,
+                    ))
+                } else {
+                    None
+                };
+                let found = lock()?.get(nonce)?.blend_input(
+                    revision,
+                    group,
+                    input,
+                    reply,
+                    &config.studies_service_url,
+                )?;
+                Ok(bare(
+                    if found { 200 } else { 204 },
+                    "application/octet-stream",
+                    Vec::new(),
+                ))
+            }
+            ("GET", "blend", [revision, group]) => {
+                let revision = revision.parse::<u64>().map_err(|_| Error::Invalid)?;
+                let group = group.parse::<usize>().map_err(|_| Error::Invalid)?;
+                let work = lock()?.get(nonce)?.blend_work(revision, group)?;
+                Ok(bare(200, "application/octet-stream", work.draw()?))
             }
             ("POST", "profile", [sop]) if crate::dicomweb::is_valid_uid(sop) => {
                 let mut sessions = lock()?;
@@ -5252,7 +5300,14 @@ fn read_request_charged(
         None
     };
     let slide_media = if parsed.method == "POST"
-        && (parsed.path.starts_with("/slide/frame/") || parsed.path.starts_with("/slide/profile/"))
+        && [
+            "/slide/frame/",
+            "/slide/profile/",
+            "/slide/blend-input/",
+            "/slide/blend-profile/",
+        ]
+        .iter()
+        .any(|prefix| parsed.path.starts_with(prefix))
     {
         let mut values = header.split("\r\n").skip(1).filter_map(|line| {
             let (name, value) = line.split_once(':')?;

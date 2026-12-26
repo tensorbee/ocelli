@@ -142,6 +142,10 @@ selecting the series. Use **Pan**, **Zoom**, and **Fit** in Navigate.
 The archive must provide DICOM JSON series metadata and native 8-bit
 RGB or MONOCHROME2 frames through WADO-RS.
 Compatible optical-path ICC profiles are converted to sRGB for display.
+On compatible fluorescence slides, choose **Slide channels** in Image
+and adjust the active channels in View. The blend uses supported archive
+palettes and ICC profiles, with assignable colours for grayscale channels
+without an archive palette.
 Open **Inspect** for the visible slide's profile status. Colour stacks
 also apply compatible embedded matrix and lookup-table profiles.
 
