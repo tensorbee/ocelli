@@ -1,7 +1,7 @@
 // F-262 scratch validator. Input records come from adapters for the staged
 // inventory, rendered viewer observations and qualified reference receipts.
 import { resolve } from "node:path";
-import { mixedCase, slideCase, verifyMixed, verifySlide } from "./whole-slide-case.mjs";
+import { correlationCase, mixedCase, slideCase, verifyCorrelation, verifyMixed, verifySlide } from "./whole-slide-case.mjs";
 import { fileURLToPath } from "node:url";
 import { displayAnnotationCase, displayCase, displayLinkCase, displayPresenceCase, displayReportCase, displayRoomCase, verifyDisplayWitness } from "./displays.mjs";
 import { isSettledPriorQuery } from "./workflow-case-receipts.mjs";
@@ -117,7 +117,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78", "S79", "S80"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78", "S79", "S80", "S81"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -376,7 +376,7 @@ function validate({
         }
       }
     }
-    const slideRoute = [slideCase, mixedCase].find(expected =>
+    const slideRoute = [slideCase, mixedCase, correlationCase].find(expected =>
       key === expected.workflow || row.cases.some(item => item.providerScope === expected.providerScope));
     if (slideRoute) {
       const [item] = row.cases;
@@ -785,13 +785,17 @@ function validate({
         try { verifyBetweenLifecycle(receipt.routeWitness); }
         catch (error) { throw new Error(`${key}: invalid held Folder fractional lifecycle witness`, { cause: error }); }
       } else if (slideRoute) {
-        const argumentsMatch = slideRoute === mixedCase
-          ? invocation.args?.length === 1 && invocation.args[0] === "--mixed" : invocation.args?.length === 0;
+        const args = slideRoute === slideCase ? [] : ["--" + slideRoute.invocation.split("/")[1]];
+        const argumentsMatch = invocation.args?.length === args.length && args.every((arg, index) => invocation.args[index] === arg);
         requireFact(argumentsMatch && route && action &&
           receipt.providerScope === slideRoute.providerScope && receipt.forced === false &&
           !Object.hasOwn(receipt, "tier") && !Object.hasOwn(receipt, "provider"),
         key, "missing exact tier-independent whole-slide evidence");
-        try { (slideRoute === mixedCase ? verifyMixed : verifySlide)(receipt.routeWitness); }
+        try {
+          if (slideRoute === correlationCase) verifyCorrelation(receipt.routeWitness);
+          else if (slideRoute === mixedCase) verifyMixed(receipt.routeWitness);
+          else verifySlide(receipt.routeWitness);
+        }
         catch (error) { throw new Error(`${key}: invalid visible-frame witness`, { cause: error }); }
       } else if (hierarchyOnly) {
         requireFact(Array.isArray(invocation.args) && invocation.args.length === 0 && route && action &&

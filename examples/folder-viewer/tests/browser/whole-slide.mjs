@@ -5,7 +5,7 @@ import { Buffer } from "node:buffer";
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { observeImagesControl } from "./rendered-workflows.mjs";
-import { mixedCase, observeSlideProduct, printSlide, slideCase } from "./whole-slide-case.mjs";
+import { correlationCase, mixedCase, observeSlideProduct, printSlide, slideCase } from "./whole-slide-case.mjs";
 import { once } from "node:events";
 import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
@@ -296,8 +296,10 @@ export async function verifyWholeSlide() {
       witness.colors.push(found);
       assert.deepEqual(found, expected);
     }
-    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("pageerror", (error) => errors.push(correlation ? error.stack : error.message));
     const mixed = process.argv.includes("--mixed");
+    const correlation = process.argv.includes("--correlation");
+    if (correlation) await page.setViewportSize({ width: 4300, height: 1760 });
     if (mixed) {
       await page.addInitScript(() => {
         const NativeWorker = window.Worker;
@@ -320,7 +322,7 @@ export async function verifyWholeSlide() {
       });
     }
     await page.goto(viewer.url);
-    if (mixed) {
+    if (mixed || correlation) {
       await page.locator("#source-synthetic").click();
       await page.locator('.cell[data-cell="0"] canvas.view').waitFor({ state: "visible" });
       assert.equal(await page.evaluate(() => chooseWindow(viewports[0], {
@@ -340,6 +342,228 @@ export async function verifyWholeSlide() {
       document.querySelector("#slide-panel:not([hidden]) output")?.textContent === text, `Whole slide, level ${level}.`);
     const waitRefused = () => page.waitForFunction(() =>
       document.querySelector("#slide-panel output").textContent.startsWith("Some visible tiles"));
+    if (correlation) {
+      await open.click();
+      await settled(1);
+      await page.locator("#ribbon-tab-compare").click();
+      await page.locator("#mixed-compare").click();
+      await page.locator('.cell[data-scene-source="volume"] .mpr-plane').waitFor();
+      await page.waitForFunction(() => Boolean(viewports[0].mprShownStamp));
+      await settled(1);
+      await page.locator("#sidebar-tab-annotations").click();
+      const correlationPanel = page.locator("#point-correlation");
+      await correlationPanel.waitFor();
+      const action = await observeImagesControl(page, viewer.url, page, correlationCase.control);
+      const points = [];
+      const place = page.getByRole("button", { name: "Place correlation point", exact: true });
+      const volumeCanvas = page.locator('.cell[data-scene-source="volume"] .mpr-plane');
+      const slideMarker = page.locator('.cell[data-scene-source="pyramid"] .correlation-marker');
+      const volumeMarker = page.locator('.cell[data-scene-source="volume"] .correlation-marker');
+      const words = page.locator("#correlation-coordinates");
+      const clickSlidePoint = async () => {
+        const box = await canvas.boundingBox();
+        const scale = Math.min(box.width / 1400, box.height / 800);
+        // The wide viewport makes an individual finest-level pixel
+        // addressable with an actual click. Its centre is (550.5, 400.5)
+        // in edge coordinates, so PS3.3 gives (5.5, 4.0) mm here.
+        await canvas.click({ position: {
+          x: (box.width - scale * 1400) / 2 + 550.5 * scale,
+          y: (box.height - scale * 800) / 2 + 400.5 * scale,
+        } });
+      };
+      const clickVolumePoint = async (column, row) => {
+        const box = await volumeCanvas.boundingBox();
+        await volumeCanvas.click({ position: { x: (column + .5) / 128 * box.width,
+          y: (row + .5) / 96 * box.height } });
+      };
+
+      await place.click();
+      await page.route("**/annotation-correlation", async route => {
+        const request = route.request().postDataJSON();
+        request.sop = COARSE;
+        await route.continue({ postData: JSON.stringify(request) });
+      }, { times: 1 });
+      await clickSlidePoint();
+      await page.getByText("The point or registration could not be applied.").waitFor();
+      await clickSlidePoint();
+      await page.getByText("Choose its matching point on the volume.").waitFor();
+      assert.equal(await page.locator("#correlation-points button").count(), 0);
+      await page.getByRole("button", { name: "Cancel pair", exact: true }).click();
+      await place.click();
+      await clickSlidePoint();
+      await page.getByText("Choose its matching point on the volume.").waitFor();
+      await clickVolumePoint(20, 30);
+      await page.getByRole("button", { name: "Point 1 · Manual pair" }).waitFor();
+      assert.match(await words.textContent(), /Slide \(5\.50, 4\.00, 0\.00\) mm\. Volume \(10\.00, 21\.00, 0\.00\)/);
+      points.push(await words.textContent());
+      await slideMarker.waitFor();
+      await volumeMarker.waitFor();
+      assert.equal(await slideMarker.getAttribute("data-derived"), "false");
+      assert.equal(await volumeMarker.getAttribute("data-derived"), "false");
+      await place.click();
+      await clickSlidePoint();
+      await page.getByText("Choose its matching point on the volume.").waitFor();
+      await clickVolumePoint(20, 30);
+      await page.getByText("This point pair is already saved.").waitFor();
+      assert.equal(await page.locator("#correlation-points button").count(), 1);
+
+      const file = page.locator("#correlation-file");
+      const registration = {
+        slideFrame: "2.25.1445", volumeFrame: "2.25.44000",
+        slideMmToPatientLpsMm: [[0, -1, 0, 24], [1, 0, 0, 8.5], [0, 0, 1, 5], [0, 0, 0, 1]],
+      };
+      const loadRegistration = (record) => file.setInputFiles({
+        name: "synthetic-alignment.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(record)),
+      });
+      await loadRegistration({ ...registration, slideFrame: "2.25.999" });
+      await page.getByText("The point or registration could not be applied.").waitFor();
+      assert.equal(await page.getByRole("button", { name: "Point 1 · Manual pair" }).getAttribute("aria-pressed"), "true");
+      await loadRegistration(registration);
+      await page.getByText("Registration loaded for the matching frames.").waitFor();
+      await place.click();
+      await clickSlidePoint();
+      await page.getByRole("button", { name: "Point 2 · Registration" }).waitFor();
+      assert.match(await words.textContent(), /Volume \(20\.00, 14\.00, 5\.00\)/);
+      points.push(await words.textContent());
+      await page.getByRole("button", { name: "Show counterpart", exact: true }).click();
+      await page.waitForFunction(() => viewports[0].mprShownStamp?.index === 2);
+      await volumeMarker.waitFor();
+      assert.equal(await volumeMarker.getAttribute("data-derived"), "true");
+      assert.ok(await page.locator('.cell.active[data-scene-source="volume"]').isVisible());
+      const destinationSlice = await page.evaluate(() => viewports[0].mprShownStamp.index);
+
+      await place.click();
+      await clickVolumePoint(42, 20);
+      await page.getByRole("button", { name: "Point 3 · Registration" }).waitFor();
+      assert.match(await words.textContent(), /Slide \(5\.50, 3\.00, 0\.00\)/);
+      await slideMarker.waitFor();
+      assert.equal(await slideMarker.getAttribute("data-derived"), "true");
+      points.push(await words.textContent());
+      await loadRegistration(registration);
+      await page.getByText("This registration is already loaded.").waitFor();
+      assert.equal(await page.locator("#correlation-points button").count(), 3);
+      await page.getByRole("button", { name: "Show counterpart", exact: true }).click();
+      await page.locator('.cell.active[data-scene-source="pyramid"]').waitFor();
+      await viewerAction(page.locator("#fit"), "click");
+      await settled(1);
+
+      const edge = { ...registration, slideMmToPatientLpsMm: registration.slideMmToPatientLpsMm.map(
+        (row, index) => index === 2 ? [0, 0, 1, 31] : row,
+      ) };
+      await loadRegistration(edge);
+      await page.getByText("Registration loaded for the matching frames.").waitFor();
+      await place.click();
+      await clickSlidePoint();
+      await page.getByText("The registered point is outside the available destination image.").waitFor();
+      assert.equal(await page.locator("#correlation-points button").count(), 1);
+      await page.getByRole("button", { name: "Clear registration" }).click();
+
+      async function holdPoint() {
+        let release;
+        const held = new Promise(resolve => { release = resolve; });
+        let captured;
+        const capture = new Promise(resolve => { captured = resolve; });
+        const handler = async route => {
+          if (route.request().postDataJSON().operation !== "slide-point") return route.continue();
+          const response = await route.fetch();
+          captured();
+          await held;
+          await route.fulfill({ response }).catch(() => {});
+        };
+        await page.route("**/annotation-correlation", handler);
+        await place.click();
+        await clickSlidePoint();
+        await capture;
+        return async () => {
+          release();
+          await page.unroute("**/annotation-correlation", handler);
+        };
+      }
+
+      let release = await holdPoint();
+      await page.getByRole("button", { name: "Point 1 · Manual pair" }).click();
+      await release();
+      assert.equal(await page.locator("#correlation-points button").count(), 1);
+      await page.getByRole("button", { name: "Point 1 · Manual pair" }).waitFor();
+
+      await viewerAction(page.locator("#layout"), "click");
+      await page.getByRole("menuitem", { name: "3 by 2", exact: true }).click();
+      await page.locator('.cell[data-cell="5"]').waitFor();
+      await settled(1);
+      release = await holdPoint();
+      await page.locator('.cell[data-cell="5"]').click();
+      await viewerAction(page.locator("#mixed-place-slide"), "click");
+      await page.locator('.cell[data-cell="5"] #slide-canvas').waitFor();
+      await release();
+      assert.equal(await page.locator("#correlation-points button").count(), 1);
+      await settled(1);
+      release = await holdPoint();
+      await close.click();
+      await release();
+      await correlationPanel.waitFor({ state: "hidden" });
+      assert.equal(await page.locator(".correlation-marker").count(), 0);
+      await viewerAction(open, "click");
+      await settled(1);
+      await viewerAction(page.locator("#mixed-compare"), "click");
+      await page.locator('.cell[data-scene-source="volume"] .mpr-plane').waitFor();
+      await page.waitForFunction(() => Boolean(viewports[0].mprShownStamp));
+      await page.locator("#sidebar-tab-annotations").click();
+      await correlationPanel.waitFor();
+      assert.equal(await page.locator("#correlation-points button").count(), 0);
+      await place.click();
+      await clickSlidePoint();
+      await page.getByText("Choose its matching point on the volume.").waitFor();
+      await clickVolumePoint(20, 30);
+      await page.getByRole("button", { name: "Point 1 · Manual pair" }).waitFor();
+      await place.click();
+      await clickSlidePoint();
+      await page.getByText("Choose its matching point on the volume.").waitFor();
+      await clickVolumePoint(24, 32);
+      await page.getByRole("button", { name: "Point 2 · Manual pair" }).waitFor();
+      await volumeMarker.waitFor();
+      const volumeCell = page.locator('.cell[data-scene-source="volume"]');
+      await viewerAction(page.locator("#tool-rotate-planar"), "click");
+      const cellBox = await volumeCell.boundingBox();
+      const markerBox = await volumeMarker.boundingBox();
+      const centre = [cellBox.x + cellBox.width / 2, cellBox.y + cellBox.height / 2];
+      await page.mouse.move(centre[0] + 110, centre[1]);
+      await page.mouse.down();
+      await page.mouse.move(centre[0] - 110, centre[1]);
+      await page.mouse.up();
+      const angle = await page.evaluate(() => viewports[0].rotation);
+      assert.ok(Math.abs(angle) > 170);
+      const radians = angle * Math.PI / 180;
+      const dx = markerBox.x + markerBox.width / 2 - centre[0];
+      const dy = markerBox.y + markerBox.height / 2 - centre[1];
+      const rotated = await volumeMarker.boundingBox();
+      assert.ok(Math.abs(rotated.x + rotated.width / 2 -
+        (centre[0] + dx * Math.cos(radians) - dy * Math.sin(radians))) < 1.5);
+      assert.ok(Math.abs(rotated.y + rotated.height / 2 -
+        (centre[1] + dx * Math.sin(radians) + dy * Math.cos(radians))) < 1.5);
+
+      const recoveredIndex = await page.evaluate(() => viewports[0].mprShownStamp.index);
+      await page.evaluate(() => volumeWorker.dispatchEvent(new window.Event("error")));
+      await volumeMarker.waitFor({ state: "hidden" });
+      await page.getByRole("button", { name: "Point 1 · Manual pair" }).click();
+      await viewerAction(page.locator("#tool-scroll"), "click");
+      await volumeCell.click();
+      await page.keyboard.press("ArrowDown");
+      await page.waitForFunction(index => viewports[0].mprShownStamp?.index === index + 1, recoveredIndex);
+      await page.keyboard.press("ArrowUp");
+      await page.waitForFunction(index => viewports[0].mprShownStamp?.index === index, recoveredIndex);
+      await volumeMarker.waitFor();
+      assert.equal(await page.getByRole("button", { name: "Point 1 · Manual pair" }).getAttribute("aria-pressed"), "true");
+      assert.deepEqual(errors, []);
+      if (product) {
+        assert.deepEqual(await observeSlideProduct(viewer.url, assets), product);
+        await printSlide({ runId, binary, product, action, witness: {
+          points, destinationSlice, wrongFrameRefused: true, retired: true, edgeRefused: true, duplicateRetained: true, rotated: true, recovered: true,
+          servedSlideSha256: product.servedSlideSha256,
+        } });
+      }
+      process.stdout.write("F-148 Chromium: manual pairs, both registration directions, refusal and retirement passed\n");
+      return;
+    }
     if (mixed) {
       await open.click();
       await settled(2);

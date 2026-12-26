@@ -14,6 +14,35 @@ export const mixedCase = Object.freeze({
   script: slideCase.script, source: "dicomweb", control: "#mixed-compare", providerScope: "mixed-scene",
 });
 
+export const correlationCase = Object.freeze({
+  workflow: "cross-modality-point", invocation: "whole-slide/correlation", case: "cross-modality-point-correlation",
+  script: slideCase.script, source: "dicomweb", control: "#correlation-place", providerScope: "point-correlation",
+});
+
+export function verifyCorrelation(witness) {
+  assert.deepEqual(witness.points, [
+    "Slide (5.50, 4.00, 0.00) mm. Volume (10.00, 21.00, 0.00) mm LPS.",
+    "Slide (5.50, 4.00, 0.00) mm. Volume (20.00, 14.00, 5.00) mm LPS.",
+    "Slide (5.50, 3.00, 0.00) mm. Volume (21.00, 14.00, 5.00) mm LPS.",
+  ]);
+  assert.equal(witness.destinationSlice, 2);
+  assert.equal(witness.wrongFrameRefused, true);
+  assert.equal(witness.retired, true);
+  assert.equal(witness.edgeRefused, true);
+  assert.equal(witness.duplicateRetained, true);
+  assert.equal(witness.rotated, true);
+  assert.equal(witness.recovered, true);
+  assert.match(witness.servedSlideSha256, sha);
+}
+
+const cases = [slideCase, mixedCase, correlationCase];
+
+function verify(entry, witness) {
+  if (entry === correlationCase) verifyCorrelation(witness);
+  else if (entry === mixedCase) verifyMixed(witness);
+  else verifySlide(witness);
+}
+
 export function verifyMixed(witness) {
   assert.deepEqual(witness.slidePixel, [20, 180, 40]);
   assert.deepEqual(witness.cells, [0, 1, 5, 4, 1]);
@@ -76,9 +105,8 @@ export async function observeSlideProduct(viewerUrl, assets) {
 
 export async function printSlide({ runId, binary, product, action, witness, print = console.log }) {
   assert.match(runId, /^[a-f0-9]{32}$/u);
-  const entry = process.argv.includes("--mixed") ? mixedCase : slideCase;
-  if (entry === mixedCase) verifyMixed(witness);
-  else verifySlide(witness);
+  const entry = cases.find(item => process.argv.includes("--" + item.invocation.split("/")[1])) ?? slideCase;
+  verify(entry, witness);
   print(receiptPrefix + JSON.stringify({
     invocation: entry.invocation, name: entry.case, runId, action, witness,
     binarySha256: hash(await readFile(binary)), servedAssetsSha256: product.servedAssetsSha256,
@@ -88,7 +116,8 @@ export async function printSlide({ runId, binary, product, action, witness, prin
 export function normalizeSlide(stdout, { before, after, status, signal }) {
   assert.deepEqual([status, signal], [0, null]);
   assert.deepEqual(before, after);
-  const entry = before.invocation === mixedCase.invocation ? mixedCase : slideCase;
+  const entry = cases.find(item => item.invocation === before.invocation);
+  assert(entry);
   assert.deepEqual([before.invocation, before.script], [entry.invocation, entry.script]);
   assert.match(before.tree, /^[a-f0-9]{40}$/u);
   for (const key of ["artifactDigest", "acquisitionDigest", "scriptSha256", "binarySha256", "servedAssetsSha256"]) {
@@ -100,8 +129,7 @@ export function normalizeSlide(stdout, { before, after, status, signal }) {
   for (const key of ["invocation", "runId", "binarySha256", "servedAssetsSha256"]) assert.equal(packet[key], before[key]);
   assert.equal(packet.name, entry.case);
   assert.deepEqual(packet.action, { selector: entry.control, visible: true, enabled: true });
-  if (entry === mixedCase) verifyMixed(packet.witness);
-  else verifySlide(packet.witness);
+  verify(entry, packet.witness);
   return { binding: before, viewerEvidence: [{
     ...entry, tree: before.tree, artifactDigest: before.artifactDigest,
     exit: status, settled: true, visible: true, enabled: true, forced: false, outcome: "observed",

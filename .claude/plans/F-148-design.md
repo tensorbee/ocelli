@@ -83,15 +83,19 @@ their viewport ownership. Use the current slide session and acquired
 volume provider. Keep existing annotation documents and rendering
 providers usable through their established routes.
 
-A bounded native route accepts a source-qualified point observation
-using the current scene placement revision and rendered identity.
-Rust resolves physical coordinates under typed slide and patient
-conventions. Store each point with source identity, frame UID,
-coordinate convention and native physical units. A missing frame,
+A bounded native route accepts a source-qualified slide observation with
+its live session, level, tile SOP and frame. The browser admits or rejects
+the result against its current scene placement revision and rendered
+snapshot. Rust resolves physical coordinates under typed slide and
+patient conventions. Store each point with source identity, frame UID,
+coordinate convention and millimetre-normalized position. A missing frame,
 unknown orientation, missing acquisition or obsolete presentation
 refuses correlation. Expose selected correspondence and a distinct
 derived indicator at the target. Restrict the first consumer to
-supported acquired geometry at its actual drawn position.
+supported acquired geometry. A target uses its nearest in-range acquired
+slice. A moved target is checked against the matching DICOM plane and its
+marker is calculated again after that slice presents. The existing
+linked-cursor distance and extent policy bounds navigation.
 
 Registration import accepts a small local file with explicit slide
 and patient Frame of Reference UIDs, coordinate units and a single

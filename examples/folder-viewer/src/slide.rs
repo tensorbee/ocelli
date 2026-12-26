@@ -330,6 +330,57 @@ impl Session {
             .ok_or(Error::Invalid)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn correlation_plane(
+        &self,
+        level: usize,
+    ) -> Option<ocelli_viewport::correlation::SlidePlane> {
+        let input = self.pyramid.levels.get(level)?;
+        let &(offset, focus) = self.geometry.get(level)?;
+        let [x, y, _] = input.origin;
+        Some(ocelli_viewport::correlation::SlidePlane {
+            size: input.size,
+            spacing_mm: input.spacing_mm,
+            display_origin: offset,
+            display_scale: input.downsample,
+            origin_xy_mm: [x, y],
+            focus_um: focus?,
+            direction: input.orientation,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn correlation_coverage(
+        &self,
+        index: usize,
+        pixel: [f64; 2],
+        rendered_tile: Option<(&str, u32)>,
+    ) -> bool {
+        let Some(level) = self.pyramid.levels.get(index) else {
+            return false;
+        };
+        let Some(&(offset, Some(focus))) = self.geometry.get(index) else {
+            return false;
+        };
+        let camera = Camera {
+            origin: pixel,
+            viewport: [1.0, 1.0],
+            scale: 1.0,
+            density: 1.0,
+        };
+        self.plan_level(index, level, offset, focus, &camera)
+            .is_ok_and(|plan| {
+                let [x, y] = pixel;
+                plan.tiles.iter().any(|tile| {
+                    let [left, top] = tile.origin;
+                    let [width, height] = tile.extent;
+                    rendered_tile.is_none_or(|(sop, frame)| sop == tile.sop && frame == tile.frame)
+                        && (left..left + width).contains(&x)
+                        && (top..top + height).contains(&y)
+                })
+            })
+    }
+
     pub(crate) fn plan(&self, camera: Camera) -> Result<Plan<'_>, Error> {
         check_camera(&camera)?;
         let pixel_scale = camera.scale * camera.density;

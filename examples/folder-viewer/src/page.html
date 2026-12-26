@@ -322,7 +322,22 @@
   .cell[data-scene-source="pyramid"] { isolation: isolate; }
   #wrap.many .cell[data-scene-source="pyramid"].active::after { z-index: 13; }
   .cell[data-mixed-staging] .mpr-wrap, .cell[data-mixed-staging] .mpr-bar { visibility: hidden; }
-  .cell[data-scene-source="pyramid"] > :not(#slide-panel) { visibility: hidden; }
+  .cell[data-scene-source="pyramid"] > :not(#slide-panel, .correlation-marker) { visibility: hidden; }
+  .correlation-marker {
+    position: absolute;
+    z-index: 14;
+    width: 14px;
+    height: 14px;
+    margin: -7px 0 0 -7px;
+    border: 2px solid #45e9ea;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px #182327;
+    pointer-events: none;
+  }
+  .correlation-marker[data-derived="true"] { border-style: dashed; }
+  #wrap.correlation-armed :is(#slide-canvas, .mpr-plane) { cursor: crosshair; }
+  #correlation-points { display: flex; flex-wrap: wrap; gap: 4px; }
+  #correlation-points button[aria-pressed="true"] { background: var(--on); }
   #slide-panel[data-tool="zoom"] #slide-canvas { cursor: zoom-in; }
   #slide-channel-list .channel-row {
     display: grid;
@@ -1749,6 +1764,21 @@
         <button type="button" id="edit-text" hidden>Edit text</button>
       </div>
     </div>
+    <section id="point-correlation" aria-label="Point correlation" hidden>
+      <h3>Point correlation</h3>
+      <div class="row">
+        <button id="correlation-place" type="button" aria-pressed="false">Place correlation point</button>
+        <label>Registration JSON <input id="correlation-file" type="file" accept=".json,application/json"></label>
+        <button id="correlation-clear-registration" type="button" hidden>Clear registration</button>
+      </div>
+      <div id="correlation-points" aria-label="Correlation points"></div>
+      <p id="correlation-coordinates" class="note-text"></p>
+      <div class="row">
+        <button id="correlation-reveal" type="button" hidden>Show counterpart</button>
+        <button id="correlation-remove" type="button" hidden>Remove point</button>
+      </div>
+      <p id="correlation-status" class="note-text" role="status"></p>
+    </section>
   </section>
   </div>
   <div role="tabpanel" id="sidebar-panel-segmentation" aria-labelledby="sidebar-tab-segmentation" class="sidebar-panel" hidden>
@@ -2328,6 +2358,8 @@ let sourceMode = "";
 let remoteConfig = null;
 let slideView = null;
 let mixedScene = null;
+let pointCorrelation = null;
+let pointCorrelationLoading = null;
 let mixedOpening = null;
 let mixedRequest = null;
 let mixedApplying = false;
@@ -3579,7 +3611,7 @@ async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
         }, () => {
           const slot = mixedScene?.placements.find(({ source }) => source.kind === "pyramid");
           if (slot) setActive(slot.cell);
-        }, closeMixedCompare);
+        }, closeMixedCompare, () => pointCorrelation?.paint());
       await slideView.open(remoteConfig.studiesServiceUrl, studyUid, seriesUid);
     } catch {
       if (remoteBrowseCurrent(attempt)) remoteState("The whole-slide viewer is unavailable.");
@@ -6641,6 +6673,7 @@ function relayout() {
     }
     for (const node of vp.dom.tiles.querySelectorAll("canvas")) sizeTile(node);
   }
+  pointCorrelation?.paint();
 }
 
 // F-204. A device pixel ratio change with an unchanged CSS viewport fires
@@ -13899,6 +13932,7 @@ function onPointerDown(event) {
     return;
   }
   const origin = dragWindow(vp);
+  if (!origin) return;
   drag = {
     id: event.pointerId,
     cell: vp.cell,
@@ -20304,6 +20338,7 @@ async function updateMixedScene(columns, rows, sources, focus, { prepare, commit
       vp.dom.cell.dataset.sceneRevision = placement ? String(placement.revision) : "";
     }
     slideView.place(viewports[slot.cell].dom.cell, slot.revision);
+    syncPointCorrelation();
     setActive(nextFocus);
     syncToolButtons();
   } catch {
@@ -20430,6 +20465,7 @@ function closeMixedCompare() {
   if (!mixedScene) return;
   const previous = mixedOpening;
   mixedScene = null;
+  pointCorrelation?.sync(null);
   slideView.place(wrap, null);
   for (const vp of viewports) {
     delete vp.dom.cell.dataset.sceneSource;
@@ -20445,6 +20481,133 @@ function closeMixedCompare() {
   }
   mixedStatus.textContent = "";
   syncMixedCompare();
+}
+
+function syncPointCorrelation() {
+  const sync = () => {
+    for (const vp of viewports) vp.correlationPaint = pointCorrelation.paint;
+    pointCorrelation.sync(mixedScene);
+  };
+  if (pointCorrelation) { sync(); return; }
+  pointCorrelationLoading ??= import("/annotation-correlation.js").then(({ mountCorrelation }) => {
+    pointCorrelation = mountCorrelation(document.getElementById("point-correlation"), wrap, {
+      cell: cell => viewports[cell]?.dom.cell,
+      focus: setActive,
+      slide: () => slideView,
+      volumePoint: correlationVolumePoint,
+      volumeLocate: correlationVolumeLocate,
+      volumeClient: correlationVolumeClient,
+      volumeReached: correlationVolumeReached,
+      volumeBound: correlationVolumeBound,
+      volumeDraw: cell => correlationVolumeReady(viewports[cell]) ? viewports[cell].mprShownStamp : null,
+      volumeReveal: (cell, point) => {
+        const vp = viewports[cell];
+        return correlationVolumeReady(vp) && vp.mprGeneration === point.generation
+          && vp.mprResidency === point.residencyId && cursorStampHolds(point, vp)
+          && (point.status !== "moved" || moveCursorMpr(vp, point));
+      },
+    });
+  });
+  pointCorrelationLoading.then(sync, () => { pointCorrelationLoading = null; });
+}
+
+function correlationVolumeReady(vp) {
+  return Boolean(vp && cellShown(vp) && vp.mprMode === "acquired"
+    && vp.mprResidency && vp.mprShownStamp && vp.mprFacts
+    && !vp.mprBetween && !vp.mprFusion && !vp.mprRemote
+    && !vp.mixedStaging && vp.mprTimeCount <= 1 && !vp.mprDrawnSlab);
+}
+
+// An explicit annotation action requests geometry once. The worker returns
+// the same held-plane geometry it uses for the linked cursor.
+function correlationVolumeQuery(vp, source, targets, callerSignal) {
+  const worker = volumeWorker;
+  if (!worker) return Promise.resolve(null);
+  worker.__ocelliCorrelationAbort ??= new AbortController();
+  const signal = AbortSignal.any([callerSignal, worker.__ocelliCorrelationAbort.signal]);
+  const stamp = vp.mprShownStamp;
+  const generation = vp.mprGeneration;
+  const residency = vp.mprResidency;
+  const id = volumeNextId++;
+  return new Promise(resolve => {
+    const finish = reply => {
+      signal.removeEventListener("abort", abort);
+      if (!correlationVolumeReady(vp) || vp.mprShownStamp !== stamp
+        || vp.mprGeneration !== generation || vp.mprResidency !== residency
+        || signal.aborted || reply?.ok !== true) resolve(null);
+      else resolve(reply);
+    };
+    const abort = () => {
+      volumePending.delete(id);
+      finish(null);
+    };
+    if (signal.aborted) { resolve(null); return; }
+    signal.addEventListener("abort", abort, { once: true });
+    if (!volumeSend({ kind: "cursor", id, source, targets }, null, finish)) finish(null);
+  });
+}
+
+async function correlationVolumePoint(cell, event, signal) {
+  const vp = viewports[cell];
+  if (!correlationVolumeReady(vp)) return null;
+  const pixel = cursorMprPixel(vp, event);
+  if (!pixel) return null;
+  const reply = await correlationVolumeQuery(vp, {
+    kind: "cell", viewport: cell, generation: vp.mprGeneration,
+    series: volumeViewportSeries(vp), column: pixel.column, row: pixel.row,
+  }, [], signal);
+  return reply?.point?.length === 3 && reply.point.every(Number.isFinite)
+    ? { position: reply.point, frame: reply.frame } : null;
+}
+
+async function correlationVolumeLocate(cell, point, signal) {
+  const vp = viewports[cell];
+  if (!correlationVolumeReady(vp)) return null;
+  const [x, y, z] = point.position;
+  const reply = await correlationVolumeQuery(vp, {
+    kind: "point", x, y, z, frame: point.frame,
+  }, [{ viewport: cell, generation: vp.mprGeneration, series: volumeViewportSeries(vp) }], signal);
+  const locator = reply?.targets?.[0];
+  if (!locator || locator.threshold || !cursorStampHolds(locator, vp)
+    || locator.residencyId !== vp.mprResidency || !["kept", "moved"].includes(locator.status)
+    || ![locator.pageX, locator.pageY, locator.distanceMm].every(Number.isFinite)) return null;
+  if (locator.status === "kept" && locator.outside) return null;
+  if (locator.status === "moved") {
+    const series = seriesOf(vp);
+    const shown = volumeStackInstance(series, locator.movedIndex);
+    const drawn = vp.mprShownStamp;
+    const generation = vp.mprGeneration;
+    if (shown === null || !series || series.images.length > FRAME_LIST_CAP) return null;
+    const reply = await fetch("/cursor", {
+      method: "POST", body: cursorBody("point " + point.frame + " " + point.position.join(" "), [
+        { vp, shown, series },
+      ]), signal,
+    }).then(response => response.ok ? response.json() : null).catch(() => null);
+    const candidate = reply?.targets?.[0];
+    if (!candidate || candidate.refused || candidate.shown !== shown || !correlationVolumeReady(vp)
+      || vp.mprShownStamp !== drawn || vp.mprGeneration !== generation) return null;
+  }
+  return { ...locator, generation: vp.mprGeneration };
+}
+
+function correlationVolumeBound(cell, locator) {
+  const vp = viewports[cell];
+  return correlationVolumeReady(vp) && locator.residencyId === vp.mprResidency
+    && locator.generation === vp.mprGeneration;
+}
+
+function correlationVolumeReached(cell, locator) {
+  if (!correlationVolumeBound(cell, locator)) return false;
+  const vp = viewports[cell];
+  const index = locator.status === "moved" ? locator.movedIndex : locator.index;
+  return index === vp.mprShownStamp.index && locator.mode === vp.mprShownStamp.mode;
+}
+
+function correlationVolumeClient(cell, locator) {
+  if (locator.status !== "kept" || !correlationVolumeReached(cell, locator)) return null;
+  const vp = viewports[cell];
+  const client = volumePlaneClient(vp.mprFacts, volumePlaneBox(vp), locator.pageX, locator.pageY);
+  return client ? volumeReturnPoint(volumeTurnAbout(vp), client.x, client.y) : null;
 }
 
 // Columns and rows each from 1 to MAX_SIDE. A cell the layout hides keeps
@@ -24382,6 +24545,7 @@ function volumeLayout(vp) {
     }
     if (wrap.style.transformOrigin !== "center center") wrap.style.transformOrigin = "center center";
   }
+  vp.correlationPaint?.();
   const dpr = window.devicePixelRatio || 1;
   // D3: the sent extent is the CSS box and the ratio separately, and the
   // comparison keeps those units, never the device extent twice squared.
@@ -25095,6 +25259,7 @@ function volumePlaneReply(vp, generation, drawn, reply) {
   if (drawn.mode === "acquired") syncVolumeBar(vp);
   if (vp.cell === activeCell) syncPromptControls();
   vp.mixedStaging?.resolve(true);
+  vp.correlationPaint?.();
   if ((betweenWasDrawn || acquired) && vp.cell === activeCell) {
     if (vp.mprRemote?.shown) syncRemoteMprScrubber(vp);
     else commitLabels(vp);
@@ -25435,6 +25600,7 @@ function volumeTrap() {
   promptPreview.hidden = true;
   const worker = volumeWorker;
   volumeWorker = null;
+  worker?.__ocelliCorrelationAbort?.abort();
   if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
   volumeClearRemoteCohorts();
   if (acquiredSegJob?.mpr) {
@@ -25521,6 +25687,7 @@ function volumeTrap() {
     if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
     vp.dom.fault.hidden = false;
     vp.dom.fault.textContent = "The volume worker hit a trap, so this cell's plane stopped. Use the cell again to restart the volume route.";
+    vp.correlationPaint?.();
     if (vp.mprRemote && !vp.remoteDisplayed && vp.cell === activeCell) syncControls();
   }
   volumeSentence("The volume worker hit a trap, so the volume route restarts on the next use.");
@@ -25598,6 +25765,7 @@ function volumeDispose() {
   }
   const worker = volumeWorker;
   volumeWorker = null;
+  worker?.__ocelliCorrelationAbort?.abort();
   if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
   volumeClearRemoteCohorts();
   if (acquiredSegJob?.mpr) {

@@ -25,6 +25,8 @@ mod synthetic;
 mod value;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod correlation;
+#[cfg(not(target_arch = "wasm32"))]
 mod held;
 #[cfg(not(target_arch = "wasm32"))]
 mod seg_edit;

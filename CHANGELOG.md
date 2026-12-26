@@ -8,6 +8,11 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Correlate point annotations between a whole slide and a local volume
+  in Compare. Load a matching registration JSON file to project points
+  in either direction, or mark a corresponding point in each view to
+  save a manual pair.
+
 - Compare opens a DICOMweb whole slide alongside a local volume. The
   grid supports moving the slide and opening additional volume views,
   with independent controls for each viewport.

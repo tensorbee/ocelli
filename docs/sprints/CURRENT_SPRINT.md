@@ -7,7 +7,7 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-148 | E35.6 | Cross-modality annotation correlation | Rust | 12w | pending |
+| F-148 | E35.6 | Cross-modality annotation correlation | Rust | 12w | done |
 
 ## What this sprint is
 

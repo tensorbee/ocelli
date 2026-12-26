@@ -606,6 +606,14 @@
       "leaves": [
         "mixed-slide-volume"
       ]
+    },
+    {
+      "fid": "F-148",
+      "sprint": "S81",
+      "kind": "workflow",
+      "leaves": [
+        "cross-modality-point"
+      ]
     }
   ]
 }

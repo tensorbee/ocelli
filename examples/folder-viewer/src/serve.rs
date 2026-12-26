@@ -717,6 +717,20 @@ fn route(
             retire_request_body(charge, request.body);
             (reply, None)
         }
+        ("POST", "/annotation-correlation") => {
+            let reply = crate::correlation::reply(viewer, &request.body).map_or_else(
+                || {
+                    text_reply(
+                        400,
+                        Some("invalid-correlation"),
+                        "The point correspondence was refused.",
+                    )
+                },
+                |reply| dicweb_json_reply(&reply),
+            );
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
         ("POST", "/viewport-scene") => {
             let reply = viewport_scene_reply(viewer, &request.body);
             retire_request_body(charge, request.body);
@@ -1184,6 +1198,9 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     }
     if request.path == "/mark-documents.mjs" {
         return library_reply(&library_root(), &request.path, test_arming());
+    }
+    if request.path == "/annotation-correlation.js" {
+        return worker_script_reply(include_str!("annotation-correlation.js"));
     }
     if request.path == "/slide-view.js" {
         return worker_script_reply(include_str!("slide-view.js"));
@@ -5321,6 +5338,15 @@ fn read_request_charged(
             if parsed.path.starts_with("/slide/") && value > slide_body_cap(&parsed.path) =>
         {
             return Err(ReadStop::Reply(slide_refusal(crate::slide::Error::Budget)));
+        }
+        Some(value)
+            if parsed.path == "/annotation-correlation" && value > crate::correlation::BODY_CAP =>
+        {
+            return Err(ReadStop::Reply(text_reply(
+                413,
+                Some("correlation-budget"),
+                "The correspondence request is too large.",
+            )));
         }
         Some(value) if parsed.path == "/viewport-scene" && value > SCENE_BODY_CAP => {
             return Err(ReadStop::Reply(text_reply(

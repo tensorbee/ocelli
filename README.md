@@ -154,6 +154,11 @@ then choose **Compare slide and volume** in Compare. The two views open side by 
 **Layout** to expand the grid, select a cell, and move the slide or open
 another volume view there. Navigate follows the selected cell's tools.
 
+In mixed Compare, open **Point correlation** in Annotations. Load a
+matching registration JSON file to calculate corresponding points, or
+select one point in each view to save a manual pair. **Show counterpart**
+takes the selected point to its location on the other view.
+
 To read two studies side by side, enter an exact **Patient ID** and an
 optional **Study date or range** in the DICOMweb panel. Choose **Current**
 or **Prior**, select an instance and display it in that reading cell.
