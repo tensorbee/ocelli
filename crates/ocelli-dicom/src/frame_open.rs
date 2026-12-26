@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use dicom_core::value::InMemFragment;
-use dicom_core::{DicomValue, Tag};
+use dicom_core::{DicomValue, Tag, VR};
 use dicom_object::{
     StandardDataDictionary,
     mem::{InMemDicomObject, InMemElement},
@@ -455,13 +455,62 @@ pub fn palette_color_lut(
     if photometric_of(metadata, SyntaxRoute::Frame)? != PhotometricInterpretation::PaletteColor {
         return Ok(None);
     }
+    reject_segmented_palette(metadata)?;
+    read_palette(metadata, pixel_representation(metadata)?, false).map(Some)
+}
+
+pub(crate) fn optical_path_palette(
+    metadata: &MetadataSet,
+) -> Result<PaletteColorLut, FrameOpenError> {
+    // PS3.3 C.8.12.4 admits only unsigned samples. The optical path item
+    // owns the palette descriptors and data, while the pixel module owns
+    // representation. InlineBinary is decoded with a per-table bound.
+    reject_segmented_palette(metadata)?;
+    let mut resolved = MetadataSet::new();
+    for tag in PALETTE_DESCRIPTORS.into_iter().chain(PALETTE_DATA) {
+        let Some(element) = metadata.get(tag) else {
+            continue;
+        };
+        let vr = if PALETTE_DESCRIPTORS.contains(&tag) {
+            VR::US
+        } else {
+            VR::OW
+        };
+        if element.vr() != vr {
+            return Err(attribute(tag));
+        }
+        let value = match element.value() {
+            MetadataValue::InlineBinary(binary) if PALETTE_DATA.contains(&tag) => {
+                let bytes = binary
+                    .decode_bounded(2 * 65_536)
+                    .ok_or_else(|| attribute(tag))?;
+                MetadataElement::from_primitive(
+                    element.vr(),
+                    &crate::PrimitiveValue::U8(bytes.into()),
+                )
+            }
+            _ => element.clone(),
+        };
+        resolved.insert(tag, value).map_err(|_| attribute(tag))?;
+    }
+    read_palette(&resolved, false, true)
+}
+
+fn reject_segmented_palette(metadata: &MetadataSet) -> Result<(), FrameOpenError> {
     if SEGMENTED_PALETTE_DATA
         .iter()
         .any(|tag| metadata.get(*tag).is_some())
     {
         return Err(FrameOpenError::SegmentedPalette);
     }
-    let signed = pixel_representation(metadata)?;
+    Ok(())
+}
+
+fn read_palette(
+    metadata: &MetadataSet,
+    signed: bool,
+    strict_depth: bool,
+) -> Result<PaletteColorLut, FrameOpenError> {
     let (red, red_bits) =
         palette_channel(metadata, PALETTE_DESCRIPTORS[0], PALETTE_DATA[0], signed)?;
     let (green, green_bits) =
@@ -480,9 +529,15 @@ pub fn palette_color_lut(
     } else {
         PALETTE_DESCRIPTORS[2]
     };
-    PaletteColorLut::with_entry_bits(red, green, blue, [red_bits, green_bits, blue_bits])
-        .map(Some)
-        .map_err(|_| attribute(culprit))
+    if strict_depth {
+        if !matches!(red_bits, 8 | 16) || red_bits != green_bits || red_bits != blue_bits {
+            return Err(FrameOpenError::PaletteDepth);
+        }
+        PaletteColorLut::with_strict_entry_bits(red, green, blue, [red_bits; 3])
+    } else {
+        PaletteColorLut::with_entry_bits(red, green, blue, [red_bits, green_bits, blue_bits])
+    }
+    .map_err(|_| attribute(culprit))
 }
 
 /// Whether ICC Profile `(0028,2000)` is present at the top level.

@@ -42,6 +42,14 @@ export function verifySlide(witness) {
     notice: "Some visible ICC profiles could not be applied.", foreignRequests: 0,
     displayProfile: [20, 180, 40], displayNotice: "Some visible ICC profiles could not be applied.",
   });
+  assert.deepEqual(witness.blend, {
+    coarse: [190, 192, 225], fine: [190, 192, 225], revisited: [190, 192, 225],
+    adjusted: [189, 170, 207], refused: [190, 143, 137],
+    archiveShown: true, gainRequests: 0, fitRequests: 0, aborted: true,
+    rollback: true, cameraRollback: true, disabledRequests: 0, strictWide: [0, 3, 6],
+    partialNotice: "Some visible channel tiles or archive colours are unavailable.",
+    refusalNotice: "Some visible channel tiles or archive colours are unavailable.",
+  });
   assert.match(witness.servedSlideSha256, sha);
 }
 

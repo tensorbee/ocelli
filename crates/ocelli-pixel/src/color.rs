@@ -167,6 +167,34 @@ impl PaletteColorLut {
         blue: LutDescriptor,
         bits: [u16; 3],
     ) -> Result<Self, PixelError> {
+        Self::build(red, green, blue, bits, true)
+    }
+
+    /// Construct a palette with the entry depths exactly as declared.
+    ///
+    /// Optical-path palettes interpret all three RGB tables in their declared
+    /// sample range. The stack compatibility rule for legacy 8-bit-looking
+    /// values does not apply to this carrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same descriptor or range errors as `with_entry_bits`.
+    pub fn with_strict_entry_bits(
+        red: LutDescriptor,
+        green: LutDescriptor,
+        blue: LutDescriptor,
+        bits: [u16; 3],
+    ) -> Result<Self, PixelError> {
+        Self::build(red, green, blue, bits, false)
+    }
+
+    fn build(
+        red: LutDescriptor,
+        green: LutDescriptor,
+        blue: LutDescriptor,
+        bits: [u16; 3],
+        allow_legacy_depth: bool,
+    ) -> Result<Self, PixelError> {
         let [red_bits, green_bits, blue_bits] = bits;
         let declared = [
             channel_scale(&red, red_bits)?,
@@ -181,7 +209,8 @@ impl PaletteColorLut {
         // bright beside its shifted neighbours, which is a quietly wrong colour.
         let wide = [(&red, red_bits), (&green, green_bits), (&blue, blue_bits)];
         let any_wide = wide.iter().any(|(_, bits)| *bits > 8);
-        let read_as_8_bit = any_wide
+        let read_as_8_bit = allow_legacy_depth
+            && any_wide
             && wide
                 .iter()
                 .filter(|(_, bits)| *bits > 8)
@@ -214,6 +243,22 @@ impl PaletteColorLut {
             g: green.apply(self.green.values().get(index).copied().unwrap_or(0.0)),
             b: blue.apply(self.blue.values().get(index).copied().unwrap_or(0.0)),
         }
+    }
+
+    fn device_codes(&self, stored: Stored) -> Rgb {
+        let index = self.red.lookup_index(stored.0);
+        Rgb {
+            r: self.red.values().get(index).copied().unwrap_or(0.0),
+            g: self.green.values().get(index).copied().unwrap_or(0.0),
+            b: self.blue.values().get(index).copied().unwrap_or(0.0),
+        }
+    }
+
+    /// Convert one stored sample through the palette and its input profile.
+    /// Compositors receive linear light, before display clipping or encoding.
+    #[must_use]
+    pub fn profiled_linear(&self, stored: Stored, icc: &IccTransform) -> [f32; 3] {
+        icc.linear_values(self.device_codes(stored), palette_icc_depths(self))
     }
 
     /// Number of entries, already resolved so a declared `0` is 65,536.
@@ -1368,17 +1413,11 @@ impl ColorTransform {
                     // normalised by, so the display scale is the profile's
                     // replacement and not a step before it.
                     Some(icc) => {
-                        let entry = palette.red.lookup_index(stored.0);
-                        let device = Rgb {
-                            r: palette.red.values().get(entry).copied().unwrap_or(0.0),
-                            g: palette.green.values().get(entry).copied().unwrap_or(0.0),
-                            b: palette.blue.values().get(entry).copied().unwrap_or(0.0),
-                        };
                         // The depths `with_icc` computed once for this
                         // frame, F-279. The field is guaranteed coherent
                         // here, because a palette's `with_icc` derives it
                         // from this same palette.
-                        icc.apply(device, self.icc_depths)
+                        icc.apply(palette.device_codes(stored), self.icc_depths)
                     }
                     None => palette.lookup(stored),
                 }

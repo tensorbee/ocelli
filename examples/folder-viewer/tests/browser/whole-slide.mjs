@@ -40,6 +40,50 @@ const path = {
   }),
 };
 
+const FLUORESCENCE = {
+  fineA: "2.25.1451", fineB: "2.25.1452", finePalette: "2.25.1453",
+  coarseA: "2.25.1454", coarseB: "2.25.1455", coarsePalette: "2.25.1456",
+};
+const PALETTE_PROFILE = PREFIX + "/bulk/channel-profile";
+
+function fluorescentPath(name, wavelength) {
+  return { ...path, "00480106": value("SH", name), "00220055": value("FL", wavelength) };
+}
+
+function palettePath(gamma, remote, dark) {
+  const item = fluorescentPath("archived", 530);
+  const palette = {};
+  for (const [channel, intensity] of [0, 64, 128].entries()) {
+    palette["0028110" + (channel + 1)] = value("US", 2, 0, 16);
+    palette["0028120" + (channel + 1)] = {
+      vr: "OW", InlineBinary: Buffer.from([0, 0, intensity, dark ? 0 : intensity]).toString("base64"),
+    };
+  }
+  item["00480120"] = value("SQ", palette);
+  item["00282000"] = remote ? { vr: "OB", BulkDataURI: PALETTE_PROFILE }
+    : { vr: "OB", InlineBinary: gamma.toString("base64") };
+  return item;
+}
+
+function fluorescentMetadata(uid, scale, opticalPath, positions, bits) {
+  const spacing = .01 * scale;
+  const data = metadata(uid, 1400 / scale, 800 / scale, spacing, positions.map((x) => [x, 0]));
+  data["00280002"] = value("US", 1);
+  data["00280004"] = value("CS", "MONOCHROME2");
+  delete data["00280006"];
+  data["00280100"] = value("US", bits);
+  data["00280101"] = value("US", bits);
+  data["00280102"] = value("US", bits - 1);
+  data["00480105"] = value("SQ", opticalPath);
+  data["52009230"] = value("SQ", ...positions.map((x) => {
+    const group = frame(x, 0);
+    group["00480207"] = value("SQ", { "00480106": opticalPath["00480106"] });
+    group["0048021A"].Value[0]["0040072A"] = value("DS", x * spacing);
+    return group;
+  }));
+  return data;
+}
+
 function frame(x, y) {
   return {
     "00480207": value("SQ", path),
@@ -82,6 +126,7 @@ async function archive() {
   let refuse = false;
   let changePath = null;
   let profileMode = null;
+  let blendMode = null;
   const lookup = await readFile(new URL("../fixtures/icc_lut.icc", import.meta.url));
   const displayProfile = await readFile(new URL("../fixtures/icc_gamma1.icc", import.meta.url));
   // The DICOM Optical Path Module uses an input profile. This synthetic
@@ -108,6 +153,13 @@ async function archive() {
       return json([FINE, COARSE].map((uid) => ({ "00080018": value("UI", uid), "0020000D": value("UI", STUDY), "0020000E": value("UI", SERIES) })));
     }
     requests.push(resource);
+    if (resource === PALETTE_PROFILE && blendMode) {
+      const body = blendMode === "refused" ? displayProfile : gamma;
+      const send = () => reply.writeHead(200, { "Content-Type": "application/octet-stream" }).end(body);
+      if (blendMode === "delayed") delayed.push(send);
+      else send();
+      return;
+    }
     if (resource === PROFILE) {
       const sendProfile = () => {
         reply.writeHead(200, {
@@ -119,6 +171,19 @@ async function archive() {
       return;
     }
     if (resource === PREFIX + "/metadata") {
+      if (blendMode) {
+        const { fineA, fineB, finePalette, coarseA, coarseB, coarsePalette } = FLUORESCENCE;
+        const a = fluorescentPath("sample-a", 470);
+        const b = fluorescentPath("sample-b", 620);
+        return json([
+          fluorescentMetadata(fineA, 1, a, [400, 800], 8),
+          fluorescentMetadata(fineB, 1, b, [800, 400], 16),
+          fluorescentMetadata(finePalette, 1, palettePath(gamma, false), [400], 8),
+          fluorescentMetadata(coarseA, 2, a, [0, 400], 8),
+          fluorescentMetadata(coarseB, 2, b, [0], 16),
+          fluorescentMetadata(coarsePalette, 2, palettePath(gamma, true, blendMode === "dark"), [0], 8),
+        ]);
+      }
       const coarse = metadata(COARSE, 700, 400, 0.02);
       const fine = metadata(FINE, 1400, 800, 0.01, [[1200, 0], [400, 0], [400, 400]]);
       if (changePath) coarse["00480105"] = value("SQ", changePath);
@@ -135,7 +200,14 @@ async function archive() {
       return json([fine, coarse, metadata(OVERLAP, 1400, 800, 0.01, [[1250, 0]])]);
     }
     const match = /\/instances\/([0-9.]+)\/frames\/([1-9][0-9]*)$/.exec(resource);
-    const rgb = match && colors[match[1]]?.[Number(match[2]) - 1];
+    const rgb = match && (blendMode ? {
+      [FLUORESCENCE.fineA]: [[128], [220]],
+      [FLUORESCENCE.fineB]: [[0, 128], [0, 64]],
+      [FLUORESCENCE.finePalette]: [[1]],
+      [FLUORESCENCE.coarseA]: [[128], [220]],
+      [FLUORESCENCE.coarseB]: [[0, 64]],
+      [FLUORESCENCE.coarsePalette]: [[1]],
+    }[match[1]] : colors[match[1]])?.[Number(match[2]) - 1];
     if (!rgb || request.method !== "GET" || !request.headers.accept?.includes(SYNTAX)) {
       reply.writeHead(406).end();
       return;
@@ -143,7 +215,7 @@ async function archive() {
     const [uid, frameNumber] = match.slice(1);
     const invalid = refuse && uid === FINE && frameNumber === "2";
     function send() {
-      const data = Buffer.alloc(SIZE * SIZE * 3, Buffer.from(rgb));
+      const data = Buffer.alloc(SIZE * SIZE * rgb.length, Buffer.from(rgb));
       const location = invalid ? resource.replace(FINE, COARSE)
         : frameNumber === "1" ? frameNumber : resource;
       reply.setHeader("Content-Type", `multipart/related; type="application/octet-stream"; boundary="Slide_144"; transfer-syntax=${SYNTAX}`);
@@ -164,6 +236,7 @@ async function archive() {
     refuse(value) { refuse = value; },
     changeOptics(declaration) { changePath = declaration; },
     colour(mode) { changePath = null; profileMode = mode; },
+    blend(mode) { profileMode = null; blendMode = mode; },
     release() { for (const send of delayed.splice(0)) send(); },
     close() { server.closeAllConnections(); server.close(); },
   };
@@ -419,12 +492,130 @@ export async function verifyWholeSlide() {
     await close.click();
     assert.equal(await inspect.isVisible(), false);
     witness.colour = colour;
+    // PS3.3 C.8.12.4, C.8.12.5 and C.8.12.6. The two raw inputs at
+    // the test point are 128/255 and 16384/65535 with distinct tints.
+    // The archived palette and gamma-1 ICC add linear (0, 64, 128)/255.
+    upstream.blend("valid");
+    await open.click();
+    await settled(2);
+    const channelButton = page.locator("#slide-channels");
+    const blend = {};
+    async function showChannels() {
+      await page.locator("#ribbon-tab-image").click();
+      await channelButton.click();
+      await page.locator("#slide-channel-settings").waitFor();
+      await page.evaluate(() => {
+        for (const [name, colour] of [["sample-a", "#ff4000"], ["sample-b", "#40ffff"]]) {
+          const input = document.querySelector('[aria-label="' + name + ' colour"]');
+          input.value = colour;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+    }
+    async function blendPixel(expected) {
+      await waitFor(async () => JSON.stringify(await sample(canvas, sx, sy)) === JSON.stringify(expected));
+      return sample(canvas, sx, sy);
+    }
+
+    await showChannels();
+    blend.coarse = await blendPixel([190, 192, 225]);
+    await waitFor(async () => (await panel.locator("output").textContent()).includes("unavailable"));
+    blend.partialNotice = await panel.locator("output").textContent();
+    blend.archiveShown = await page.locator("#slide-channel-list").getByText("Archive palette").isVisible();
+    assert.equal(blend.archiveShown, true);
+    assert.equal(await page.getByLabel("archived colour", { exact: true }).count(), 0);
+    const requestsBeforeGain = upstream.requests.length;
+    const gain = page.getByLabel("sample-b brightness", { exact: true });
+    await gain.fill("0.5");
+    blend.adjusted = await blendPixel([189, 170, 207]);
+    await gain.fill("1");
+    await blendPixel(blend.coarse);
+    blend.gainRequests = upstream.requests.length - requestsBeforeGain;
+    assert.equal(blend.gainRequests, 0);
+
+    const channelB = page.getByRole("checkbox", { name: "sample-b", exact: true });
+    await page.route("**/slide/blend-plan/*", route => route.fulfill({ status: 413, body: "" }), { times: 1 });
+    await channelB.uncheck();
+    await waitFor(async () => (await panel.locator("output").textContent()).includes("could not be applied"));
+    blend.rollback = await channelB.isChecked() && JSON.stringify(await sample(canvas, sx, sy)) === JSON.stringify(blend.coarse);
+    assert.equal(blend.rollback, true);
+    await channelB.uncheck();
+    await blendPixel([188, 143, 188]);
+    const beforeZoom = upstream.requests.length;
+    await page.locator("#ribbon-tab-navigate").click();
+    await page.mouse.move(box.x + sx, box.y + sy);
+    let refusedCamera;
+    await page.route("**/slide/blend-plan/*", route => {
+      refusedCamera = route.request().postDataJSON().camera;
+      return route.fulfill({ status: 413, body: "" });
+    }, { times: 1 });
+    await page.mouse.wheel(0, -350);
+    await waitFor(async () => (await panel.locator("output").textContent()).includes("could not be applied"));
+    assert.equal(await panel.getAttribute("data-level"), "1");
+    const retriedCamera = page.waitForRequest((request) => new URL(request.url()).pathname.startsWith("/slide/blend-plan/"));
+    await page.mouse.wheel(0, -350);
+    const solved = await retriedCamera;
+    blend.cameraRollback = JSON.stringify(solved.postDataJSON().camera) === JSON.stringify(refusedCamera);
+    assert.equal(blend.cameraRollback, true);
+    await waitFor(async () => await panel.getAttribute("data-level") === "0");
+    await blendPixel([188, 143, 188]);
+    blend.disabledRequests = upstream.requests.slice(beforeZoom).filter((path) =>
+      path.startsWith(tile(FLUORESCENCE.fineB, ""))).length;
+    assert.equal(blend.disabledRequests, 0);
+    await channelB.check();
+    blend.fine = await blendPixel([190, 192, 225]);
+    assert.ok(upstream.requests.includes(tile(FLUORESCENCE.fineB, 2)));
+    const beforeFit = upstream.requests.length;
+    await viewerAction(page.locator("#fit"), "click");
+    await waitFor(async () => await panel.getAttribute("data-level") === "1");
+    blend.revisited = await blendPixel(blend.coarse);
+    blend.fitRequests = upstream.requests.length - beforeFit;
+    assert.equal(blend.fitRequests, 0);
+    await close.click();
+
+    // A valid 16-bit table whose entries are all below 256 must stay
+    // dark. The legacy stack depth fallback would draw [0,137,188].
+    upstream.blend("dark");
+    await open.click();
+    await settled(2);
+    await showChannels();
+    await page.getByRole("checkbox", { name: "sample-a", exact: true }).uncheck();
+    await channelB.uncheck();
+    blend.strictWide = await blendPixel([0, 3, 6]);
+    await close.click();
+
+    upstream.blend("delayed");
+    await open.click();
+    await settled(2);
+    await showChannels();
+    await waitFor(() => upstream.delayed.length > 0);
+    const blendAborted = page.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).pathname === PALETTE_PROFILE,
+    });
+    await close.click();
+
+    upstream.blend("refused");
+    await open.click();
+    await settled(2);
+    await showChannels();
+    blend.refused = await blendPixel([190, 143, 137]);
+    upstream.release();
+    const oldBlend = await blendAborted;
+    blend.aborted = /ERR_ABORTED/.test(oldBlend.failure().errorText);
+    assert.equal(blend.aborted, true);
+    await blendPixel(blend.refused);
+    await waitFor(async () => (await panel.locator("output").textContent()).includes("unavailable"));
+    blend.refusalNotice = await panel.locator("output").textContent();
+    await close.click();
+    assert.equal(await channelButton.isVisible(), false);
+    assert.deepEqual(errors, []);
+    witness.blend = blend;
     if (product) {
       assert.deepEqual(await observeSlideProduct(viewer.url, assets), product);
       witness.servedSlideSha256 = product.servedSlideSha256;
       await printSlide({ runId, binary, product, action, witness });
     }
-    process.stdout.write("F-144 Chromium: visible frame addresses, sparse and edge clipping, cache and stale responses passed\nF-145 Chromium: optical-path ICC, cached colour, and refused profile isolation passed\n");
+    process.stdout.write("F-144 Chromium: visible frame addresses, sparse and edge clipping, cache and stale responses passed\nF-145 Chromium: optical-path ICC, cached colour, and refused profile isolation passed\nF-146 Chromium: unsigned channel blend, authored palette, cache and refusal passed\n");
   } finally {
     upstream.release();
     if (browser) await browser.close();

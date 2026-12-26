@@ -11308,3 +11308,49 @@ presents them on an sRGB Canvas 2D surface.
 
 **User-facing documentation.** README, Use, More and the changelog
 describe supported slide ICC handling and the Inspect disposition.
+
+## F-146, Additive multi-channel blending for immunofluorescence
+
+**What shipped.** Slide channels in Image opens the fluorescence controls
+in View. The native Folder viewer combines up to eight selected optical
+paths using per-channel brightness. Users can assign display colours to
+untagged paths. Supported authored palettes use the path's ICC profile.
+The viewer discloses unavailable channel data and authored colour.
+
+**HLD sections implemented.** Section 35, optical-path additive
+composition through the current whole-slide entry point.
+
+**Deviations.** None new. The admitted inputs are native unsigned 8-bit
+and 16-bit MONOCHROME2, one physical focal plane, and a compatible tile
+grid per resolution. Inline unsegmented palettes can use a supported
+inline or same-origin bulk ICC profile.
+
+**Crates / packages modified.** `ocelli-dicom`, `ocelli-pixel` and
+the Folder viewer.
+
+**Tests added.** Native tests pin linear addition, acquisition, physical
+position, focal consistency, level and grid selection, and cached-frame
+admission. Chromium exercises the actual channel controls, both sample
+depths, authored colour, viewport changes, reuse, rollback and stale
+profile cancellation.
+
+**Fixture provenance.** Synthetic DICOM JSON, sparse and dense frame
+addresses, and unsigned sample bytes follow PS3.3 C.8.12.4 through
+C.8.12.6. Authored palette tables follow PS3.3 C.7.6.3.1.5.
+Expected overlap values were calculated independently in linear sRGB.
+
+**Verification.** The native and Chromium results include independent
+stored samples with additive and strict declared-depth output values.
+Replacing addition with a channel maximum changed the fixture pixel
+from (190, 143, 137) to (188, 137, 137) and failed the assertion.
+Restoring addition passed. The standing Chromium receipt includes
+an unrequested disabled channel, cached brightness and Fit changes,
+refused settings and camera rollback, and the abandoned profile.
+
+**Tier coverage.** The Folder viewer uses Rust composition and its
+existing Canvas 2D slide presentation for all tiers.
+
+**LLD updated.** DICOM ingest, DICOMweb and pixel pipeline.
+
+**User-facing documentation.** README, Use, More and the changelog
+describe the channel controls, supported input and unavailable states.

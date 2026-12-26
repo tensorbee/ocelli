@@ -1,6 +1,6 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202, F-257, F-299, F-319, F-144, F-145, F-146
 **Last updated:** 2026-12-26
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
@@ -367,6 +367,17 @@ part to the native profile route. A redirection, credentials or a
 fragment is refused. Native commits the disposition once per admitted
 source and SOP before its visible RGB tiles are eligible for caching.
 Closing a source invalidates late profile and frame replies.
+
+A channel composition first sends the camera and selected channels to
+`/slide/blend-plan/`. The native plan owns the ordered input frames in
+each tile group. Its source nonce and increasing revision scope
+`/slide/blend-input/` and `/slide/blend/`. Input cache misses trigger
+the same bounded WADO frame request as the ordinary route. The
+composition reply carries a missing-channel count and the assembled
+sRGB tile. A newer generation cannot use an old group's identity.
+`/slide/blend-profile/` settles a supported palette profile for its
+specific optical path and SOP, using the same same-origin bulk rules
+as the ordinary RGB path.
 
 ## Targets
 

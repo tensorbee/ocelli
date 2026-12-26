@@ -13,6 +13,8 @@ use ocelli_dicom::{
 use ocelli_pixel::{IccProfile, IccTransform, MAX_LOOKUP_PROFILE_BYTES};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod blend;
+
 pub(crate) const METADATA_MAX: usize = 16 * 1024 * 1024;
 pub(crate) const RESPONSE_MAX: usize = 4 * 1024 * 1024;
 const SESSION_MAX: usize = 4;
@@ -56,6 +58,8 @@ pub(crate) struct Session {
     pyramid: SlidePyramid,
     geometry: Vec<([f64; 2], Option<f64>)>,
     path: String,
+    channels_limited: bool,
+    blend: Option<blend::Inventory>,
     profiles: BTreeMap<String, Colour>,
     profile_bytes: usize,
     touched: Instant,
@@ -78,12 +82,13 @@ pub(crate) struct Plan<'a> {
     profiles: Vec<ProfilePlan<'a>>,
 }
 
+#[derive(Clone)]
 enum Colour {
     Grey,
     Missing,
     Pending(String),
     Refused,
-    Applied(Box<IccTransform>),
+    Applied(Arc<IccTransform>),
 }
 
 impl Colour {
@@ -159,7 +164,7 @@ impl Sessions {
         nonce: &str,
         ticket: &Arc<()>,
         completed: Result<Session, Error>,
-    ) -> Result<[u32; 2], Error> {
+    ) -> Result<serde_json::Value, Error> {
         self.prune();
         let reservation = self.pending.get(nonce).ok_or(Error::NotFound)?;
         if !Arc::ptr_eq(ticket, &reservation.ticket) {
@@ -167,9 +172,13 @@ impl Sessions {
         }
         self.pending.remove(nonce);
         let source = completed?;
-        let size = source.size()?;
+        let opened = serde_json::json!({
+            "size": source.size()?,
+            "channels": source.blend.as_ref().map_or(&[][..], blend::Inventory::channels),
+            "channelsLimited": source.channels_limited,
+        });
         self.live.insert(nonce.to_owned(), source);
-        Ok(size)
+        Ok(opened)
     }
 
     pub(crate) fn get(&mut self, nonce: &str) -> Result<&mut Session, Error> {
@@ -203,62 +212,104 @@ impl Session {
             return Err(Error::Scope);
         }
         let finest = pyramid.levels.first().ok_or(Error::Invalid)?;
-        let instance = finest.instances.first().ok_or(Error::Invalid)?;
+        let (anchor_level, instance) = pyramid
+            .levels
+            .iter()
+            .find_map(|level| {
+                level
+                    .instances
+                    .iter()
+                    .find(|candidate| supported(candidate))
+                    .map(|candidate| (level, candidate))
+            })
+            .ok_or(Error::Invalid)?;
         let tile = instance.tile(1).ok_or(Error::Invalid)?;
         let path = tile.optical_path.to_owned();
         let samples = instance.native_samples().ok_or(Error::Invalid)?;
+        let target_focus = instance.focus_um(tile, anchor_level.origin[2]);
+        let computed = matches!(tile.focal_plane, ocelli_dicom::SlideFocalPlane::Ordinal(_));
+        let eligible: std::collections::BTreeSet<_> = pyramid
+            .levels
+            .iter()
+            .flat_map(|level| &level.instances)
+            .filter(|candidate| {
+                candidate.native_samples().is_some_and(|other| {
+                    other == samples || (blend::mono(other) && blend::mono(samples))
+                }) && candidate
+                    .tile_size()
+                    .into_iter()
+                    .all(|axis| axis <= TILE_MAX)
+                    && candidate.same_optical_path(instance, &path)
+            })
+            .map(|candidate| candidate.instance_uid().to_owned())
+            .collect();
         let geometry = pyramid
             .levels
             .iter()
             .map(|level| {
                 let offset = level_offset(finest, level)?;
-                Ok((
-                    offset,
-                    level.matching_focus(instance, tile, finest.origin[2]),
-                ))
+                let focus = level
+                    .instances
+                    .iter()
+                    .filter(|candidate| eligible.contains(candidate.instance_uid()))
+                    .filter_map(|candidate| {
+                        candidate.matching_focus(&path, target_focus, level.origin[2], computed)
+                    })
+                    .min_by(|a, b| {
+                        (a - target_focus)
+                            .abs()
+                            .total_cmp(&(b - target_focus).abs())
+                            .then_with(|| a.total_cmp(b))
+                    });
+                Ok((offset, focus))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        for instance in pyramid.levels.iter().flat_map(|level| &level.instances) {
-            if instance.native_samples() != Some(samples)
-                || instance.tile_size().into_iter().any(|axis| axis > TILE_MAX)
-            {
-                return Err(Error::Invalid);
-            }
-        }
-        let eligible: std::collections::BTreeSet<_> = pyramid
-            .levels
-            .iter()
-            .flat_map(|level| &level.instances)
-            .filter(|candidate| candidate.same_optical_path(instance, &path))
-            .map(|candidate| candidate.instance_uid().to_owned())
-            .collect();
         let metadata_url = format!(
             "{}/studies/{study}/series/{series}/metadata",
             studies.trim_end_matches('/')
         );
         let mut profiles = BTreeMap::new();
         let mut profile_bytes = 0;
-        for candidate in pyramid
-            .levels
-            .iter_mut()
-            .flat_map(|level| &mut level.instances)
-        {
-            let attribute = candidate.take_optical_profile(&path);
-            let sop = candidate.instance_uid();
-            if eligible.contains(sop) {
-                let colour = declare_colour(
-                    attribute.as_ref(),
-                    candidate.native_samples(),
-                    &metadata_url,
-                    &mut profile_bytes,
-                );
-                profiles.insert(sop.to_owned(), colour);
+        let mut blend = blend::Inventory::discover(&pyramid);
+        let channels_limited = blend.as_ref().map_or_else(
+            || blend::multiple_mono_paths(&pyramid),
+            blend::Inventory::limited,
+        );
+        for (index, level) in pyramid.levels.iter_mut().enumerate() {
+            for candidate in &mut level.instances {
+                let (path_profiles, palettes) = candidate.take_optical_colour();
+                let sop = candidate.instance_uid();
+                if eligible.contains(sop) {
+                    let samples = candidate.native_samples();
+                    // Mono authored colour belongs to the optional composite.
+                    let attribute = path_profiles
+                        .get(&path)
+                        .filter(|_| samples == Some(SlideSamples::Rgb8));
+                    let colour =
+                        declare_colour(attribute, samples, &metadata_url, &mut profile_bytes);
+                    profiles.insert(sop.to_owned(), colour);
+                }
+                if let Some(blend) = &mut blend {
+                    blend.take_source(
+                        index,
+                        sop,
+                        path_profiles,
+                        palettes,
+                        &metadata_url,
+                        &mut profile_bytes,
+                    );
+                }
             }
+        }
+        if let Some(blend) = &mut blend {
+            blend.settle_declarations();
         }
         Ok(Self {
             pyramid,
             geometry,
             path,
+            channels_limited,
+            blend,
             profiles,
             profile_bytes,
             touched: Instant::now(),
@@ -275,19 +326,7 @@ impl Session {
     }
 
     pub(crate) fn plan(&self, camera: Camera) -> Result<Plan<'_>, Error> {
-        if !camera
-            .origin
-            .iter()
-            .all(|axis| axis.is_finite() && axis.abs() <= 1e12)
-            || !camera
-                .viewport
-                .iter()
-                .all(|axis| (1.0..=8192.0).contains(axis))
-            || !(1e-8..=256.0).contains(&camera.scale)
-            || !(0.125..=4.0).contains(&camera.density)
-        {
-            return Err(Error::Invalid);
-        }
+        check_camera(&camera)?;
         let pixel_scale = camera.scale * camera.density;
         let levels = &self.pyramid.levels;
         let chosen = levels
@@ -324,27 +363,13 @@ impl Session {
         focus: f64,
         camera: &Camera,
     ) -> Result<Plan<'a>, Error> {
-        let local = |origin: f64, offset: f64, length: f64, downsample: f64| {
-            let start = (origin - offset) / downsample;
-            let end = start + length / camera.scale / downsample;
-            [matrix_index(start.floor()), matrix_index(end.ceil())]
-        };
-        let [x, y] = camera.origin;
+        let [left, top, right, bottom] = window_bounds(level, offset, camera);
         let [offset_x, offset_y] = offset;
-        let [width, height] = camera.viewport;
         let [scale_x, scale_y] = level.downsample;
-        let [left, right] = local(x, offset_x, width, scale_x);
-        let [top, bottom] = local(y, offset_y, height, scale_y);
         let mut tiles = Vec::new();
         let mut profiles = Vec::new();
-        let reference = self
-            .pyramid
-            .levels
-            .first()
-            .and_then(|level| level.instances.first())
-            .ok_or(Error::Invalid)?;
         for instance in &level.instances {
-            if !instance.same_optical_path(reference, &self.path) {
+            if !self.profiles.contains_key(instance.instance_uid()) {
                 continue;
             }
             let frames = instance
@@ -402,14 +427,7 @@ impl Session {
         reply: Option<(&[u8], &str)>,
     ) -> Result<&'static str, Error> {
         let current = self.profiles.get_mut(sop).ok_or(Error::Scope)?;
-        let Colour::Pending(url) = current else {
-            return Ok(current.status());
-        };
-        let payload = reply
-            .and_then(|(bytes, media)| ocelli_dicom::native_slide_profile(bytes, media, url).ok());
-        *current = payload.map_or(Colour::Refused, |bytes| {
-            compile_colour(bytes, &mut self.profile_bytes)
-        });
+        settle_colour(current, reply, &mut self.profile_bytes);
         Ok(current.status())
     }
 
@@ -439,18 +457,7 @@ impl Session {
         if tile.optical_path != self.path || matches!(colour, Colour::Pending(_)) {
             return Err(Error::Scope);
         }
-        let [width, height] = instance.tile_size();
-        let pixels = usize::try_from(width * height).map_err(|_| Error::Budget)?;
-        let size = pixels * components(instance)?;
-        let identity = &self.pyramid.identity;
-        let location = format!(
-            "{}/studies/{}/series/{}/instances/{sop}/frames/{frame}",
-            studies.trim_end_matches('/'),
-            identity.study_uid,
-            identity.series_uid
-        );
-        let raw = ocelli_dicom::native_slide_frame(body, content_type, &location, size)
-            .map_err(|_| Error::Invalid)?;
+        let raw = frame_body(instance, frame, body, content_type, studies, &self.pyramid)?;
         let pixels = match colour {
             Colour::Applied(transform) => {
                 let mut converted = Vec::new();
@@ -464,14 +471,208 @@ impl Session {
             }
             _ => Arc::<[u8]>::from(raw),
         };
-        let result = self
-            .frames
-            .insert((sop.to_owned(), frame), Pixels(Arc::clone(&pixels)));
+        self.cache(sop, frame, Arc::clone(&pixels))?;
+        Ok(pixels)
+    }
+
+    fn cache(&mut self, sop: &str, frame: u32, pixels: Arc<[u8]>) -> Result<(), Error> {
+        let result = self.frames.insert((sop.to_owned(), frame), Pixels(pixels));
         if result.refused.is_some() {
             return Err(Error::Budget);
         }
-        Ok(pixels)
+        Ok(())
     }
+
+    pub(crate) fn blend_plan(&mut self, request: blend::PlanRequest) -> Result<Vec<u8>, Error> {
+        check_camera(&request.camera)?;
+        let blend = self.blend.as_mut().ok_or(Error::Scope)?;
+        let settings = blend.selection(request.revision, request.channels)?;
+        let pixel_scale = request.camera.scale * request.camera.density;
+        let levels = &self.pyramid.levels;
+        let admits = |index| blend.supports(index, &settings);
+        let start = levels
+            .iter()
+            .enumerate()
+            .rposition(|(index, level)| {
+                admits(index)
+                    && level
+                        .downsample
+                        .iter()
+                        .all(|step| step * pixel_scale <= 1.0)
+            })
+            .or_else(|| (0..levels.len()).find(|index| admits(*index)))
+            .ok_or(Error::Scope)?;
+        for (index, (level, &(offset, _))) in
+            levels.iter().zip(&self.geometry).enumerate().skip(start)
+        {
+            if !blend.supports(index, &settings) {
+                continue;
+            }
+            match blend.plan(
+                request.revision,
+                index,
+                level,
+                offset,
+                &request.camera,
+                &settings,
+            ) {
+                Ok(plan) => {
+                    let bytes = serde_json::to_vec(&plan).map_err(|_| Error::Invalid)?;
+                    blend.active = Some(plan);
+                    return Ok(bytes);
+                }
+                Err(Error::Budget) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Budget)
+    }
+
+    pub(crate) fn blend_profile(
+        &mut self,
+        sop: &str,
+        channel: usize,
+        reply: Option<(&[u8], &str)>,
+    ) -> Result<&'static str, Error> {
+        let paint = self
+            .blend
+            .as_mut()
+            .and_then(|blend| blend.paint_mut(sop, channel))
+            .ok_or(Error::Scope)?;
+        let blend::Paint::Palette { profile, .. } = paint else {
+            return Err(Error::Scope);
+        };
+        settle_colour(profile, reply, &mut self.profile_bytes);
+        Ok(profile.status())
+    }
+
+    pub(crate) fn blend_input(
+        &mut self,
+        revision: u64,
+        group: usize,
+        index: usize,
+        reply: Option<(&[u8], &str)>,
+        studies: &str,
+    ) -> Result<bool, Error> {
+        let blend = self.blend.as_ref().ok_or(Error::Scope)?;
+        let input = blend
+            .group(revision, group)
+            .and_then(|group| group.frames.get(index))
+            .ok_or(Error::Scope)?;
+        let paint = blend.paint(&input.sop, input.channel).ok_or(Error::Scope)?;
+        if !paint.usable() {
+            return Err(Error::Scope);
+        }
+        let key = (input.sop.clone(), input.frame);
+        let Some((body, content_type)) = reply else {
+            return Ok(self.frames.get(&key).is_some());
+        };
+        let instance = self
+            .pyramid
+            .levels
+            .iter()
+            .flat_map(|level| &level.instances)
+            .find(|instance| instance.instance_uid() == input.sop)
+            .ok_or(Error::Scope)?;
+        let raw = frame_body(
+            instance,
+            input.frame,
+            body,
+            content_type,
+            studies,
+            &self.pyramid,
+        )?;
+        if self.frames.get(&key).is_none() {
+            self.cache(&key.0, key.1, Arc::from(raw))?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn blend_work(&mut self, revision: u64, index: usize) -> Result<blend::Work, Error> {
+        let blend = self.blend.as_ref().ok_or(Error::Scope)?;
+        let group = blend.group(revision, index).ok_or(Error::Scope)?;
+        let [width, height] = group.nominal;
+        let count = usize::try_from(width * height).map_err(|_| Error::Budget)?;
+        let sources = group
+            .frames
+            .iter()
+            .filter_map(|input| {
+                let paint = blend
+                    .paint(&input.sop, input.channel)
+                    .filter(|paint| paint.usable())?;
+                let frame = self.frames.get(&(input.sop.clone(), input.frame))?;
+                Some((Arc::clone(&frame.0), input.clone(), paint.clone()))
+            })
+            .collect();
+        Ok(blend::Work {
+            count,
+            wanted: group.wanted,
+            sources,
+        })
+    }
+}
+
+fn settle_colour(current: &mut Colour, reply: Option<(&[u8], &str)>, resident: &mut usize) {
+    if let Colour::Pending(url) = current {
+        let payload = reply
+            .and_then(|(bytes, media)| ocelli_dicom::native_slide_profile(bytes, media, url).ok());
+        *current = payload.map_or(Colour::Refused, |bytes| compile_colour(bytes, resident));
+    }
+}
+
+fn check_camera(camera: &Camera) -> Result<(), Error> {
+    if !camera
+        .origin
+        .iter()
+        .all(|axis| axis.is_finite() && axis.abs() <= 1e12)
+        || !camera
+            .viewport
+            .iter()
+            .all(|axis| (1.0..=8192.0).contains(axis))
+        || !(1e-8..=256.0).contains(&camera.scale)
+        || !(0.125..=4.0).contains(&camera.density)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn window_bounds(level: &SlideLevel, offset: [f64; 2], camera: &Camera) -> [u32; 4] {
+    let local = |origin: f64, offset: f64, length: f64, downsample: f64| {
+        let start = (origin - offset) / downsample;
+        let end = start + length / camera.scale / downsample;
+        [matrix_index(start.floor()), matrix_index(end.ceil())]
+    };
+    let [x, y] = camera.origin;
+    let [offset_x, offset_y] = offset;
+    let [width, height] = camera.viewport;
+    let [scale_x, scale_y] = level.downsample;
+    let [left, right] = local(x, offset_x, width, scale_x);
+    let [top, bottom] = local(y, offset_y, height, scale_y);
+    [left, top, right, bottom]
+}
+
+fn frame_body<'a>(
+    instance: &SlideInstance,
+    frame: u32,
+    body: &'a [u8],
+    content_type: &str,
+    studies: &str,
+    pyramid: &SlidePyramid,
+) -> Result<&'a [u8], Error> {
+    let [width, height] = instance.tile_size();
+    let pixels = usize::try_from(width * height).map_err(|_| Error::Budget)?;
+    let size = pixels * components(instance)?;
+    let identity = &pyramid.identity;
+    let sop = instance.instance_uid();
+    let location = format!(
+        "{}/studies/{}/series/{}/instances/{sop}/frames/{frame}",
+        studies.trim_end_matches('/'),
+        identity.study_uid,
+        identity.series_uid,
+    );
+    ocelli_dicom::native_slide_frame(body, content_type, &location, size)
+        .map_err(|_| Error::Invalid)
 }
 
 fn declare_colour(
@@ -481,7 +682,7 @@ fn declare_colour(
     resident: &mut usize,
 ) -> Colour {
     let Some(element) = attribute else {
-        return if samples == Some(SlideSamples::Grey8) {
+        return if samples.is_some_and(blend::mono) {
             Colour::Grey
         } else {
             Colour::Missing
@@ -518,7 +719,7 @@ fn compile_colour(bytes: &[u8], resident: &mut usize) -> Colour {
         return Colour::Refused;
     }
     *resident += bytes;
-    Colour::Applied(Box::new(transform))
+    Colour::Applied(Arc::new(transform))
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -528,9 +729,18 @@ fn matrix_index(rounded: f64) -> u32 {
     rounded.clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
+fn supported(instance: &SlideInstance) -> bool {
+    instance.native_samples().is_some()
+        && instance
+            .tile_size()
+            .into_iter()
+            .all(|axis| axis <= TILE_MAX)
+}
+
 fn components(instance: &SlideInstance) -> Result<usize, Error> {
     match instance.native_samples() {
         Some(SlideSamples::Grey8) => Ok(1),
+        Some(SlideSamples::Grey16) => Ok(2),
         Some(SlideSamples::Rgb8) => Ok(3),
         None => Err(Error::Invalid),
     }
@@ -632,3 +842,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "slide/blend_tests.rs"]
+mod blend_tests;

@@ -19,8 +19,30 @@ pub const SLIDE_NATIVE_SYNTAX: &str = "1.2.840.10008.1.2.1";
 pub enum SlideSamples {
     /// Unsigned 8-bit MONOCHROME2.
     Grey8,
+    /// Unsigned 16-bit little-endian MONOCHROME2.
+    Grey16,
     /// Unsigned 8-bit interleaved RGB.
     Rgb8,
+}
+
+/// Decode the unsegmented palette declared on one slide optical path.
+///
+/// # Errors
+///
+/// Returns a frame-open error for missing, unsupported or malformed tables.
+pub fn slide_optical_palette(
+    element: &MetadataElement,
+) -> Result<ocelli_pixel::PaletteColorLut, crate::FrameOpenError> {
+    const PALETTE: Tag = Tag(0x0048, 0x0120);
+    if let crate::MetadataValue::Sequence(items) = element.value()
+        && let [item] = items.as_slice()
+    {
+        return crate::frame_open::optical_path_palette(item);
+    }
+    Err(crate::FrameOpenError::Attribute {
+        group: PALETTE.0,
+        element: PALETTE.1,
+    })
 }
 
 /// A structural refusal in whole-slide discovery. Errors retain no input values.
@@ -146,12 +168,14 @@ pub struct SlideInstance {
     uid: String,
     syntax: &'static str,
     samples: Option<SlideSamples>,
+    identity_monochrome: bool,
     count: u32,
     matrix: [u32; 2],
     tile_size: [u32; 2],
     paths: Vec<String>,
     optical_evidence: BTreeMap<String, Vec<(Tag, MetadataElement)>>,
     optical_profiles: BTreeMap<String, MetadataElement>,
+    optical_palettes: BTreeMap<String, MetadataElement>,
     frames: FrameLocations,
 }
 
@@ -180,6 +204,7 @@ struct SparsePosition {
     origin: [u32; 2],
     z: f64,
     path: u16,
+    xy_consistent: bool,
 }
 
 impl SlideInstance {
@@ -201,6 +226,13 @@ impl SlideInstance {
         self.samples
     }
 
+    /// Whether the monochrome display declarations permit direct intensity
+    /// composition. An explicitly non-identity transform cannot contribute.
+    #[must_use]
+    pub const fn identity_monochrome(&self) -> bool {
+        self.identity_monochrome
+    }
+
     /// The number of frames in this SOP instance.
     #[must_use]
     pub const fn frame_count(&self) -> u32 {
@@ -211,6 +243,15 @@ impl SlideInstance {
     #[must_use]
     pub const fn tile_size(&self) -> [u32; 2] {
         self.tile_size
+    }
+
+    /// Tile grid's column and row residues in the total pixel matrix.
+    #[must_use]
+    pub const fn tile_grid_anchor(&self) -> [u32; 2] {
+        match &self.frames {
+            FrameLocations::Full(_) => [0, 0],
+            FrameLocations::Sparse { anchor, .. } => *anchor,
+        }
     }
 
     /// Find an address by one-based SOP-local frame number.
@@ -260,11 +301,43 @@ impl SlideInstance {
         }
     }
 
-    /// Take the DICOM JSON ICC element for the selected optical path and
-    /// release any unused optical profile metadata. Part 10 discovery is
-    /// metadata-only and supplies no remote colour declaration.
-    pub fn take_optical_profile(&mut self, path: &str) -> Option<MetadataElement> {
-        std::mem::take(&mut self.optical_profiles).remove(path)
+    /// Optical path identifiers declared by this SOP.
+    #[must_use]
+    pub fn optical_paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// Release the structured DICOM JSON colour metadata to the display owner.
+    /// Part 10 discovery is metadata-only and supplies no remote declarations.
+    #[must_use]
+    pub fn take_optical_colour(
+        &mut self,
+    ) -> (
+        BTreeMap<String, MetadataElement>,
+        BTreeMap<String, MetadataElement>,
+    ) {
+        (
+            std::mem::take(&mut self.optical_profiles),
+            std::mem::take(&mut self.optical_palettes),
+        )
+    }
+
+    /// First acquired tile with verified physical placement.
+    #[must_use]
+    pub fn composite_reference_tile(&self) -> Option<SlideTile<'_>> {
+        let frame = match &self.frames {
+            FrameLocations::Full(_) => 1,
+            FrameLocations::Sparse { positions, .. } => {
+                u32::try_from(positions.iter().position(|tile| tile.xy_consistent)?).ok()? + 1
+            }
+        };
+        self.tile(frame)
+    }
+
+    /// Whether this instance describes each focal coordinate explicitly.
+    #[must_use]
+    pub const fn has_explicit_focus(&self) -> bool {
+        matches!(&self.frames, FrameLocations::Sparse { .. })
     }
 
     /// Whether a SOP's optical path matches another SOP's declared channel.
@@ -286,12 +359,35 @@ impl SlideInstance {
     /// A focus calculated from a dense ordinal can match an explicit Z within
     /// rounding tolerance. Explicit-to-explicit matching remains exact.
     #[must_use]
-    fn matching_focus(
+    pub fn matching_focus(
         &self,
         path: &str,
         focus: f64,
         origin_z: f64,
         computed_focus: bool,
+    ) -> Option<f64> {
+        self.resolve_focus(path, focus, origin_z, computed_focus, false)
+    }
+
+    /// Resolve one focal plane for a path with verified tile positions.
+    #[must_use]
+    pub fn composite_focus(
+        &self,
+        path: &str,
+        focus: f64,
+        origin_z: f64,
+        computed: bool,
+    ) -> Option<f64> {
+        self.resolve_focus(path, focus, origin_z, computed, true)
+    }
+
+    fn resolve_focus(
+        &self,
+        path: &str,
+        focus: f64,
+        origin_z: f64,
+        computed_focus: bool,
+        require_xy: bool,
     ) -> Option<f64> {
         let path = self.paths.iter().position(|candidate| candidate == path)?;
         match &self.frames {
@@ -303,7 +399,9 @@ impl SlideInstance {
             }
             FrameLocations::Sparse { positions, .. } => positions
                 .iter()
-                .filter(|tile| usize::from(tile.path) == path)
+                .filter(|tile| {
+                    usize::from(tile.path) == path && (!require_xy || tile.xy_consistent)
+                })
                 .map(|tile| tile.z)
                 .filter(|z| {
                     if computed_focus {
@@ -325,6 +423,35 @@ impl SlideInstance {
         focus_um: f64,
         origin_z: f64,
         limit: usize,
+    ) -> Result<Vec<u32>, Error> {
+        self.frames_in_bounds(bounds, path, focus_um, origin_z, limit, false)
+    }
+
+    /// Enumerate only physically verified composite inputs before charging
+    /// the frame limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a budget error when the matched frames exceed the limit.
+    pub fn composite_frames(
+        &self,
+        bounds: [u32; 4],
+        path: &str,
+        focus_um: f64,
+        origin_z: f64,
+        limit: usize,
+    ) -> Result<Vec<u32>, Error> {
+        self.frames_in_bounds(bounds, path, focus_um, origin_z, limit, true)
+    }
+
+    fn frames_in_bounds(
+        &self,
+        bounds: [u32; 4],
+        path: &str,
+        focus_um: f64,
+        origin_z: f64,
+        limit: usize,
+        require_xy: bool,
     ) -> Result<Vec<u32>, Error> {
         let [left, top, right, bottom] = bounds;
         let right = right.min(self.matrix[0]);
@@ -349,6 +476,7 @@ impl SlideInstance {
                 for (index, tile) in positions.iter().enumerate() {
                     let [x, y] = tile.origin;
                     if usize::from(tile.path) == path
+                        && (!require_xy || tile.xy_consistent)
                         && exact_focus(tile.z, focus_um)
                         && x < right
                         && y < bottom
@@ -790,12 +918,14 @@ mod tests {
             uid: "2.25.1441".to_owned(),
             syntax: SLIDE_NATIVE_SYNTAX,
             samples: None,
+            identity_monochrome: false,
             count: 1,
             matrix: [1, 1],
             tile_size: [1, 1],
             paths: vec!["A".to_owned()],
             optical_evidence: BTreeMap::new(),
             optical_profiles: BTreeMap::new(),
+            optical_palettes: BTreeMap::new(),
             frames: FrameLocations::Full(dense),
         };
         let tile = instance.tile(1).ok_or(Error::TileAddresses)?;
@@ -806,11 +936,13 @@ mod tests {
                 anchor: [0, 0],
                 positions: vec![
                     SparsePosition {
+                        xy_consistent: true,
                         origin: [0, 0],
                         z: 0.3,
                         path: 0,
                     },
                     SparsePosition {
+                        xy_consistent: true,
                         origin: [0, 0],
                         z: 0.300_000_5,
                         path: 0,
@@ -829,6 +961,44 @@ mod tests {
             [1]
         );
         assert!(sparse.matching_focus("A", computed, 0.0, false).is_none());
+        let displaced = SlideInstance {
+            count: 3,
+            frames: FrameLocations::Sparse {
+                anchor: [0, 0],
+                positions: vec![
+                    SparsePosition {
+                        xy_consistent: false,
+                        origin: [0, 0],
+                        z: 5.0,
+                        path: 0,
+                    },
+                    SparsePosition {
+                        xy_consistent: false,
+                        origin: [0, 0],
+                        z: 0.3,
+                        path: 0,
+                    },
+                    SparsePosition {
+                        xy_consistent: true,
+                        origin: [0, 0],
+                        z: 0.3,
+                        path: 0,
+                    },
+                ],
+            },
+            ..sparse
+        };
+        assert_eq!(
+            displaced
+                .composite_reference_tile()
+                .ok_or(Error::TileAddresses)?
+                .focal_plane,
+            SlideFocalPlane::Micrometers(0.3),
+        );
+        assert_eq!(
+            displaced.composite_frames([0, 0, 1, 1], "A", 0.3, 0.0, 1)?,
+            [3]
+        );
         Ok(())
     }
 }

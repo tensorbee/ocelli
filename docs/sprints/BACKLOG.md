@@ -594,7 +594,7 @@ Radiology and pathology in one scene graph, sharing one annotation coordinate mo
 | F-143 | E35.1 | S76 | Runtime pyramid discovery from VL Whole Slide Microscopy metadata | Rust | 10w | F-119 | done |
 | F-144 | E35.2 | S77 | Frame-level DICOMweb tile retrieval and tile cache | Rust | 10w | F-143 | done |
 | F-145 | E35.3 | S78 | ICC colour management pipeline | Rust | 10w | E4.9 (UNRESOLVED) | done |
-| F-146 | E35.4 | S79 | Additive multi-channel blending for immunofluorescence | Rust | 10w | F-145 | pending |
+| F-146 | E35.4 | S79 | Additive multi-channel blending for immunofluorescence | Rust | 10w | F-145 | done |
 | F-147 | E35.5 | S80 | Unified viewport model: WSI and volume in one scene graph | Rust | 14w | F-144 | pending |
 | F-148 | E35.6 | S81 | Cross-modality annotation correlation | Rust | 12w | F-147 | pending |
 | F-149 | E35.7 | S82 | Multi-server data sources within one study | Rust | 8w | F-144 | pending |

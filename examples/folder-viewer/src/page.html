@@ -320,6 +320,17 @@
   }
   #slide-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
   #slide-panel[data-tool="zoom"] #slide-canvas { cursor: zoom-in; }
+  #slide-channel-list .channel-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: .35rem .6rem;
+    padding-block: .35rem;
+    border-bottom: 1px solid var(--border, #343b47);
+  }
+  #slide-channel-list .channel-row label { min-width: 0; overflow-wrap: anywhere; }
+  #slide-channel-list input[type="range"] { width: 5rem; vertical-align: middle; }
+  #slide-channel-list input[type="color"] { width: 2.5rem; padding: 0; }
   #slide-panel footer {
     display: flex;
     align-items: center;
@@ -1314,6 +1325,7 @@
       <option value="3">Sharpen</option>
       <option value="4">Gradient</option>
     </select></viewer-select>
+    <button type="button" id="slide-channels" aria-pressed="false" aria-controls="slide-channel-settings" hidden>Slide channels</button>
     <button type="button" class="icon" id="window-presets" aria-label="Window presets and histogram" aria-controls="sidebar-panel-view"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg><span class="sr">Presets and histogram</span></button>
   </div>
   <div role="tabpanel" id="ribbon-panel-compare" aria-labelledby="ribbon-tab-compare" class="ribbon-panel" hidden>
@@ -1527,7 +1539,7 @@
 <div class="canvas-wrap" id="wrap">
   <section id="slide-panel" aria-label="Whole slide" data-tool="pan" hidden>
     <canvas id="slide-canvas" tabindex="0" aria-label="Whole-slide image"></canvas>
-    <footer><output role="status"></output><span id="slide-icc-warning" hidden></span><button type="button">Close whole slide</button></footer>
+    <footer><output role="status"></output><span id="slide-icc-warning" hidden></span><span id="slide-channel-warning" hidden>Some optical paths have an unsupported format or do not align for blending.</span><button type="button">Close whole slide</button></footer>
   </section>
   <div id="empty">
     <h2>Open a study</h2>
@@ -1571,6 +1583,11 @@
   </div>
   <section id="ecg-controls" hidden aria-label="Waveform controls"></section>
   <div role="tabpanel" id="sidebar-panel-view" aria-labelledby="sidebar-tab-view" class="sidebar-panel">
+  <section id="slide-channel-settings" aria-label="Slide channels" hidden>
+    <h2>SLIDE CHANNELS</h2>
+    <div id="slide-channel-list"></div>
+    <output id="slide-channel-notice" role="status"></output>
+  </section>
   <section id="display-filter">
     <h2>IMAGE FILTER</h2>
     <label class="profile-row">Strength
@@ -3539,7 +3556,10 @@ async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
       const { mountSlide } = await import("/slide-view.js");
       if (!remoteBrowseCurrent(attempt)) return;
       slideView ??= mountSlide(document.getElementById("slide-panel"),
-        document.getElementById("slide-icc-inspect"), remoteState, syncToolButtons);
+        document.getElementById("slide-icc-inspect"), remoteState, syncToolButtons, () => {
+          if (document.body.classList.contains("no-inspector")) togglePanel("no-inspector");
+          selectViewerTab(document.getElementById("sidebar-tab-view"), true);
+        });
       await slideView.open(remoteConfig.studiesServiceUrl, studyUid, seriesUid);
     } catch {
       if (remoteBrowseCurrent(attempt)) remoteState("The whole-slide viewer is unavailable.");

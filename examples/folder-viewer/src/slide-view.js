@@ -43,8 +43,10 @@ function local(path, body, signal, media = "application/json") {
 }
 
 async function settleProfile(owner, profile, signal) {
-  if (profile.status !== "pending") return profile.status;
-  const route = "/slide/profile/" + owner.nonce + "/" + profile.sop;
+  if (profile.status !== undefined && profile.status !== "pending") return profile.status;
+  const blend = profile.channel !== undefined;
+  const route = "/slide/" + (blend ? "blend-profile/" : "profile/") + owner.nonce + "/" + profile.sop
+    + (blend ? "/" + profile.channel : "");
   let result;
   try {
     const url = new URL(profile.uri);
@@ -66,11 +68,16 @@ async function settleProfile(owner, profile, signal) {
   return (await result.json()).status;
 }
 
-export function mountSlide(panel, inspect, status, syncTools) {
+export function mountSlide(panel, inspect, status, syncTools, openView) {
   const canvas = panel.querySelector("canvas");
   const context = canvas.getContext("2d", { alpha: false, colorSpace: "srgb" });
   const state = panel.querySelector("output");
   const warning = panel.querySelector("#slide-icc-warning");
+  const channelWarning = panel.querySelector("#slide-channel-warning");
+  const channelButton = document.getElementById("slide-channels");
+  const channelSettings = document.getElementById("slide-channel-settings");
+  const channelList = document.getElementById("slide-channel-list");
+  const channelNotice = document.getElementById("slide-channel-notice");
   const work = document.createElement("canvas");
   const workContext = work.getContext("2d", { alpha: false, colorSpace: "srgb" });
   let source = null;
@@ -91,6 +98,85 @@ export function mountSlide(panel, inspect, status, syncTools) {
     inspect.hidden = reasons.length === 0;
   }
 
+  function settingsSnapshot(owner) {
+    return { composite: owner.composite, channels: owner.channels.map((item) => ({
+      ...item, colour: item.colour.slice(),
+    })) };
+  }
+
+  function setChannelControls(owner) {
+    const active = owner?.composite === true;
+    channelButton.hidden = !owner?.channels?.length;
+    channelButton.setAttribute("aria-pressed", String(active));
+    channelSettings.hidden = !active;
+    channelNotice.textContent = "";
+    channelList.replaceChildren();
+    if (!active) return;
+    owner.channels.forEach((channel, index) => {
+      const row = document.createElement("div");
+      row.className = "channel-row";
+      const toggleLabel = document.createElement("label");
+      const selected = document.createElement("input");
+      selected.type = "checkbox";
+      selected.checked = channel.enabled;
+      selected.dataset.channel = String(index);
+      selected.addEventListener("change", () => {
+        if (selected.checked && owner.channels.filter((item) => item.enabled).length >= 8) {
+          selected.checked = false;
+          channelNotice.textContent = "Select up to eight channels.";
+          return;
+        }
+        channel.enabled = selected.checked;
+        channelNotice.textContent = "";
+        schedule();
+      });
+      toggleLabel.append(selected, channel.name);
+      row.append(toggleLabel);
+      if (channel.authored) {
+        const label = document.createElement("span");
+        label.textContent = "Archive palette";
+        row.append(label);
+      } else {
+        const colour = document.createElement("input");
+        colour.type = "color";
+        colour.value = "#" + channel.colour.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+        colour.setAttribute("aria-label", channel.name + " colour");
+        colour.addEventListener("input", () => {
+          channel.colour = [1, 3, 5].map((offset) => Number.parseInt(colour.value.slice(offset, offset + 2), 16));
+          schedule();
+        });
+        row.append(colour);
+      }
+      const gainLabel = document.createElement("label");
+      gainLabel.textContent = "Brightness ";
+      const brightness = document.createElement("input");
+      brightness.type = "range";
+      brightness.min = "0";
+      brightness.max = "4";
+      brightness.step = "0.05";
+      brightness.value = String(channel.gain);
+      brightness.setAttribute("aria-label", channel.name + " brightness");
+      const gainValue = document.createElement("span");
+      gainValue.textContent = String(channel.gain);
+      brightness.addEventListener("input", () => {
+        channel.gain = Number(brightness.value);
+        gainValue.textContent = String(channel.gain);
+        schedule();
+      });
+      gainLabel.append(brightness);
+      row.append(gainLabel, gainValue);
+      channelList.append(row);
+    });
+  }
+
+  channelButton.addEventListener("click", () => {
+    if (!source?.channels.length) return;
+    source.composite = !source.composite;
+    setChannelControls(source);
+    if (source.composite) openView();
+    schedule();
+  });
+
   function close() {
     const previous = source;
     source = null;
@@ -100,7 +186,9 @@ export function mountSlide(panel, inspect, status, syncTools) {
     cancelAnimationFrame(animation);
     animation = 0;
     panel.hidden = true;
+    setChannelControls(null);
     showColour([]);
+    channelWarning.hidden = true;
     canvas.width = 1;
     canvas.height = 1;
     work.width = 1;
@@ -123,7 +211,7 @@ export function mountSlide(panel, inspect, status, syncTools) {
     const base = service.replace(/\/$/, "") + "/studies/" + study + "/series/" + series;
     const controller = new AbortController();
     const nonce = crypto.randomUUID().replaceAll("-", "");
-    const owner = { base, nonce, controller, size: null };
+    const owner = { base, nonce, controller, size: null, channels: [], composite: false, revision: 0 };
     source = owner;
     tool("pan");
     panel.hidden = false;
@@ -153,8 +241,15 @@ export function mountSlide(panel, inspect, status, syncTools) {
         return;
       }
       if (!result.ok) throw new Error("Slide metadata refused");
-      owner.size = (await result.json()).size;
+      const opened = await result.json();
       if (source !== owner) return;
+      owner.size = opened.size;
+      channelWarning.hidden = !opened.channelsLimited;
+      owner.channels = (opened.channels ?? []).map((channel, index) => ({
+        ...channel, enabled: index < 8, gain: 1,
+      }));
+      owner.displayed = settingsSnapshot(owner);
+      setChannelControls(owner);
       status("Whole slide opened.");
       fit();
       canvas.focus({ preventScroll: true });
@@ -190,8 +285,13 @@ export function mountSlide(panel, inspect, status, syncTools) {
       // Cap the canvas to four million backing pixels independently of DPR.
       const density = Math.max(0.125, Math.min(4, devicePixelRatio,
         8192 / Math.max(...size), Math.sqrt(4_000_000 / (size[0] * size[1]))));
-      const camera = { origin: view.origin.slice(), scale: view.scale, viewport: size, density };
-      void render(source, camera, controller);
+      const presentedView = { ...view, origin: view.origin.slice() };
+      const camera = { origin: presentedView.origin, scale: presentedView.scale, viewport: size, density };
+      const settings = settingsSnapshot(source);
+      const channels = settings.composite ? settings.channels.flatMap((item, channel) =>
+        item.enabled ? [{ channel, colour: item.colour, gain: item.gain }] : []) : null;
+      const revision = ++source.revision;
+      void render(source, camera, controller, channels && { camera, revision, channels }, settings, presentedView);
     });
   }
 
@@ -210,6 +310,31 @@ export function mountSlide(panel, inspect, status, syncTools) {
     return new Uint8Array(await result.arrayBuffer());
   }
 
+  async function blendInput(owner, tile, key, signal) {
+    const path = "/slide/blend-input/" + key;
+    const localFrame = await fetch(path, { signal, cache: "no-store" });
+    if (localFrame.status !== 204) return;
+    const response = await archiveGet(owner.base + "/instances/" + tile.sop + "/frames/" + tile.frame,
+      FRAME_ACCEPT, signal);
+    const media = response.headers.get("content-type");
+    const bytes = await limited(response, FRAME_MAX);
+    if (!media) throw new Error("Missing channel frame media type");
+    await local(path, bytes, signal, media);
+  }
+
+  async function blended(owner, tile, index, revision, signal) {
+    const key = owner.nonce + "/" + revision + "/" + index;
+    for (let from = 0; from < tile.frames.length; from += 4) {
+      const batch = tile.frames.slice(from, from + 4);
+      await Promise.allSettled(batch.map((frame, offset) =>
+        blendInput(owner, frame, key + "/" + (from + offset), signal)));
+    }
+    const response = await fetch("/slide/blend/" + key, { signal, cache: "no-store" });
+    if (!response.ok) throw new Error("Slide composition refused");
+    const raw = new Uint8Array(await response.arrayBuffer());
+    return { missing: raw[0], rgb: raw.subarray(1) };
+  }
+
   function draw(target, camera, tile, raw, scratch, scratchContext) {
     const [width, height] = tile.nominal;
     if (raw.length !== width * height * tile.components) throw new Error("Unexpected slide pixel count");
@@ -217,9 +342,10 @@ export function mountSlide(panel, inspect, status, syncTools) {
     scratch.height = height;
     const image = scratchContext.createImageData(width, height);
     for (let from = 0, to = 0; from < raw.length; from += tile.components, to += 4) {
-      image.data[to] = raw[from];
-      image.data[to + 1] = raw[from + (tile.components === 3 ? 1 : 0)];
-      image.data[to + 2] = raw[from + (tile.components === 3 ? 2 : 0)];
+      const mono = raw[from + (tile.components === 2 ? 1 : 0)];
+      image.data[to] = mono;
+      image.data[to + 1] = tile.components === 3 ? raw[from + 1] : mono;
+      image.data[to + 2] = tile.components === 3 ? raw[from + 2] : mono;
       image.data[to + 3] = 255;
     }
     scratchContext.putImageData(image, 0, 0);
@@ -229,11 +355,12 @@ export function mountSlide(panel, inspect, status, syncTools) {
       tile.extent[0] * camera.scale, tile.extent[1] * camera.scale);
   }
 
-  async function render(owner, camera, controller) {
+  async function render(owner, camera, controller, composite, settings, presentedView) {
     const { signal } = controller;
     const current = () => source === owner && job === controller && !signal.aborted;
     try {
-      const response = await local("/slide/plan/" + owner.nonce, JSON.stringify(camera), signal);
+      const route = composite ? "blend-plan/" : "plan/";
+      const response = await local("/slide/" + route + owner.nonce, JSON.stringify(composite ?? camera), signal);
       if (!response.ok) throw new Error("Slide plan refused");
       const plan = await response.json();
       if (!current()) return;
@@ -255,19 +382,29 @@ export function mountSlide(panel, inspect, status, syncTools) {
       const scratch = document.createElement("canvas");
       const scratchContext = scratch.getContext("2d", { alpha: false, colorSpace: "srgb" });
       let failures = 0;
-      // Native plan order decides overlap. Bound in-flight bodies while
-      // drawing in that order irrespective of cache or archive latency.
-      for (let from = 0; current() && from < plan.tiles.length; from += 4) {
-        const tiles = plan.tiles.slice(from, from + 4);
-        const results = await Promise.allSettled(tiles.map((tile) => frame(owner, tile, signal)));
-        if (!current()) return;
-        for (const [index, tile] of tiles.entries()) {
-          const result = results[index];
-          if (result.status === "rejected") {
-            failures++;
-          } else {
-            draw(workContext, camera, tile, result.value, scratch, scratchContext);
-            drawn.add(statuses.get(tile.sop));
+      if (composite) {
+        for (const [index, tile] of plan.groups.entries()) {
+          if (!current()) return;
+          const result = await blended(owner, tile, index, plan.revision, signal);
+          if (!current()) return;
+          failures += result.missing;
+          if (result.rgb.length) draw(workContext, camera, { ...tile, components: 3 }, result.rgb, scratch, scratchContext);
+        }
+      } else {
+        // Native plan order decides overlap. Bound in-flight bodies while
+        // drawing in that order irrespective of cache or archive latency.
+        for (let from = 0; current() && from < plan.tiles.length; from += 4) {
+          const tiles = plan.tiles.slice(from, from + 4);
+          const results = await Promise.allSettled(tiles.map((tile) => frame(owner, tile, signal)));
+          if (!current()) return;
+          for (const [index, tile] of tiles.entries()) {
+            const result = results[index];
+            if (result.status === "rejected") {
+              failures++;
+            } else {
+              draw(workContext, camera, tile, result.value, scratch, scratchContext);
+              drawn.add(statuses.get(tile.sop));
+            }
           }
         }
       }
@@ -275,12 +412,30 @@ export function mountSlide(panel, inspect, status, syncTools) {
       canvas.width = work.width;
       canvas.height = work.height;
       context.drawImage(work, 0, 0);
+      owner.displayed = settings;
+      owner.displayedView = presentedView;
       panel.dataset.level = String(plan.level);
       showColour([...drawn]);
+      if (composite) {
+        if (!composite.channels.length) state.textContent = "No slide channels selected.";
+        else if (!plan.groups.length) state.textContent = "No selected channel tiles are visible.";
+        else if (failures) state.textContent = "Some visible channel tiles or archive colours are unavailable.";
+        else state.textContent = "Slide channels, level " + (plan.level + 1) + ".";
+        return;
+      }
       state.textContent = failures ? "Some visible tiles could not be loaded. Move the view to retry."
         : "Whole slide, level " + (plan.level + 1) + ".";
     } catch {
       if (current()) {
+        if (composite || owner.displayed.composite) {
+          owner.composite = owner.displayed.composite;
+          owner.channels = owner.displayed.channels;
+          owner.displayed = settingsSnapshot(owner);
+          if (owner.displayedView) view = { ...owner.displayedView, origin: owner.displayedView.origin.slice() };
+          setChannelControls(owner);
+          state.textContent = "The slide channel change could not be applied.";
+          return;
+        }
         canvas.width = 1;
         canvas.height = 1;
         context.fillStyle = BACKGROUND;
