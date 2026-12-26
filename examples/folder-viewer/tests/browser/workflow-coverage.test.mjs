@@ -209,6 +209,25 @@ test("inverse allocation rejects missing scope and leaves even if rendered catal
     "F-262: missing or inconsistent scoped BACKLOG row");
 });
 
+test("scope reads status rows alongside historical dependency defects", () => {
+  const input = fixture();
+  const status = input.backlog;
+  const defect = "| F-262 | E1.1 | declared dependency E9.9 does not exist |";
+  input.backlog = [
+    "| F-ID | Epic ref | Defect |",
+    "|------|----------|--------|",
+    defect,
+    "",
+    "| F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |",
+    status,
+  ].join("\n");
+  validateInventory(input);
+  scopeRejects(input, (value) => { value.backlog += "\n" + status; },
+    "scoped BACKLOG row: invalid or duplicate identity F-262");
+  scopeRejects(input, (value) => { value.backlog = defect; },
+    "F-262: missing or inconsistent scoped BACKLOG row");
+});
+
 test("scope refuses stale exclusions and an excluded ID cannot back a visible leaf", () => {
   const input = fixture();
   addFeature(input, { fid: "F-273", sprint: "S50", kind: "hold", authority: "operator",

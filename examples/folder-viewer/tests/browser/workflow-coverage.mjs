@@ -117,7 +117,7 @@ const stackCanvasActions = new Map([
 ]);
 const linkedGeometryActions = new Map(Object.entries(linkedActions)
   .map(([purpose, action]) => [action.workflow, { ...action, purpose }]));
-const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77"]);
+const scopedSprints = new Set(["S47", "S48", "S49", "S50", "S57", "S58", "S60", "S62", "S64", "S66", "S67", "S68", "S72", "S73", "S74", "S75", "S77", "S78"]);
 const statuses = new Set(["pending", "in-progress", "done"]);
 const featureId = /^F-\d+$/;
 const methods = new Set(["measured", "source-inspected", "beyond-reference", "unverified"]);
@@ -148,7 +148,8 @@ function backlogRows(backlog, eligible) {
   for (const line of backlog.split(/\r?\n/)) {
     if (!line.startsWith("|")) continue;
     const cells = line.trim().slice(1, -1).split("|").map((cell) => cell.trim());
-    if (!eligible.has(cells[0])) continue;
+    // The recorded-defects table has no status or sprint columns.
+    if (cells.length === 3 || !eligible.has(cells[0])) continue;
     rows.push({ fid: cells[0], eid: cells[1], sprint: cells[2], status: cells.at(-1) });
   }
   return indexBy(rows, (row) => row.fid, "scoped BACKLOG row");

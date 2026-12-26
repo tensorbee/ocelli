@@ -8,6 +8,9 @@ against a fresh render. See `docs/RELEASE.md`.
 
 ### Added
 
+- Whole-slide and stack views apply compatible RGB ICC lookup-table
+  profiles. Inspect reports ICC colour handling for the visible slide tiles.
+
 - The Folder viewer can open compatible whole slides from DICOMweb.
   Pan, Zoom and Fit request visible frames and reuse recently viewed tiles.
 

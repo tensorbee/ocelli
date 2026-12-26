@@ -1,6 +1,6 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143, F-144
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265, F-260, F-259, F-258, F-310, F-299, F-124, F-139, F-140, F-141, F-142, F-135, F-143, F-144, F-145
 **Last updated:** 2026-12-26
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
@@ -135,6 +135,16 @@ sessions and expires inactive entries. The browser limits itself to
 four in-flight frame requests, paints in plan order and publishes only
 the current camera's result. Closing the slide releases its session.
 The dedicated Canvas 2D route does not load a new Wasm module.
+
+Embedded slide ICC is read from the chosen Optical Path Sequence item
+on each SOP, per PS3.3 C.8.12.5. The slide route requires the RGB
+input-device class per PS3.3 C.11.15.1.1. The stack retains F-240's
+support for display-device profiles. A top-level profile is ignored for
+this route. The metadata reader preserves the inline or bulk carrier,
+and the native session parses profiles for the scopes it admits.
+Fresh RGB frames are converted to sRGB before their bytes enter the
+display cache. Unsupported or missing profiles produce an explicit
+visible disposition rather than a managed-colour claim.
 
 ## Coded SR measurements
 

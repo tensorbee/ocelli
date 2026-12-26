@@ -745,6 +745,55 @@ pub fn native_slide_frame<'a>(
     location: &str,
     expected_size: usize,
 ) -> Result<&'a [u8], SourceError> {
+    let payload = native_slide_part(bytes, content_type, location)?;
+    if payload.len() != expected_size {
+        return Err(SourceError::InvalidMultipart);
+    }
+    Ok(payload)
+}
+
+/// Borrow an ICC BulkData value from a native octet stream or one multipart part.
+pub fn native_slide_profile<'a>(
+    bytes: &'a [u8],
+    content_type: &str,
+    location: &str,
+) -> Result<&'a [u8], SourceError> {
+    if media_type_is(content_type, "application/octet-stream")
+        || media_type_is(
+            content_type,
+            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1",
+        )
+    {
+        return Ok(bytes);
+    }
+    native_slide_part(bytes, content_type, location)
+}
+
+/// Resolve an ICC bulk location against its metadata resource within the
+/// configured archive origin. Reject fragments and embedded credentials.
+pub fn slide_profile_url(metadata: &str, location: &str) -> Result<String, SourceError> {
+    let mut base = URI::try_from(metadata).map_err(|_| SourceError::InvalidMultipart)?;
+    let reference = URIReference::try_from(location).map_err(|_| SourceError::InvalidMultipart)?;
+    let mut served = base.resolve(&reference);
+    base.normalize();
+    served.normalize();
+    if !matches!(base.scheme().as_str(), "http" | "https")
+        || base.host().is_none()
+        || !same_http_origin(&base, &served)
+        || served.username().is_some()
+        || served.password().is_some()
+        || served.fragment().is_some()
+    {
+        return Err(SourceError::InvalidMultipart);
+    }
+    Ok(served.to_string())
+}
+
+fn native_slide_part<'a>(
+    bytes: &'a [u8],
+    content_type: &str,
+    location: &str,
+) -> Result<&'a [u8], SourceError> {
     const OCTETS: &str = "application/octet-stream";
     let (base, parameters) =
         normalized_media_type(content_type).ok_or(SourceError::InvalidMultipart)?;
@@ -789,16 +838,21 @@ pub fn native_slide_frame<'a>(
     if !part.native_binary {
         return Err(SourceError::UnsupportedRepresentation);
     }
-    let payload = bytes
+    bytes
         .get(part.range.clone())
-        .ok_or(SourceError::InvalidMultipart)?;
-    if payload.len() == expected_size {
-        return Ok(payload);
-    }
-    Err(SourceError::InvalidMultipart)
+        .ok_or(SourceError::InvalidMultipart)
 }
 
 fn same_frame_resource(left: &URI<'_>, right: &URI<'_>) -> bool {
+    same_http_origin(left, right)
+        && left.username() == right.username()
+        && left.password() == right.password()
+        && left.path() == right.path()
+        && left.query() == right.query()
+        && left.fragment() == right.fragment()
+}
+
+fn same_http_origin(left: &URI<'_>, right: &URI<'_>) -> bool {
     let port = |uri: &URI<'_>| {
         uri.port().or(match uri.scheme().as_str() {
             "http" => Some(80),
@@ -806,14 +860,7 @@ fn same_frame_resource(left: &URI<'_>, right: &URI<'_>) -> bool {
             _ => None,
         })
     };
-    left.scheme() == right.scheme()
-        && left.host() == right.host()
-        && left.username() == right.username()
-        && left.password() == right.password()
-        && port(left) == port(right)
-        && left.path() == right.path()
-        && left.query() == right.query()
-        && left.fragment() == right.fragment()
+    left.scheme() == right.scheme() && left.host() == right.host() && port(left) == port(right)
 }
 
 fn parse_multipart(

@@ -2063,23 +2063,23 @@ describe("the remote frame's presentation notice", () => {
 });
 
 // The page cannot import Rust, so remoteIccKindName keeps its own table of
-// the fifteen ICC kind names, keyed by the record's icc_kind column. The
+// the sixteen ICC kind names, keyed by the record's icc_kind column. The
 // normative table is read_profile's IccError match in the folder viewer's
 // own Rust source, examples/folder-viewer/src/colour.rs, whose kinds the
 // decode side restates as the icc_kinds codes in
 // crates/ocelli-wasm/src/remote.rs. The browser case reads three kinds
 // only, so this test reads the Rust table from its source file and pins
 // the page's table entry by entry, in order, so a drift in any of the
-// fifteen goes red.
+// sixteen goes red.
 describe("the remote ICC kind table against the Rust classification", () => {
-  it("names all fifteen kinds in read_profile's order, entry by entry", () => {
+  it("names all sixteen kinds in read_profile's order, entry by entry", () => {
     const rust = readFileSync(new URL("./colour.rs", import.meta.url), "utf8");
     const from = rust.indexOf("let kind = match error {");
     const to = rust.indexOf("(IccStatus::NotApplied(kind), None)");
     expect(from).toBeGreaterThan(0);
     expect(to).toBeGreaterThan(from);
     const names = [...rust.slice(from, to).matchAll(/=>\s*"([^"]+)"/g)].map(match => match[1]);
-    expect(names).toHaveLength(15);
+    expect(names).toHaveLength(16);
     const h = page(["remoteIccKindName"]);
     expect(h.call("remoteIccKindName", 0)).toBe("");
     names.forEach((name, index) => {
@@ -2087,7 +2087,7 @@ describe("the remote ICC kind table against the Rust classification", () => {
     });
     // Outside the table the function reads undefined, and the local
     // sentence's own fallback names that unsupported.
-    expect(h.call("remoteIccKindName", 16)).toBeUndefined();
+    expect(h.call("remoteIccKindName", 17)).toBeUndefined();
   });
 });
 

@@ -1198,8 +1198,8 @@ fn a_preset_window_draws_each_route_s_own_bytes_over_the_padding_unreadable_inst
 /// correspondence table spells each constant's kind name the way colour.rs
 /// writes it, which a mechanical case transform cannot, Lab PCS.
 #[test]
-fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
-    const KIND_NAMES: [(&str, &str); 15] = [
+fn the_icc_kind_codes_are_one_to_sixteen_in_the_local_classification_s_order() {
+    const KIND_NAMES: [(&str, &str); 16] = [
         ("LOOKUP_TABLE", "lookup-table"),
         ("PRINTER", "printer"),
         ("DEVICE_LINK", "device-link"),
@@ -1215,6 +1215,7 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
         ("UNSUPPORTED_CURVE", "unsupported-curve"),
         ("MALFORMED", "malformed"),
         ("OVERSIZED", "oversized"),
+        ("UNSUPPORTED_INTENT", "unsupported-rendering-intent"),
     ];
     let remote = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1244,9 +1245,9 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
             .unwrap_or_else(|error| unreachable!("an icc_kind code: {error}"));
         codes.push((name.trim(), code));
     }
-    assert_eq!(codes.len(), 15, "fifteen icc_kind constants");
+    assert_eq!(codes.len(), 16, "sixteen icc_kind constants");
     for (index, (name, code)) in codes.iter().enumerate() {
-        let expected = u32::try_from(index).unwrap_or_else(|_| unreachable!("fifteen kinds")) + 1;
+        let expected = u32::try_from(index).unwrap_or_else(|_| unreachable!("sixteen kinds")) + 1;
         assert_eq!(
             *code, expected,
             "{name} carries the code its position in colour.rs's order names"
@@ -1255,7 +1256,7 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
             *name,
             KIND_NAMES
                 .get(index)
-                .unwrap_or_else(|| unreachable!("fifteen kinds"))
+                .unwrap_or_else(|| unreachable!("sixteen kinds"))
                 .0,
             "the constant at code {} is colour.rs's kind",
             index + 1
@@ -1279,13 +1280,13 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
             Some(&rest[..end])
         })
         .collect();
-    assert_eq!(names.len(), 15, "fifteen kinds in colour.rs's order");
+    assert_eq!(names.len(), 16, "sixteen kinds in colour.rs's order");
     for (index, name) in names.iter().enumerate() {
         assert_eq!(
             *name,
             KIND_NAMES
                 .get(index)
-                .unwrap_or_else(|| unreachable!("fifteen kinds"))
+                .unwrap_or_else(|| unreachable!("sixteen kinds"))
                 .1,
             "colour.rs's kind at position {}",
             index + 1
@@ -1604,6 +1605,13 @@ fn a_refused_profile_carries_the_kind_its_classification_arm_names() {
         .unwrap_or_default()
         .copy_from_slice(&size.to_be_bytes());
     assert_eq!(refused_kind(&profile), 15, "oversized profile");
+
+    let mut profile = icc_profile(b"scnr", b"RGB ", b"XYZ ", &[]);
+    profile
+        .get_mut(64..68)
+        .unwrap_or_default()
+        .copy_from_slice(&3_u32.to_be_bytes());
+    assert_eq!(refused_kind(&profile), 16, "absolute rendering intent");
 }
 
 // ---------------------------------------------------------------------------

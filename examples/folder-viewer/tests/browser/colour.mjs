@@ -47,7 +47,7 @@ export const COLOUR_CASES = [
   { name: "icc-gamma22", columns: 4, samples: [64,64,64,128,128,128,192,192,192,255,255,255], rgb: [62,62,62,129,129,129,193,193,193,255,255,255], profile: profile("gamma22"), iccApplied: true },
   { name: "icc-srgb-para", columns: 4, samples: [64,64,64,128,128,128,192,192,192,255,255,255], rgb: [64,64,64,128,128,128,192,192,192,255,255,255], profile: profile("srgb_para"), iccApplied: true },
   { name: "icc-swap", columns: 2, samples: [255,0,0,0,255,0], rgb: [0,255,0,255,0,0], profile: profile("swap"), iccApplied: true },
-  { name: "icc-lut", columns: 2, samples: RGB, rgb: RGB, profile: profile("lut"), iccKind: "lookup-table" },
+  { name: "icc-lut", columns: 2, samples: RGB, rgb: [0, 96, 108, 255, 0, 135], profile: profile("lut"), iccApplied: true },
   { name: "icc-12", columns: 3, bits: 12, allocated: 16, samples: [4095,4095,4095,2048,2048,2048,0,0,0], rgb: [255,255,255,188,188,188,0,0,0], profile: profile("gamma1"), iccApplied: true },
   { name: "window-100", columns: 1, samples: [100, 30, 200], rgb: [100, 30, 200], windows: [{ center: 128, width: 100, rgb: [57, 0, 255], inverse: [198, 255, 0] }] },
   { name: "window-10", columns: 1, samples: [125, 128, 130], rgb: [125, 128, 130], windows: [{ center: 128, width: 10, rgb: [57, 142, 198], inverse: [198, 113, 57] }] },

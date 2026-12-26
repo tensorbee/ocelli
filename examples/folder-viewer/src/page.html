@@ -1357,6 +1357,7 @@
     </div>
   </div>
   <div role="tabpanel" id="ribbon-panel-inspect" aria-labelledby="ribbon-tab-inspect" class="ribbon-panel" hidden>
+    <output id="slide-icc-inspect" role="status" hidden></output>
     <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
     <button type="button" class="icon" id="toggle-cross" aria-label="Pointer cross" data-key="C"><svg class="i"><use href="#i-cross"/></svg><span class="sr">Pointer cross</span></button>
     <button type="button" class="icon" id="tool-probe" aria-label="Probe" data-key="X"><svg class="i"><use href="#i-probe"/></svg><span class="sr">Probe</span></button>
@@ -1526,7 +1527,7 @@
 <div class="canvas-wrap" id="wrap">
   <section id="slide-panel" aria-label="Whole slide" data-tool="pan" hidden>
     <canvas id="slide-canvas" tabindex="0" aria-label="Whole-slide image"></canvas>
-    <footer><output role="status"></output><button type="button">Close whole slide</button></footer>
+    <footer><output role="status"></output><span id="slide-icc-warning" hidden></span><button type="button">Close whole slide</button></footer>
   </section>
   <div id="empty">
     <h2>Open a study</h2>
@@ -3537,7 +3538,8 @@ async function remoteOpenInstances(studyUid, seriesUid, studyPage) {
     try {
       const { mountSlide } = await import("/slide-view.js");
       if (!remoteBrowseCurrent(attempt)) return;
-      slideView ??= mountSlide(document.getElementById("slide-panel"), remoteState, syncToolButtons);
+      slideView ??= mountSlide(document.getElementById("slide-panel"),
+        document.getElementById("slide-icc-inspect"), remoteState, syncToolButtons);
       await slideView.open(remoteConfig.studiesServiceUrl, studyUid, seriesUid);
     } catch {
       if (remoteBrowseCurrent(attempt)) remoteState("The whole-slide viewer is unavailable.");
@@ -7203,7 +7205,7 @@ function remoteIccKindName(kind) {
   return ["", "lookup-table", "printer", "device-link", "colour-space",
     "abstract", "named-colour", "unsupported-class", "greyscale",
     "unsupported-colour-space", "Lab PCS", "unsupported-PCS", "incomplete",
-    "unsupported-curve", "malformed", "oversized"][kind];
+    "unsupported-curve", "malformed", "oversized", "unsupported-rendering-intent"][kind];
 }
 
 // D-30 on the remote route. The record's icc 2 names a profile present and

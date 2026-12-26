@@ -36,6 +36,12 @@ export function verifySlide(witness) {
     [20, 180, 40], [20, 170, 190], [220, 15, 25], [17, 21, 27], [15, 25, 220], [125, 31, 180],
     [17, 21, 27], [20, 180, 40], [17, 21, 27], [220, 15, 25], [17, 21, 27],
   ]);
+  assert.deepEqual(witness.colour, {
+    coarse: [0, 255, 72], fine: [239, 69, 88], revisited: [0, 255, 72],
+    profileRequests: 1, refused: [20, 180, 40],
+    notice: "Some visible ICC profiles could not be applied.", foreignRequests: 0,
+    displayProfile: [20, 180, 40], displayNotice: "Some visible ICC profiles could not be applied.",
+  });
   assert.match(witness.servedSlideSha256, sha);
 }
 

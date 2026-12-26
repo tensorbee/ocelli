@@ -361,6 +361,7 @@ mod icc_kinds {
     pub const UNSUPPORTED_CURVE: u32 = 13;
     pub const MALFORMED: u32 = 14;
     pub const OVERSIZED: u32 = 15;
+    pub const UNSUPPORTED_INTENT: u32 = 16;
 }
 
 /// The body slot: encoded bytes and their ticket, created by `alloc`.
@@ -2813,6 +2814,7 @@ fn icc_kind_of(error: &IccError, bytes: &[u8]) -> u32 {
         IccError::UnsupportedCurve => icc_kinds::UNSUPPORTED_CURVE,
         IccError::Malformed => icc_kinds::MALFORMED,
         IccError::TooLarge => icc_kinds::OVERSIZED,
+        IccError::UnsupportedIntent => icc_kinds::UNSUPPORTED_INTENT,
     }
 }
 

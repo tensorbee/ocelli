@@ -1,30 +1,12 @@
-//! ICC profile parsing for the matrix and tone-curve subset, ICC.1:2022,
-//! and its conversion to sRGB, IEC 61966-2-1.
+//! RGB input ICC colour conversion, ICC.1:2022, and sRGB encoding.
 //!
-//! F-240. HLD section 18's stage 4 names ICC beside the palette, and this is
-//! that half for the subset the plan names: a display or input profile with
-//! data colour space `RGB `, PCS `XYZ ` and all six of `rXYZ`, `gXYZ`,
-//! `bXYZ`, `rTRC`, `gTRC` and `bTRC`, each TRC a `curv` or a `para` of
-//! function type 0 to 4. Every other shape is refused by name, and a frame
-//! whose profile is refused keeps the colour stage's own route byte for
-//! byte.
-//!
-//! A profile that also carries a lookup-table tag (`A2B0` to `A2B2`,
-//! `D2B0` to `D2B2`) is refused even when the six matrix tags are present,
-//! the operator's answer to F-240's question 2. A profile with a lookup
-//! table asks for the lookup-table answer, and applying the matrix would be
-//! a different transform from the one the profile asks for.
-//!
-//! The edition read, before any fixture was written: ICC.1:2022-05, profile
-//! version 4.4.0.0, from color.org, for the header of 7.2, the tag table of
-//! 7.3, `XYZType` of 10.31, `curveType` of 10.6, `parametricCurveType` of
-//! 10.18 with its corrected function set, the number encodings of 4.6 and
-//! 4.9, the profile classes of Table 18, the colour spaces of Table 19, the
-//! rendering intents of Table 23 and the linearized Bradford cone matrix of
-//! Annex E. The sRGB transfer function and matrix are IEC 61966-2-1:1999 as
-//! amended, read through the ICC's sRGB characterisation note at
-//! registry.color.org, updated April 2015.
+//! Matrix/TRC and supported A-to-B input tables share the D50 PCS and sRGB
+//! output conversion. Reverse transforms and unimplemented processing
+//! elements are never substituted with a matrix.
 
+mod lookup;
+
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use glam::Vec2;
@@ -32,7 +14,7 @@ use ocelli_core::exact_f32_integer;
 
 use crate::color::Rgb;
 
-/// The largest profile this parser reads, in bytes.
+/// The admission limit for matrix and tone-curve profiles, in bytes.
 ///
 /// Set from the largest matrix/TRC profile read on the developer host, the
 /// 3,144-byte sRGB profile that ships with macOS, and from the corpus, whose
@@ -46,6 +28,9 @@ use crate::color::Rgb;
 /// before any tag payload is read.
 pub const MAX_PROFILE_BYTES: usize = 16_384;
 
+/// Hard encoded ICC profile limit for lookup-table and matrix paths.
+pub const MAX_LOOKUP_PROFILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Why a profile outside the subset is not applied.
 ///
 /// Each variant names one kind, so a caller can state what a frame asked for
@@ -57,8 +42,10 @@ pub enum IccError {
     UnsupportedClass,
     /// The data colour space is not `RGB `, ICC.1:2022 Table 19.
     UnsupportedColourSpace,
-    /// The PCS is not `XYZ `. A `Lab ` PCS is the named case.
+    /// The selected transform cannot interpret the declared PCS.
     UnsupportedPcs,
+    /// The requested rendering intent needs unavailable adaptation.
+    UnsupportedIntent,
     /// The profile carries a lookup-table tag, so the matrix would not be
     /// the transform it asks for.
     LookupTableProfile,
@@ -93,23 +80,24 @@ pub enum RenderingIntent {
     IccAbsoluteColorimetric,
 }
 
-/// A parsed profile of the subset.
+/// A parsed RGB input or display profile.
 ///
-/// The tone curves and the colourants are owned. The product of the PCS to
-/// sRGB matrix and the colourant matrix is computed once here, at parse, and
-/// [`IccTransform`] carries it.
+/// Owns the profile's conversion data. The matrix model combines the profile
+/// colourants with the PCS-to-sRGB matrix at parse time. The lookup model
+/// retains its processing stages and PCS encoding for [`IccTransform`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct IccProfile {
-    red: ToneCurve,
-    green: ToneCurve,
-    blue: ToneCurve,
-    /// The product, rows by columns, of [`PCS_TO_SRGB`] and the colourant
-    /// matrix.
-    matrix: [[f32; 3]; 3],
-    /// The header's rendering intent field, raw. The four defined values of
-    /// Table 23 map onto [`RenderingIntent`]. Anything else is reserved and
-    /// stays raw rather than being named as one of them.
+    model: Model,
     intent: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Model {
+    Matrix {
+        curves: [ToneCurve; 3],
+        matrix: [[f32; 3]; 3],
+    },
+    Lookup(Box<lookup::Lookup>),
 }
 
 impl IccProfile {
@@ -144,14 +132,14 @@ impl IccProfile {
         parse_with_matrix(bytes, pcs)
     }
 
-    /// The largest profile [`Self::parse`] reads.
+    /// The encoded limit for the matrix and tone-curve subset.
     #[must_use]
     pub const fn max_bytes() -> usize {
         MAX_PROFILE_BYTES
     }
 
-    /// The header's rendering intent, when it is one of Table 23's four
-    /// defined values. The transform never applies it.
+    /// The declared rendering intent. Forward lookup tags are selected by this
+    /// value. The matrix model shares one media-relative transform.
     #[must_use]
     pub const fn rendering_intent(&self) -> Option<RenderingIntent> {
         match self.intent {
@@ -194,12 +182,21 @@ fn parse_with_matrix(bytes: &[u8], pcs: [[f32; 3]; 3]) -> Result<IccProfile, Icc
     if bytes.get(16..20) != Some(b"RGB ") {
         return Err(IccError::UnsupportedColourSpace);
     }
-    // 7.2.7: the PCS is XYZ. A Lab PCS is the named refusal.
-    if bytes.get(20..24) != Some(b"XYZ ") {
-        return Err(IccError::UnsupportedPcs);
+    let lab = match bytes.get(20..24) {
+        Some(b"XYZ ") => false,
+        Some(b"Lab ") => true,
+        _ => return Err(IccError::UnsupportedPcs),
+    };
+    if bytes.len() > MAX_LOOKUP_PROFILE_BYTES {
+        return Err(IccError::TooLarge);
     }
-    // 7.2.15: the intent, recorded and never applied.
+    // 7.2.15. Absolute colorimetry would require media-white adaptation.
     let intent = u32_at(bytes, 64)?;
+    match intent {
+        0..=2 => {}
+        3 => return Err(IccError::UnsupportedIntent),
+        _ => return Err(IccError::Malformed),
+    }
 
     let count = usize::try_from(u32_at(bytes, 128)?).map_err(|_| IccError::Malformed)?;
     let table_end = 132usize
@@ -218,29 +215,50 @@ fn parse_with_matrix(bytes: &[u8], pcs: [[f32; 3]; 3]) -> Result<IccProfile, Icc
             .map_err(|_| IccError::Malformed)?;
         let offset = usize::try_from(u32_at(bytes, at + 4)?).map_err(|_| IccError::Malformed)?;
         let size = usize::try_from(u32_at(bytes, at + 8)?).map_err(|_| IccError::Malformed)?;
-        if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
+        if offset < table_end
+            || !offset.is_multiple_of(4)
+            || offset.checked_add(size).is_none_or(|end| end > bytes.len())
+        {
             return Err(IccError::Malformed);
         }
         tags.push((signature, offset, size));
     }
 
-    // The operator's answer to question 2, before the matrix tags are
-    // even looked for, so a profile carrying both is named a
-    // lookup-table profile and not a missing-tag one.
-    const LOOKUP_TABLE_TAGS: [[u8; 4]; 7] = [
-        *b"A2B0", *b"A2B1", *b"A2B2", *b"D2B0", *b"D2B1", *b"D2B2", *b"D2B3",
-    ];
+    tags.sort_unstable_by_key(|(tag, _, _)| *tag);
     if tags
-        .iter()
-        .any(|(signature, _, _)| LOOKUP_TABLE_TAGS.contains(signature))
+        .array_windows::<2>()
+        .any(|[(left, _, _), (right, _, _)]| left == right)
     {
-        return Err(IccError::LookupTableProfile);
+        return Err(IccError::Malformed);
     }
-    // The size refusal applies to what is actually parsed. The header
-    // and the tag table above are read from any length, which is what
-    // lets a profile too large for the constant be named for what it is,
-    // a lookup-table profile above all, before the size is held against
-    // it. Everything below reads tag payloads.
+    tags.sort_unstable_by_key(|(_, offset, size)| (*offset, *size));
+    if tags
+        .array_windows::<2>()
+        .any(|[(_, left, left_size), (_, right, right_size)]| {
+            (*left, *left_size) != (*right, *right_size) && left + left_size > *right
+        })
+    {
+        return Err(IccError::Malformed);
+    }
+
+    let carries_lookup = tags.iter().any(|(tag, _, _)| {
+        matches!(
+            tag,
+            b"A2B0" | b"A2B1" | b"A2B2" | b"D2B0" | b"D2B1" | b"D2B2" | b"D2B3"
+        )
+    });
+    if carries_lookup {
+        let model = lookup::from_profile(bytes, &tags, intent, lab, pcs)?;
+        return Ok(IccProfile {
+            model: Model::Lookup(Box::new(model)),
+            intent,
+        });
+    }
+    if lab {
+        return Err(IccError::UnsupportedPcs);
+    }
+    // The encoded limits depend on the profile model. The header and the
+    // bounded directory above identify it before reading the payload.
     if bytes.len() > MAX_PROFILE_BYTES {
         return Err(IccError::TooLarge);
     }
@@ -255,34 +273,26 @@ fn parse_with_matrix(bytes: &[u8], pcs: [[f32; 3]; 3]) -> Result<IccProfile, Icc
     let blue = trc_curve(bytes, required_tag(&tags, b"bTRC")?)?;
 
     Ok(IccProfile {
-        red,
-        green,
-        blue,
-        matrix: product(&pcs, &colourants),
+        model: Model::Matrix {
+            curves: [red, green, blue],
+            matrix: product(&pcs, &colourants),
+        },
         intent,
     })
 }
 
-/// The executable transform: the three tone curves, the one `f32` matrix and
-/// the per-code tables built once per held frame.
+/// A parsed RGB transform, with per-code tables for matrix curves when
+/// prepared for a held frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IccTransform {
-    red: ToneCurve,
-    green: ToneCurve,
-    blue: ToneCurve,
-    /// The product of [`PCS_TO_SRGB`] and the colourant matrix, computed at
-    /// parse.
-    matrix: [[f32; 3]; 3],
+    model: Model,
     tables: Option<TrcTables>,
 }
 
 impl From<IccProfile> for IccTransform {
     fn from(profile: IccProfile) -> Self {
         Self {
-            red: profile.red,
-            green: profile.green,
-            blue: profile.blue,
-            matrix: profile.matrix,
+            model: profile.model,
             tables: None,
         }
     }
@@ -313,9 +323,16 @@ impl IccTransform {
     /// At most three tables of 65,536 `f32` entries, 768 KiB, which
     /// [`Self::heap_bytes`] measures.
     pub(crate) fn tabulated(mut self, depths: &[u16; 3]) -> Self {
-        let red = tabulate(&self.red, depths[0]);
-        let green = tabulate(&self.green, depths[1]);
-        let blue = tabulate(&self.blue, depths[2]);
+        let Model::Matrix {
+            curves: [r, g, b], ..
+        } = &self.model
+        else {
+            return self;
+        };
+        let [rd, gd, bd] = *depths;
+        let red = tabulate(r, rd);
+        let green = tabulate(g, gd);
+        let blue = tabulate(b, bd);
         // The per-channel tables are `Option`s: a palette's declared depth
         // can differ per channel, and an impossible depth builds no table.
         self.tables = Some(TrcTables { red, green, blue });
@@ -328,9 +345,9 @@ impl IccTransform {
     /// The folder viewer charges that total before admitting a held frame.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        let curve = |curve: &ToneCurve| match curve {
-            ToneCurve::Table { entries, .. } => entries.capacity() * size_of::<f32>(),
-            _ => 0,
+        let curves = match &self.model {
+            Model::Matrix { curves, .. } => curves,
+            Model::Lookup(lookup) => return size_of::<lookup::Lookup>() + lookup.heap_bytes(),
         };
         let table = |table: &Option<TrcTables>| {
             table
@@ -343,7 +360,21 @@ impl IccTransform {
                 })
                 .unwrap_or(0)
         };
-        curve(&self.red) + curve(&self.green) + curve(&self.blue) + table(&self.tables)
+        curves.iter().map(ToneCurve::heap_bytes).sum::<usize>() + table(&self.tables)
+    }
+
+    /// Convert a device RGB8 triple into encoded display sRGB bytes.
+    #[must_use]
+    pub fn rgb8(&self, [r, g, b]: [u8; 3]) -> [u8; 3] {
+        let encoded = self.apply(
+            Rgb {
+                r: f32::from(r),
+                g: f32::from(g),
+                b: f32::from(b),
+            },
+            [8; 3],
+        );
+        [encoded.r, encoded.g, encoded.b].map(rgb8_code)
     }
 
     /// One device triple through the tone curves, the matrix and the sRGB
@@ -389,34 +420,50 @@ impl IccTransform {
     /// The tone curves, then the matrix rows. The body of both `apply` and
     /// the featured `linear`.
     fn linear_values(&self, device: Rgb, depths: [u16; 3]) -> [f32; 3] {
+        let (curves, matrix) = match &self.model {
+            Model::Matrix { curves, matrix } => (curves, matrix),
+            Model::Lookup(lookup) => return lookup.linear_rgb(device, depths),
+        };
+        let [red, green, blue] = curves;
         let tables = self.tables.as_ref();
         let normalised = Rgb {
             r: channel_value(
-                &self.red,
+                red,
                 device.r,
                 depths[0],
                 tables.and_then(|t| t.red.as_ref()),
             ),
             g: channel_value(
-                &self.green,
+                green,
                 device.g,
                 depths[1],
                 tables.and_then(|t| t.green.as_ref()),
             ),
             b: channel_value(
-                &self.blue,
+                blue,
                 device.b,
                 depths[2],
                 tables.and_then(|t| t.blue.as_ref()),
             ),
         };
-        let matrix = &self.matrix;
         [
             matrix[0][0] * normalised.r + matrix[0][1] * normalised.g + matrix[0][2] * normalised.b,
             matrix[1][0] * normalised.r + matrix[1][1] * normalised.g + matrix[1][2] * normalised.b,
             matrix[2][0] * normalised.r + matrix[2][1] * normalised.g + matrix[2][2] * normalised.b,
         ]
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn rgb8_code(encoded: f32) -> u8 {
+    // The encoded display range is bounded. Round once at the byte boundary.
+    let bounded = encoded.clamp(0.0, 255.0);
+    let floor = Vec2::splat(bounded).floor().x;
+    let low = floor as u8;
+    let fraction = bounded - floor;
+    low.saturating_add(u8::from(
+        fraction > 0.5 || (fraction >= 0.5 && low % 2 == 1),
+    ))
 }
 
 /// The PCS D50 to linear sRGB matrix.
@@ -484,6 +531,10 @@ pub fn cie_lab_to_linear_srgb(lab: [u16; 3]) -> [f32; 3] {
     let l_star = f32::from(lab[0]) * 100.0 / 65_535.0;
     let a_star = f32::from(lab[1]) * 255.0 / 65_535.0 - 128.0;
     let b_star = f32::from(lab[2]) * 255.0 / 65_535.0 - 128.0;
+    xyz_to_linear_srgb(&PCS_TO_SRGB, lab_to_xyz([l_star, a_star, b_star]))
+}
+
+fn lab_to_xyz([l_star, a_star, b_star]: [f32; 3]) -> [f32; 3] {
     let fy = (l_star + 16.0) / 116.0;
     let fx = a_star / 500.0 + fy;
     let fz = fy - b_star / 200.0;
@@ -504,11 +555,16 @@ pub fn cie_lab_to_linear_srgb(lab: [u16; 3]) -> [f32; 3] {
     let x = inverse(fx) * 0.964_22;
     let y = inverse(fy);
     let z = inverse(fz) * 0.825_21;
-    [
-        PCS_TO_SRGB[0][0] * x + PCS_TO_SRGB[0][1] * y + PCS_TO_SRGB[0][2] * z,
-        PCS_TO_SRGB[1][0] * x + PCS_TO_SRGB[1][1] * y + PCS_TO_SRGB[1][2] * z,
-        PCS_TO_SRGB[2][0] * x + PCS_TO_SRGB[2][1] * y + PCS_TO_SRGB[2][2] * z,
-    ]
+    [x, y, z]
+}
+
+fn xyz_to_linear_srgb(matrix: &[[f32; 3]; 3], xyz: [f32; 3]) -> [f32; 3] {
+    matrix.map(|row| {
+        row.into_iter()
+            .zip(xyz)
+            .map(|(left, right)| left * right)
+            .sum()
+    })
 }
 
 /// The matrix product with the colourants as columns, ICC.1:2022 Annex F.3.
@@ -540,6 +596,13 @@ enum ToneCurve {
 }
 
 impl ToneCurve {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Table { entries, .. } => entries.capacity() * size_of::<f32>(),
+            _ => 0,
+        }
+    }
+
     /// The curve at `x`, which the caller has clamped into the domain of
     /// 0.0 to 1.0.
     fn evaluate(&self, x: f32) -> f32 {
@@ -586,19 +649,31 @@ enum Parametric {
 }
 
 impl Parametric {
+    /// The active power branch has a positive exponent and a real base.
+    fn valid(self) -> bool {
+        match self {
+            Self::Type0 { g } => g > 0.0,
+            Self::Type1 { g, a, .. } | Self::Type2 { g, a, .. } => g > 0.0 && a > 0.0,
+            Self::Type3 { g, a, b, d, .. } | Self::Type4 { g, a, b, d, .. } => {
+                let start = d.max(0.0);
+                d > 1.0 || (g > 0.0 && (a * start + b).min(a + b) >= 0.0)
+            }
+        }
+    }
+
     fn evaluate(&self, x: f32) -> f32 {
         match *self {
             Parametric::Type0 { g } => powf(x, g),
             Parametric::Type1 { g, a, b } => {
                 if x >= -b / a {
-                    powf(a * x + b, g)
+                    powf((a * x + b).max(0.0), g)
                 } else {
                     0.0
                 }
             }
             Parametric::Type2 { g, a, b, c } => {
                 if x >= -b / a {
-                    powf(a * x + b, g) + c
+                    powf((a * x + b).max(0.0), g) + c
                 } else {
                     c
                 }
@@ -708,6 +783,9 @@ fn trc_curve(bytes: &[u8], (offset, size): (usize, usize)) -> Result<ToneCurve, 
                 1 => {
                     let entry = u16_at(bytes, offset + 12)?;
                     // 10.6: one entry is a gamma, encoded as a u8Fixed8Number.
+                    if entry == 0 {
+                        return Err(IccError::UnsupportedCurve);
+                    }
                     Ok(ToneCurve::Gamma(f32::from(entry) / 256.0))
                 }
                 _ => {
@@ -778,6 +856,9 @@ fn trc_curve(bytes: &[u8], (offset, size): (usize, usize)) -> Result<ToneCurve, 
                     f: parameters[6],
                 },
             };
+            if !curve.valid() {
+                return Err(IccError::UnsupportedCurve);
+            }
             Ok(ToneCurve::Parametric(curve))
         }
         _ => Err(IccError::UnsupportedCurve),

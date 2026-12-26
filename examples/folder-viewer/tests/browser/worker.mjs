@@ -911,13 +911,18 @@ async function main() {
       "the applied profile draws the sRGB rows, icc.rs:339 to :343");
     console.log("AC22: the applied gamma-1.0 sRGB profile draws 38, 137, 188, 225, 255 against the plain twin's device codes");
 
-    // AC23, the refused kinds. A lookup-table profile, a CMYK device space
-    // and a Lab PCS each still draw device RGB and the panel names the
+    // Little CMS 2.20, transicc -v0 -s -q -t1, with the F-240 input fixture.
+    await showRemote(page, ICC_LUT);
+    assert.deepEqual(await remoteBandPixels(page), [39, 139, 190, 228, 255],
+      "F-145: the Wasm stack applies the lookup profile");
+    await page.waitForFunction(() => remoteOwner?.publishedFacts?.icc === 1);
+
+    // AC23, the refused kinds. A CMYK device space and a header with
+    // Lab PCS but no applicable lookup table draw device RGB. The panel names the
     // kind with the local route's own D-30 sentence, iccWarning, keyed by
     // the record's icc_kind column. The kind column is read off the
     // published facts, so a wrong kind number is red beside the sentence.
     for (const [uid, kind, kindName] of [
-      [ICC_LUT, 1, "lookup-table"],
       [ICC_SPACE, 9, "unsupported-colour-space"],
       [ICC_LAB, 10, "Lab PCS"]
     ]) {
@@ -929,7 +934,7 @@ async function main() {
         icc: remoteOwner.publishedFacts.icc, kind: remoteOwner.publishedFacts.iccKind }));
       assert.deepEqual(record, { icc: 2, kind }, `${kindName}: the record's icc columns`);
     }
-    console.log("AC23: lookup-table, unsupported-colour-space and Lab PCS draw device RGB and the panel names each kind");
+    console.log("AC23: unsupported-colour-space and Lab PCS without an input transform draw device RGB and name each kind");
 
     // -----------------------------------------------------------------
     // F-300 AC3 and AC19. The padding-unreadable instance's own automatic

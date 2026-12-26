@@ -141,6 +141,9 @@ For compatible microscopy series, choose **Open whole slide** after
 selecting the series. Use **Pan**, **Zoom**, and **Fit** in Navigate.
 The archive must provide DICOM JSON series metadata and native 8-bit
 RGB or MONOCHROME2 frames through WADO-RS.
+Compatible optical-path ICC profiles are converted to sRGB for display.
+Open **Inspect** for the visible slide's profile status. Colour stacks
+also apply compatible embedded matrix and lookup-table profiles.
 
 To read two studies side by side, enter an exact **Patient ID** and an
 optional **Study date or range** in the DICOMweb panel. Choose **Current**

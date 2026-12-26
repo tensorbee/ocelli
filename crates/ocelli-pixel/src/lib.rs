@@ -38,7 +38,8 @@ pub use color::{
 };
 pub use error::PixelError;
 pub use icc::{
-    IccError, IccProfile, IccTransform, RenderingIntent, cie_lab_to_linear_srgb, encode_srgb,
+    IccError, IccProfile, IccTransform, MAX_LOOKUP_PROFILE_BYTES, RenderingIntent,
+    cie_lab_to_linear_srgb, encode_srgb,
 };
 pub use image_plane::{
     DIRECTION_COSINE_TOLERANCE, ImageDimensions, ImageOrientationPatient, ImagePlane,

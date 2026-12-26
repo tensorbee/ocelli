@@ -352,7 +352,7 @@ const U64_MAX = 0xffff_ffff_ffff_ffffn;
 /** `writeStack`'s own key-count bound. */
 const STACK_KEY_LIMIT = 4194304;
 const ICC_KIND_MIN = 1;
-const ICC_KIND_MAX = 15;
+const ICC_KIND_MAX = 16;
 
 // Install the receiver before the first top-level await. Messages can
 // arrive while the leaf imports are pending. Keep their transferred bodies
