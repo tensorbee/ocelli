@@ -2346,6 +2346,9 @@ fn digests_of(prepared: &[Prepared]) -> BTreeMap<String, String> {
 
 fn rewrite_run(reference: &Value, written: &BTreeMap<String, String>) -> Value {
     let mut json = reference.clone();
+    if let Some(object) = json.as_object_mut() {
+        object.remove("referenceCapture");
+    }
     if let Some(rows) = json.get_mut("rows").and_then(Value::as_array_mut) {
         rows.retain(|row| keep_row(row, written));
     }
@@ -2499,6 +2502,16 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{CurrentPaths, produce_current};
+
+    #[test]
+    fn current_candidates_do_not_inherit_reference_capture_identity() {
+        let source = serde_json::json!({
+            "referenceCapture": {"version": 1}, "rows": [], "volumes": [],
+        });
+        let candidate = super::rewrite_run(&source, &std::collections::BTreeMap::new());
+        assert!(candidate.get("referenceCapture").is_none());
+        assert!(source.get("referenceCapture").is_some());
+    }
 
     // Synthetic Part 10 fixtures, not corpus-derived. PS3.3 C.7.6.3.1.5:
     // four entries starting at stored value 10, with clamping at both ends.

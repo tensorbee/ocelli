@@ -604,7 +604,7 @@ Radiology and pathology in one scene graph, sharing one annotation coordinate mo
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
 | F-334 | E2.10 | S82.1 | Diagnose CPU and GPU stack differences by image region | Test | 1w | F-011, F-045 | done |
-| F-335 | E2.11 | S82.1 | Prepare the cross-machine reference determinism comparison | Test | 1w | F-010, F-015 | pending |
+| F-335 | E2.11 | S82.1 | Prepare the cross-machine reference determinism comparison | Test | 1w | F-010, F-015 | done |
 
 ### Roadmap, Phase 2 and Phase 3
 

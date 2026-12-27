@@ -55,7 +55,7 @@ function matchesInternalFailure(fault, output) {
  * @param {string|null} only run just this fault
  * @returns {Promise<{ok: boolean, problems: string[], observed: object[]}>}
  */
-export async function runSelfTest(only = null) {
+export async function runSelfTest(only = null, chromiumExecutable = null) {
   if (only !== null && !Object.hasOwn(FAULTS, only)) {
     // A filter that selects nothing would otherwise leave `problems` empty and
     // report "every one caught" having caught none, which is the shape this
@@ -81,7 +81,10 @@ export async function runSelfTest(only = null) {
       }
       process.stdout.write(`fault ${name}: ${fault.what}\n`);
       const result = await runDriver(
-        ["--inject", name, "--rows", fault.row, "--out", join(scratch, name)],
+        [
+          "--inject", name, "--rows", fault.row, "--out", join(scratch, name),
+          ...(chromiumExecutable ? ["--chromium-executable", chromiumExecutable] : []),
+        ],
         cwd,
       );
       const output = `${result.stdout}\n${result.stderr}`;

@@ -1,6 +1,6 @@
 # The comparator, the oracle's judging half
 
-**F-IDs that contributed:** F-011, F-012, F-013, F-015, F-X012, F-X003, F-103, F-X021, F-322, F-334
+**F-IDs that contributed:** F-011, F-012, F-013, F-015, F-X012, F-X003, F-103, F-X021, F-322, F-334, F-335
 **Last updated:** 2026-12-27
 
 HLD section 11 says the harness "pushes the same study through both stacks and
@@ -1398,3 +1398,26 @@ paired view. The set of paired views includes frames whose existing
 comparison was unmeasured or failed. The command reports observations
 without applying a tolerance. Its successful exit means a report could be
 generated. Use the existing `compare gate` separately for a gate verdict.
+
+### Measure two complete reference captures
+
+```bash
+bin/ocelli.sh compare reference-determinism --reference RUN_A --candidate RUN_B
+```
+
+The argument names locate two reference captures. Either order yields the
+same aggregate JSON. Both captures need matching input digests, package
+pins, page assets, declaration inventories and canvas layouts. Each must record two
+matching local passes, with observed SwiftShader WebGL2 for the stack and
+volume. The comparator verifies declared frame digests against read-back
+bytes. It requires different recorded hosts and different observed Chromium
+builds. These are preconditions for the experiment. Supply physical-host
+provenance separately.
+
+The report includes two versioned environment fingerprints, input digests,
+counts of byte-identical and differing views, and absolute channel
+differences for the RGBA lanes. The fingerprints include the recorded OS,
+architecture, Node and Playwright versions, pinned packages and observed page
+environment. Hostnames and local paths are excluded from the report. This
+command measures a pair. The normal Ocelli candidate comparison is the
+`compare gate` command with its existing profile.

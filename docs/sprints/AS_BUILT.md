@@ -11522,3 +11522,48 @@ changed in the interior and rim. The separate bounded pair gate returned
 45 pass, 26 fail, 31 unmeasured and two absent. F-X003 retains the remaining
 cross-tier and performance acceptance. The synthetic alpha check failed
 when the fourth lane was skipped and passed after restoration.
+
+## F-335, Prepare the cross-machine reference determinism comparison
+
+**Delivered.** Capture the actual Chromium build and browser environment for
+stack and volume. Parse and hash the same reference inputs, and render
+from a private build. Compare two complete compatible reference captures
+symmetrically. The descriptive report contains environment fingerprints,
+input digests and aggregate RGBA differences. Candidate writers clear the
+reference capture identity.
+
+**HLD sections implemented.** Section 11 and decision D14, using the
+existing tolerance policy without introducing a cross-machine verdict.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-oracle` and its Playwright reference
+runner.
+
+**Tests added.** Complete synthetic bundles exercise symmetry, matching
+failures, digest and scope refusal, and same-host and same-build refusal.
+The Node suite exercises snapshot digests and Chromium cleanup. Both
+candidate writers have a capture-identity regression.
+
+**Fixture provenance.** Synthetic in-memory and on-disk RGBA plus the
+existing approved corpus in the actual pinned browser. No new DICOM
+arithmetic or fixture.
+
+**Tier coverage.** Real Chromium with SwiftShader WebGL2 for the reference.
+The pinned Chromium capture on the Mac read back 124 stack frames and nine
+reformats, identically across local repeats. Chrome 159 captured ten
+synthetic stacks and three reformats on the alternate route. Its separate
+full attempt correctly failed the pinned refusal register.
+
+**LLD updated.** Oracle capture inputs and Chromium selection, comparator
+preconditions and output.
+
+**User-facing documentation.** No change. This is internal developer
+validation tooling.
+
+**Verification.** CLI reports from synthetic runs in both argument orders
+matched byte for byte. Two out of three synthetic views were byte identical.
+A copy of the Mac's complete pinned capture was refused without producing a
+report. A mutation that weakened hostname normalization failed the
+same-host regression. F-X011 retains the independent physical-host
+experiment, remaining measurements and publication.

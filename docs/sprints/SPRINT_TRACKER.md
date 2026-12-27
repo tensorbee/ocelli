@@ -363,3 +363,4 @@ The operator's Chrome observations were recorded as passed on 2026-11-10: F-208 
 | F-148 | Cross-modality annotation correlation | S81 | 12w | not measured | 2026-12-26 |
 | F-149 | Multi-server data sources within one study | S82 | 8w | not measured | 2026-12-26 |
 | F-334 | Diagnose CPU and GPU stack differences by image region | S82.1 | 1w | not measured | 2026-12-27 |
+| F-335 | Prepare the cross-machine reference determinism comparison | S82.1 | 1w | not measured | 2026-12-27 |

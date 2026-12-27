@@ -24,13 +24,17 @@ this or measures a pair of genuinely comparable runs.
 
 ## Scope, API and compatibility
 
-Record the Playwright package version and observed browser build alongside
-the existing environment of each page. Use the host OS, release,
+Reuse the recorded Playwright package version and record the observed
+browser build for each page. Allow an explicit alternate Chromium
+executable only for a new output under an existing parent. Preserve the pinned reference
+packages and run fault checks with the same executable. Use the host OS, release,
 architecture and Node version, package pins, both page environments with
 user agents, renderer, software rasterizer, backend, DPR and capabilities to
 derive a versioned SHA-256 fingerprint in the comparator. Exclude hostname,
-local paths and timing from the fingerprint. Keep legacy run loading and all
-existing gate rules. The new command requires newly captured records.
+local paths and timing from the fingerprint. Keep legacy run loading and all existing gate rules. The new command
+requires a reference capture format marker. The runner hashes the same
+bytes it parses and serves a private reference page build for each run. Do not propagate that marker
+into rewritten candidate or subset records.
 
 Add `bin/ocelli.sh compare reference-determinism --reference RUN_A
 --candidate RUN_B`. These options locate two reference runs. Their order
@@ -80,10 +84,17 @@ Host tooling only. The reference uses WebGL2 through SwiftShader.
 Ocelli's native CPU, WebGL and WebGPU tier resolution is unchanged. No Wasm
 change, render-loop allocations, new unsafe, parity claim or deviation.
 
-## Documentation and write set
+## LLD impact and write set
 
-The reference runner, comparator binary or colocated module, their tests,
-`docs/lld/oracle.md` and `docs/lld/comparator.md` and shared sprint records.
+The reference runner, comparator binary and colocated module, candidate
+bundle writers, their tests,
+`docs/lld/oracle.md`, `docs/lld/comparator.md`, the refusal catalogue and its
+generated runbook and budget, and shared sprint records.
+
+## User-facing documentation impact
+
+No change. The command and capture flags belong to the developer oracle
+and comparator guides. They have no viewer or package consumer.
 
 ## Open questions
 

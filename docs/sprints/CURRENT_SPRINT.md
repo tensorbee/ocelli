@@ -8,7 +8,7 @@
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
 | F-334 | E2.10 | Diagnose CPU and GPU stack differences by image region | Test | 1w | done |
-| F-335 | E2.11 | Prepare the cross-machine reference determinism comparison | Test | 1w | pending |
+| F-335 | E2.11 | Prepare the cross-machine reference determinism comparison | Test | 1w | done |
 
 ## What this sprint is
 

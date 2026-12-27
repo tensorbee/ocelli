@@ -19797,7 +19797,9 @@ GUARDS: tuple[Guard, ...] = (
                 "refusals that keep the rasteriser honest. The opt-in stable "
                 "reference also refuses incomplete invocation, drift in the "
                 "approved corpus or policies, and mismatched built, served "
-                "or browser-reported reference identity.",
+                "or browser-reported reference identity. F-335 refuses an "
+                "alternate Chromium targeting the standing output or using "
+                "a different software renderer or backend.",
         claims=("*",),
         covered_by=("tools/oracle/src/faults.mjs (23 injected faults, replayed "
                     "by tools/oracle/tests/faults.mjs on every `oracle` gate)",
@@ -19817,7 +19819,10 @@ GUARDS: tuple[Guard, ...] = (
               "the stable-mode admission refusals. The opted-in full "
               "development capture checks dataset, policy, build, served "
               "assets and browser identity at their actual acquisition "
-              "boundaries. Those checks do not extend the fault inventory.",
+              "boundaries. F-335 adds two sites, growing the census from "
+              "34 to 36. The argument suite drives alternate output and "
+              "renderer refusals directly. These checks do not extend the "
+              "browser fault inventory.",
     ),
     Guard(
         id="oracle.page",
