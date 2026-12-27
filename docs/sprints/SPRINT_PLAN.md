@@ -1282,6 +1282,21 @@ it.
 |------|----------|-------|-------|-----|
 | F-149 | E35.7 | Multi-server data sources within one study | Rust | 8w |
 
+### M24, Local render validation follow-up
+
+Make local stack discrepancies diagnosable and prepare a repeatable reference comparison across machines.
+
+_S82.1 to S82.1, 2 stories, 2 engineer-weeks._
+
+#### Sprint S82.1
+
+**Goal**: Diagnose CPU and GPU stack differences by image region, Prepare the cross-machine reference determinism comparison.
+
+| F-ID | Epic ref | Story | Layer | Est |
+|------|----------|-------|-------|-----|
+| F-334 | E2.10 | Diagnose CPU and GPU stack differences by image region | Test | 1w |
+| F-335 | E2.11 | Prepare the cross-machine reference determinism comparison | Test | 1w |
+
 ## S16 audit intake, 2026-10-18
 
 F-X022 and F-X023 add 3 estimated engineer-weeks to S16's existing 14.

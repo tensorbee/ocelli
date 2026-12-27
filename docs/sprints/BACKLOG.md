@@ -599,6 +599,13 @@ Radiology and pathology in one scene graph, sharing one annotation coordinate mo
 | F-148 | E35.6 | S81 | Cross-modality annotation correlation | Rust | 12w | F-147 | done |
 | F-149 | E35.7 | S82 | Multi-server data sources within one study | Rust | 8w | F-144 | done |
 
+### M24, Local render validation follow-up
+
+| F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
+|------|----------|--------|-------|-------|-----|------------|--------|
+| F-334 | E2.10 | S82.1 | Diagnose CPU and GPU stack differences by image region | Test | 1w | F-011, F-045 | pending |
+| F-335 | E2.11 | S82.1 | Prepare the cross-machine reference determinism comparison | Test | 1w | F-010, F-015 | pending |
+
 ### Roadmap, Phase 2 and Phase 3
 
 Tracked, unscheduled. No sprint is assigned and no milestone claims

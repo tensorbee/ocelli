@@ -1,42 +1,39 @@
-# Current sprint, S82
+# Current sprint, S82.1
 
-**Milestone**: M18, Whole-slide imaging and the unified scene graph.
-**Branch**: `sprint/s82`
-**Opened**: 2026-12-26
-**Goal**: Multi-server data sources within one study.
+**Milestone**: M24, Local render validation follow-up.
+**Branch**: `sprint/s82.1`
+**Opened**: 2026-12-27
+**Goal**: Make local stack discrepancies diagnosable and prepare a repeatable reference comparison across machines.
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-149 | E35.7 | Multi-server data sources within one study | Rust | 8w | done |
+| F-334 | E2.10 | Diagnose CPU and GPU stack differences by image region | Test | 1w | pending |
+| F-335 | E2.11 | Prepare the cross-machine reference determinism comparison | Test | 1w | pending |
 
 ## What this sprint is
 
-Allow one study in the Folder viewer to use images, annotations and AI
-results from separate DICOMweb servers. Keep study-source selection with
-the existing source controls. If the viewer reports the active image's
-source, show it in Inspect.
+Run the existing CPU and physical GPU stack paths on this Mac, account for
+which views they can compare, and locate differences within the image or
+letterbox. Build the instrument for pairing complete reference runs and prove
+its refusal and measurement paths locally.
 
 ## What is carried in
 
-S81 closed at tag `s81` with F-148 complete. Mixed Compare supports point
-correlation through a matching registration file or a manual point pair.
-F-152 and F-153 remain deferred.
+S82 closed at tag `s82` with F-149 complete. F-X003 retains its remaining
+tier agreement and representative GPU-less timing work. F-X011 retains the
+second physical host experiment and publication. F-223 needs the approved
+migration corpus and operator publication. F-152 and F-153 remain deferred.
+F-311 needs real Linux hardware-video playback. Docker Desktop on this Mac
+does not expose the required Linux render device.
 
 ## Dependency order
 
-F-149 depends on DICOMweb frame retrieval and tile caching, delivered by
-F-144 in S77.
-
-## The defect class this sprint is exposed to
-
-When objects or responses come from different servers, a cache or late
-response can attach an image, annotation or AI result to the wrong study
-or viewport if it loses the identity of its source.
+Both stories use existing oracle infrastructure and run serially because
+they share the comparison tools and the local verification resources.
 
 ## What done means
 
-Use the Folder viewer to open one study backed by separate synthetic
-DICOMweb endpoints for images, annotations and AI results. Verify source
-selection and ownership through the relevant viewer controls. Exercise
-source changes and an unavailable source, then update the capability
-matrix and standing browser acceptance.
+Produce and compare both bounded stack runs on this Mac. Capture a complete
+two-pass Chromium reference with its environment and verify that the
+reference comparator refuses a repeat of this machine and measures
+comparable synthetic runs. Pass the equipped sprint gates.
