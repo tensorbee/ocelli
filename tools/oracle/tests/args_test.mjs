@@ -10,13 +10,15 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { chromium } from "playwright";
 
-import { DEFAULT_OUT, freshReformatProblems, hasStableDraw, parseArgs, runOracle } from "../run.mjs";
+import { DEFAULT_OUT, assertReferenceEnvironment, freshReformatProblems, hasStableDraw, openPage, parseArgs, readReferenceDeclarations, runOracle } from "../run.mjs";
 import { buildStablePage } from "../build-stable-page.mjs";
 import { FAULTS, faultedParams } from "../src/faults.mjs";
 import { resolveVoi } from "../src/voi.mjs";
@@ -54,6 +56,101 @@ test("each --no- flag turns off exactly its own check", () => {
   assert.equal(parseArgs(["--no-metadata-check"]).metadataCheck, false);
   assert.equal(parseArgs(["--no-self-test"]).selfTest, false);
   assert.equal(parseArgs(["--once"]).once, true);
+});
+
+test("alternate Chromium uses an explicit executable and a fresh separate output", async () => {
+  const out = await mkdtemp(join(tmpdir(), "oracle-alternate-existing-"));
+  const executable = join(out, "chromium");
+  const selected = ["--chromium-executable", executable];
+  const args = [...selected, "--out", out];
+  try {
+    assert.equal(parseArgs(args).chromiumExecutable, executable);
+    assert.equal(parseArgs([]).chromiumExecutable, null);
+    assert.throws(() => parseArgs(selected), /requires a separate reference output/);
+    assert.throws(() => parseArgs([...selected, "--out", join(DEFAULT_OUT, "alternate")]),
+      /requires a separate reference output/);
+    const sentinel = join(out, "run.json");
+    await writeFile(sentinel, "retained");
+    await assert.rejects(runOracle(args), { code: "EEXIST" });
+    assert.equal(await readFile(sentinel, "utf8"), "retained");
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
+});
+
+test("an alternate Chromium refuses a different renderer or backend", () => {
+  const alternate = parseArgs([
+    "--chromium-executable", join(tmpdir(), "chromium"),
+    "--out", join(tmpdir(), "oracle-alternate-renderer-probe"),
+  ]);
+  const rendering = {
+    renderer: "Synthetic SwiftShader", effectiveRenderBackend: "gpu",
+    softwareRasterizer: true, webgl: true, webgl2: true,
+    useCPURendering: false, devicePixelRatio: 1,
+  };
+  assert.doesNotThrow(() => assertReferenceEnvironment({ rendering }, alternate));
+  for (const changed of [
+    { renderer: "Different software rasterizer" },
+    { effectiveRenderBackend: "cpu" },
+    { webgl: false },
+  ]) {
+    assert.throws(
+      () => assertReferenceEnvironment({ rendering: { ...rendering, ...changed } }, alternate),
+      /alternate Chromium requires the SwiftShader WebGL2 GPU rendering path/,
+    );
+  }
+});
+
+test("reference inputs and recorded digests use the same bytes", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ocelli-oracle-input-"));
+  try {
+    const renderParamsPath = join(directory, "render-params.json");
+    const first = '{"fixture":"first"}';
+    const second = '{"fixture":"second"}';
+    await writeFile(renderParamsPath, first);
+    const captured = await readReferenceDeclarations({ renderParamsPath });
+    await writeFile(renderParamsPath, second);
+    const changed = await readReferenceDeclarations({ renderParamsPath });
+    assert.deepEqual(captured.spec, { fixture: "first" });
+    assert.equal(captured.inputDigests.renderParamsSha256,
+      createHash("sha256").update(first).digest("hex"));
+    assert.deepEqual(changed.spec, { fixture: "second" });
+    assert.notEqual(captured.inputDigests.renderParamsSha256, changed.inputDigests.renderParamsSha256);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("reference page setup closes a launched browser on failure", async (t) => {
+  const setupError = new Error("synthetic navigation failure");
+  let browserCloses = 0;
+  const page = { on() {}, async goto() { throw setupError; } };
+  t.mock.method(chromium, "launch", async () => ({
+    async newContext() { return { async newPage() { return page; } }; },
+    async close() { browserCloses += 1; },
+  }));
+  const which = { document: "index.html" };
+  const params = { canvas: { width: 10, height: 10 } };
+  await assert.rejects(openPage("http://127.0.0.1", params, which, parseArgs([])), setupError);
+  assert.equal(browserCloses, 1);
+});
+
+test("reference page closes its browser even when context shutdown fails", async (t) => {
+  const closeError = new Error("synthetic context shutdown failure");
+  let browserCloses = 0;
+  const page = { on() {}, async goto() {}, async waitForFunction() {}, async evaluate() { return {}; } };
+  t.mock.method(chromium, "launch", async () => ({
+    async newContext() {
+      return { async newPage() { return page; }, async close() { throw closeError; } };
+    },
+    version() { return "151.0.1.2"; },
+    async close() { browserCloses += 1; },
+  }));
+  const which = { document: "index.html" };
+  const params = { canvas: { width: 10, height: 10 } };
+  const session = await openPage("http://127.0.0.1", params, which, parseArgs([]));
+  await assert.rejects(session.close(), closeError);
+  assert.equal(browserCloses, 1);
 });
 
 test("the stable reference is explicit and requires full separate execution", () => {

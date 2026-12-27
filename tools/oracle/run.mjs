@@ -60,7 +60,7 @@
 
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hostname, platform, release, arch, tmpdir } from "node:os";
@@ -71,13 +71,12 @@ import { buildPage, codecPackages, PAGE_DIST } from "./build-page.mjs";
 import {
   CORPUS_DATA,
   digestOf,
-  digestOfManifest,
-  readManifest,
+  MANIFEST_PATH,
+  parseManifest,
   rowId,
 } from "./src/manifest.mjs";
 import {
   canvasScale,
-  readRenderParams,
   colourObservation,
   resolveRenderParams,
   RENDER_PARAMS_PATH,
@@ -91,8 +90,7 @@ import {
   comparePairs,
   frameIdFor,
   measureSubject,
-  readVolumeParams,
-  readVolumeTruth,
+  validateVolumeParams,
   selectSubjects,
   validateVolumeTruth,
 } from "./src/volume.mjs";
@@ -110,7 +108,6 @@ import {
 import {
   claimedRows,
   entryFor,
-  readUnsupported,
   validateRecord,
   UNSUPPORTED_PATH,
 } from "./src/unsupported.mjs";
@@ -216,6 +213,7 @@ export function parseArgs(argv) {
     reportUnsupported: false,
     strictStableDevelopment: false,
     stableInstall: null,
+    chromiumExecutable: null,
   };
   // A flag whose value went missing would otherwise become `undefined` and
   // surface much later as an unrelated error, which is the shape of failure
@@ -272,6 +270,9 @@ export function parseArgs(argv) {
       case "--strict-stable-development":
         options.strictStableDevelopment = true;
         break;
+      case "--chromium-executable":
+        options.chromiumExecutable = resolve(value(++index, arg));
+        break;
       case "--stable-install":
         options.stableInstall = resolve(value(++index, arg));
         break;
@@ -291,6 +292,10 @@ export function parseArgs(argv) {
       !options.unit || !options.metadataCheck || !options.selfTest ||
       isInside(options.out, DEFAULT_OUT) || isInside(options.out, PAGE_DIST))) {
     throw new Error("--strict-stable-development requires --stable-install, a fresh separate --out and all checks");
+  }
+  if (options.chromiumExecutable && (options.strictStableDevelopment ||
+      isInside(options.out, DEFAULT_OUT) || isInside(options.out, PAGE_DIST))) {
+    throw new Error("--chromium-executable requires a separate reference output and the pinned reference packages");
   }
   if (options.stableInstall && !options.strictStableDevelopment) {
     throw new Error("--stable-install requires --strict-stable-development");
@@ -334,6 +339,8 @@ export function parseArgs(argv) {
 const USAGE = `bin/ocelli.sh oracle [options]
 
   --out <dir>            where reference output goes (default tools/oracle/out)
+  --chromium-executable <file>
+                         alternate Chromium, requires new --out under an existing parent
   --colour-observation <id>  one declared AC20 case, requires separate --out
   --rows <substring>     only rows whose manifest path contains this. Requires
                          --out, because a subset must not become the output
@@ -627,57 +634,68 @@ function installStableDrawWitness() {
   };
 }
 
-async function openPage(origin, params, which, stable = false) {
-  const browser = await chromium.launch({ args: CHROMIUM_ARGS });
-  const context = await browser.newContext({
-    deviceScaleFactor: 1,
-    viewport: {
-      width: params.canvas.width + 64,
-      height: params.canvas.height + 64,
-    },
+export async function openPage(origin, params, which, options) {
+  const browser = await chromium.launch({
+    args: CHROMIUM_ARGS,
+    ...(options.chromiumExecutable ? { executablePath: options.chromiumExecutable } : {}),
   });
-  const page = await context.newPage();
-  if (stable) await page.addInitScript(installStableDrawWitness);
-
-  const console_ = [];
-  page.on("console", (message) => {
-    console_.push(`[${which.document}] [${message.type()}] ${message.text()}`);
-  });
-  page.on("pageerror", (error) => {
-    console_.push(`[${which.document}] [pageerror] ${String(error?.message ?? error)}`);
-  });
-
-  await page.goto(`${origin}/${which.document}`, { waitUntil: "load" });
-  await page.waitForFunction(`window.${which.loadedFlag} === true`, null, {
-    timeout: 60_000,
-  });
-
-  // `globalThis` and not `window`, deliberately. This arrow function is
-  // written in a node file and executed in the browser, and naming the ambient
-  // object the way both agree on keeps `no-undef` able to catch a node-side
-  // file that reaches for a browser global by mistake.
-  const environment = await page.evaluate(
-    ([api, setup]) => globalThis[api].ready(setup),
-    [
-      which.api,
-      {
-        canvas: params.canvas,
-        background: params.background,
-        wasmBasePath: `${origin}/wasm/`,
+  try {
+    const context = await browser.newContext({
+      deviceScaleFactor: 1,
+      viewport: {
+        width: params.canvas.width + 64,
+        height: params.canvas.height + 64,
       },
-    ],
-  );
+    });
+    const page = await context.newPage();
+    if (options.strictStableDevelopment) await page.addInitScript(installStableDrawWitness);
 
-  return {
-    page,
-    api: which.api,
-    environment,
-    console: console_,
-    close: async () => {
-      await context.close();
+    const console_ = [];
+    page.on("console", (message) => {
+      console_.push(`[${which.document}] [${message.type()}] ${message.text()}`);
+    });
+    page.on("pageerror", (error) => {
+      console_.push(`[${which.document}] [pageerror] ${String(error?.message ?? error)}`);
+    });
+
+    await page.goto(`${origin}/${which.document}`, { waitUntil: "load" });
+    await page.waitForFunction(`window.${which.loadedFlag} === true`, null, {
+      timeout: 60_000,
+    });
+
+    // `globalThis` and not `window`, deliberately. This arrow function is
+    // written in a node file and executed in the browser, and naming the ambient
+    // object the way both agree on keeps `no-undef` able to catch a node-side
+    // file that reaches for a browser global by mistake.
+    const environment = await page.evaluate(
+      ([api, setup]) => globalThis[api].ready(setup),
+      [
+        which.api,
+        {
+          canvas: params.canvas,
+          background: params.background,
+          wasmBasePath: `${origin}/wasm/`,
+        },
+      ],
+    );
+
+    return {
+      page,
+      api: which.api,
+      environment: { ...environment, browserVersion: browser.version() },
+      console: console_,
+      close: async () => {
+        await context.close().finally(() => browser.close());
+      },
+    };
+  } catch (error) {
+    try {
       await browser.close();
-    },
-  };
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], "reference page setup and browser cleanup failed");
+    }
+    throw error;
+  }
 }
 
 /**
@@ -687,7 +705,8 @@ async function openPage(origin, params, which, stable = false) {
  * frames that are correct and not the reference. D-07's rule generalised:
  * report unavailable, never quietly produce a different result.
  */
-function assertReferenceEnvironment(environment, stable = false) {
+export function assertReferenceEnvironment(environment, options) {
+  const stable = options.strictStableDevelopment;
   const { rendering } = environment;
   // The stable environment can omit WebGL2 from its capability report.
   // Its successful rows also need the fresh WebGL2 draw witness.
@@ -702,9 +721,12 @@ function assertReferenceEnvironment(environment, stable = false) {
     throw new Error(
       `the adapter is ${JSON.stringify(rendering.renderer)}, which ` +
         `cornerstone3D does not recognise as a software rasteriser. The ` +
-        `reference is rendered on SwiftShader so it is the same artefact on ` +
-        `every machine.`,
+        `reference requires the SwiftShader render path.`,
     );
+  }
+  if (options.chromiumExecutable && (!rendering.renderer?.includes("SwiftShader") ||
+      rendering.effectiveRenderBackend !== "gpu" || rendering.webgl !== true)) {
+    throw new Error("alternate Chromium requires the SwiftShader WebGL2 GPU rendering path");
   }
   if (rendering.useCPURendering || (stable &&
       (rendering.useCPURendering !== false || rendering.effectiveRenderBackend !== "gpu"))) {
@@ -1035,6 +1057,32 @@ async function checkSidecarMetadata(outDir, partial, developmental) {
 // Main
 // ---------------------------------------------------------------------------
 
+export async function readReferenceDeclarations({
+  manifestPath = MANIFEST_PATH,
+  renderParamsPath = RENDER_PARAMS_PATH,
+  unsupportedPath = UNSUPPORTED_PATH,
+  volumeParamsPath = VOLUME_PARAMS_PATH,
+  volumeTruthPath = VOLUME_TRUTH_PATH,
+} = {}) {
+  const files = [manifestPath, renderParamsPath, unsupportedPath, volumeParamsPath, volumeTruthPath];
+  const bytes = await Promise.all(files.map((file) => readFile(file)));
+  const [manifest, params, unsupported, volumeParams, volumeTruth] = bytes;
+  return {
+    allRows: parseManifest(manifest.toString("utf8")),
+    spec: JSON.parse(params.toString("utf8")),
+    unsupported: validateRecord(JSON.parse(unsupported.toString("utf8"))),
+    volumeParams: validateVolumeParams(JSON.parse(volumeParams.toString("utf8"))),
+    volumeTruth: JSON.parse(volumeTruth.toString("utf8")),
+    inputDigests: {
+      manifestSha256: digestOf(manifest),
+      renderParamsSha256: digestOf(params),
+      unsupportedSha256: digestOf(unsupported),
+      volumeParamsSha256: digestOf(volumeParams),
+      volumeTruthSha256: digestOf(volumeTruth),
+    },
+  };
+}
+
 export async function runOracle(argv) {
   const options = parseArgs(argv);
   if (options.help) {
@@ -1048,23 +1096,26 @@ export async function runOracle(argv) {
   // exists to prevent. `--report-unsupported` is exempt: it answers a
   // different question, exits 2, and has no business deleting the last good
   // run.
-  if (options.strictStableDevelopment) {
+  if (options.strictStableDevelopment || (options.chromiumExecutable && !options.inject && !options.reportUnsupported)) {
     await mkdir(options.out, { mode: 0o700 });
   } else if (!options.inject && !options.reportUnsupported) {
     await prepareOutput(options.out);
   }
 
-  let installed = checkPins();
+  const installed = checkPins();
   if (options.unit) {
     await runUnitTests();
   }
 
-  const allRows = await readManifest();
+  const unsupportedPath = options.strictStableDevelopment ? DEVELOPMENT_UNSUPPORTED_PATH : UNSUPPORTED_PATH;
+  const volumeTruthPath = options.strictStableDevelopment ? DEVELOPMENT_VOLUME_TRUTH_PATH : VOLUME_TRUTH_PATH;
+  const declarations = await readReferenceDeclarations({ unsupportedPath, volumeTruthPath });
+  const { allRows, unsupported, volumeParams, inputDigests } = declarations;
   if (options.strictStableDevelopment &&
-      (allRows.length !== 145 || await digestOfManifest() !== "e8896fd3cdd1ca9eb89b808d4ab08af4561cbafc7c85e3ba2fc8acbce01b746b")) {
+      (allRows.length !== 145 || inputDigests.manifestSha256 !== "e8896fd3cdd1ca9eb89b808d4ab08af4561cbafc7c85e3ba2fc8acbce01b746b")) {
     throw new Error("the development capture requires all 145 rows of the approved exact manifest");
   }
-  let spec = readRenderParams();
+  let { spec } = declarations;
   let observationPath = null;
   if (options.colourObservation) {
     const observation = colourObservation(spec, options.colourObservation);
@@ -1082,10 +1133,6 @@ export async function runOracle(argv) {
     );
   }
   const expectedVersion = options.strictStableDevelopment ? DEVELOPMENT_VERSION : installed["@cornerstonejs/core"];
-  const unsupportedPath = options.strictStableDevelopment ? DEVELOPMENT_UNSUPPORTED_PATH : UNSUPPORTED_PATH;
-  const unsupported = options.strictStableDevelopment
-    ? validateRecord(JSON.parse(await readFile(unsupportedPath, "utf8")))
-    : readUnsupported();
   if (unsupported.cornerstone3DVersion !== expectedVersion) {
     throw new Error(
       `unsupported.json records what cornerstone3D ` +
@@ -1099,10 +1146,7 @@ export async function runOracle(argv) {
   // browser starts. Both are strict in both directions: every declared member
   // is a manifest row, every manifest row carrying the `series` category token
   // belongs to exactly one subject, and every subject has a truth entry.
-  const volumeParams = readVolumeParams();
-  const volumeTruthPath = options.strictStableDevelopment ? DEVELOPMENT_VOLUME_TRUTH_PATH : VOLUME_TRUTH_PATH;
-  const volumeTruth = validateVolumeTruth(options.strictStableDevelopment
-    ? JSON.parse(await readFile(volumeTruthPath, "utf8")) : readVolumeTruth(), volumeParams);
+  const volumeTruth = validateVolumeTruth(declarations.volumeTruth, volumeParams);
   if (volumeTruth.cornerstone3DVersion !== expectedVersion) {
     throw new Error(
       `volume-truth.json records what cornerstone3D ` +
@@ -1126,29 +1170,45 @@ export async function runOracle(argv) {
     throw new Error(selected.problems.join("\n  "));
   }
 
-  let dist = PAGE_DIST;
+  const buildRoot = options.strictStableDevelopment ? null
+    : await mkdtemp(join(tmpdir(), "ocelli-oracle-reference."));
+  try {
+    return await renderReference({
+      options, installed, allRows, rows, spec, unsupported, volumeParams, volumeTruth,
+      selected, inputDigests, buildRoot,
+    });
+  } finally {
+    if (buildRoot) await rm(buildRoot, { recursive: true, force: true });
+  }
+}
+
+async function renderReference(context) {
+  const { options, allRows, rows, spec, unsupported, volumeParams, volumeTruth,
+    selected, inputDigests, buildRoot } = context;
+  let { installed } = context;
+  let dist;
   let referenceProfile;
   if (options.strictStableDevelopment) {
     const byPath = new Map(allRows.map(row => [row.path, row.transferSyntax]));
     const claims = unsupported.entries.flatMap(entry => entry.rows);
     if (new Set(claims).size !== claims.length || unsupported.entries.some(entry =>
       entry.rows.some(path => byPath.get(path) !== entry.transferSyntax)) ||
-      digestOf(await readFile(unsupportedPath)) !== "4c2954a24a75bec88190459a35a06be1f30c66de01775d6f3393a09f40cb9763") {
+      inputDigests.unsupportedSha256 !== "4c2954a24a75bec88190459a35a06be1f30c66de01775d6f3393a09f40cb9763") {
       throw new Error("developmental stable refusal policy has changed or claims invalid rows");
     }
     if (volumeTruth.toleranceMm !== 1e-6 ||
-        digestOf(await readFile(volumeTruthPath)) !== "ad4f0aa5c8adb0649efe21a5f755b3215baff56db67c7b455f28c854f77f11a2") {
+        inputDigests.volumeTruthSha256 !== "ad4f0aa5c8adb0649efe21a5f755b3215baff56db67c7b455f28c854f77f11a2") {
       throw new Error("developmental stable volume policy has changed");
     }
     if (selected.attempted.length !== 4 ||
         volumeParams.orientations.join() !== Object.keys(FIXED_REFORMAT_AXES).join() ||
-        digestOf(await readFile(RENDER_PARAMS_PATH)) !== "9bd5d1fc0f361c3df8bb6f12c0542b874b32bc198ddbaf2aab57b1fc651dfff1" ||
-        digestOf(await readFile(VOLUME_PARAMS_PATH)) !== "0cc85512208cf2421f086daa5025a51a701323bbbdc2a7f6e57c1140e1888388") {
+        inputDigests.renderParamsSha256 !== "9bd5d1fc0f361c3df8bb6f12c0542b874b32bc198ddbaf2aab57b1fc651dfff1" ||
+        inputDigests.volumeParamsSha256 !== "0cc85512208cf2421f086daa5025a51a701323bbbdc2a7f6e57c1140e1888388") {
       throw new Error("the development capture requires the four approved volume subjects and unchanged render parameters");
     }
     const { buildStablePage } = await import("./build-stable-page.mjs");
-    const buildRoot = await mkdtemp(join(tmpdir(), "ocelli-f262-stable-reference."));
-    dist = await buildStablePage(options.stableInstall, buildRoot);
+    const stableRoot = await mkdtemp(join(tmpdir(), "ocelli-f262-stable-reference."));
+    dist = await buildStablePage(options.stableInstall, stableRoot);
     const buildBytes = await readFile(join(dist, "reference-build.json"));
     const build = JSON.parse(buildBytes);
     installed = build.installedVersions;
@@ -1164,8 +1224,16 @@ export async function runOracle(argv) {
     referenceProfile = { scope: "full-stable-observation", build, buildSha256, assets };
     process.stdout.write(`scoped reference build retained at ${dist}\n`);
   } else {
-    await buildPage();
+    dist = await buildPage({ dist: join(buildRoot, "dist") });
   }
+
+  const stockAssets = referenceProfile ? null
+    : JSON.parse(await readFile(join(dist, "variant-manifest.json"), "utf8")).assets;
+  const referenceAssetNames = new Set(["app.js", "decodeImageFrameWorker.js", "index.html", "volume.html", "volume.js"]);
+  const referenceAssets = referenceProfile ? Object.entries(referenceProfile.assets)
+    : stockAssets.filter(({ name }) => referenceAssetNames.has(name) || name.startsWith("wasm/"))
+      .map(({ name, sha256 }) => [name, sha256]);
+  const pageAssetsSha256 = digestOf(Buffer.from(JSON.stringify(referenceAssets.sort())));
 
   const baseParams = resolveRenderParams(spec, rows[0]);
   const server = await serveDirectory(dist);
@@ -1182,10 +1250,11 @@ export async function runOracle(argv) {
   const started = Date.now();
   let passes;
   let volumePasses = null;
+  const errors = [];
   try {
     if (referenceProfile) await verifyServedProfile();
-    session = await openPage(server.origin, baseParams, STACK_PAGE, options.strictStableDevelopment);
-    assertReferenceEnvironment(session.environment, options.strictStableDevelopment);
+    session = await openPage(server.origin, baseParams, STACK_PAGE, options);
+    assertReferenceEnvironment(session.environment, options);
     if (referenceProfile && session.environment.versions.cornerstoneCore !== DEVELOPMENT_VERSION) {
       throw new Error("the stack page reported a different Cornerstone core version than the installed profile");
     }
@@ -1214,8 +1283,8 @@ export async function runOracle(argv) {
         volumeParams,
         volumeTruth,
       };
-      volumeSession = await openPage(server.origin, baseParams, VOLUME_PAGE, options.strictStableDevelopment);
-      assertReferenceEnvironment(volumeSession.environment, options.strictStableDevelopment);
+      volumeSession = await openPage(server.origin, baseParams, VOLUME_PAGE, options);
+      assertReferenceEnvironment(volumeSession.environment, options);
       if (referenceProfile && volumeSession.environment.versions.cornerstoneCore !== DEVELOPMENT_VERSION) {
         throw new Error("the volume page reported a different Cornerstone core version than the installed profile");
       }
@@ -1234,15 +1303,19 @@ export async function runOracle(argv) {
       }
     }
     if (referenceProfile) await verifyServedProfile();
-  } finally {
-    if (session && !session.closed) {
-      await session.close();
-    }
-    if (volumeSession) {
-      await volumeSession.close();
-    }
-    await server.close();
+  } catch (error) {
+    errors.push(error);
   }
+  const closed = await Promise.allSettled([
+    session && !session.closed ? session.close() : null,
+    volumeSession?.close(),
+    server.close(),
+  ]);
+  for (const result of closed) {
+    if (result.status === "rejected") errors.push(result.reason);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "reference rendering or cleanup failed");
 
   return await report({
     options,
@@ -1251,13 +1324,13 @@ export async function runOracle(argv) {
     passes,
     installed,
     referenceProfile,
+    pageAssetsSha256,
     environment: session.environment,
     consoleLines: [...session.console, ...(volumeSession?.console ?? [])],
     unsupported,
-    unsupportedPath,
+    inputDigests,
     volumeParams,
     volumeTruth,
-    volumeTruthPath,
     volumeSubjects: selected.attempted,
     volumePasses,
     volumeEnvironment: volumeSession?.environment ?? null,
@@ -1266,8 +1339,8 @@ export async function runOracle(argv) {
 }
 
 async function report(context) {
-  const { options, rows, spec, passes, installed, referenceProfile, environment, unsupported,
-    consoleLines, elapsedMs, unsupportedPath, volumeParams, volumeTruth, volumeTruthPath, volumeSubjects,
+  const { options, rows, spec, passes, installed, referenceProfile, pageAssetsSha256, environment, unsupported,
+    consoleLines, elapsedMs, inputDigests, volumeParams, volumeTruth, volumeSubjects,
     volumePasses, volumeEnvironment } = context;
   const first = passes[0];
   const problems = [];
@@ -1870,6 +1943,12 @@ async function report(context) {
   // ---- The run record --------------------------------------------------
   const runRecord = {
     story: "F-010, F-X007",
+    referenceCapture: {
+      version: 1,
+      browserMode: options.chromiumExecutable ? "alternate" : "playwright-managed",
+      volumeOrientations: volumeParams.orientations,
+      pageAssetsSha256,
+    },
     // No `ok` field and no `problems` field. This file is written ONLY by a
     // run that passed every boundary, so its existence is the claim, and a
     // field that could only ever say `true` or `[]` would be one more thing to
@@ -1892,16 +1971,12 @@ async function report(context) {
     partial: options.rows !== null || options.colourObservation !== null,
     inject: options.inject,
     elapsedMs,
-    manifestSha256: await digestOfManifest(),
-    renderParamsSha256: digestOf(await readFile(RENDER_PARAMS_PATH)),
-    unsupportedSha256: digestOf(await readFile(unsupportedPath)),
+    ...inputDigests,
     ...(referenceProfile ? {
       qualification: "developmental-strict-reference",
       referenceProfile,
       referenceBundleSha256: digestOf(Buffer.from(JSON.stringify(referenceProfile))),
     } : {}),
-    volumeParamsSha256: digestOf(await readFile(VOLUME_PARAMS_PATH)),
-    volumeTruthSha256: digestOf(await readFile(volumeTruthPath)),
     packages: installed,
     page: environment,
     volumePage: volumeEnvironment,
@@ -2005,7 +2080,7 @@ async function report(context) {
   // asymmetry.
   if (problems.length === 0 && options.selfTest) {
     try {
-      const selfTest = await runSelfTest();
+      const selfTest = await runSelfTest(null, options.chromiumExecutable);
       problems.push(...selfTest.problems);
     } catch (error) {
       problems.push(

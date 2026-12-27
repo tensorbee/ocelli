@@ -2125,6 +2125,7 @@ fn write_run_json(
     let Some(object) = json.as_object_mut() else {
         return Err("output-write-refused");
     };
+    object.remove("referenceCapture");
     object.insert("rows".to_owned(), Value::Array(rows));
     object.insert("volumes".to_owned(), Value::Array(Vec::new()));
     object.insert("downsampled".to_owned(), Value::Array(down.to_vec()));
@@ -2338,6 +2339,19 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::ExitStatus;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn bounded_runs_do_not_inherit_reference_capture_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = produce_test_scratch_dir();
+        let path = scratch.path.join("run.json");
+        let original = json!({"referenceCapture": {"version":1}, "rows":[], "volumes":[]});
+        super::write_run_json(&path, &original, Vec::new(), &[], &[])?;
+        let subset: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(subset.get("referenceCapture").is_none());
+        assert!(original.get("referenceCapture").is_some());
+        Ok(())
+    }
 
     /// Creates a unique scratch directory under the system temporary
     /// directory. Producer invocations write their outputs into it, and the

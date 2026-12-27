@@ -193,6 +193,14 @@
         "E35"
       ],
       "goal": "Radiology and pathology in one scene graph, sharing one annotation coordinate model."
+    },
+    {
+      "key": "M24",
+      "title": "Local render validation follow-up",
+      "epics": [
+        "E2"
+      ],
+      "goal": "Make local stack discrepancies diagnosable and prepare a repeatable reference comparison across machines."
     }
   ],
   "stories": [
@@ -7259,6 +7267,42 @@
         "F-310"
       ],
       "notes": "Requested by the operator on 2026-12-09 on the Linux development host, because Ocelli is meant to be OS-agnostic and today gate --sprint and gate --all refuse any host but macOS: bin/ocelli.sh equipped mode checks uname for Darwin because the folder viewer's native H.264 and HEVC receipts run through VideoToolbox. The operator moved this to the Windows-only S54.1. Qualify Media Foundation and port equipped verification on a Windows host. Start from the landed S54 native decoder contract. Estimate is provisional."
+    },
+    {
+      "fid": "F-334",
+      "eid": "E2.10",
+      "phase": "P1",
+      "epic": "E2 Oracle",
+      "epic_key": "E2",
+      "story": "Diagnose CPU and GPU stack differences by image region",
+      "layer": "Test",
+      "weeks": 1,
+      "depends_eids": [],
+      "notes": "Pair the existing bounded native stack producers on the same corpus. Account for unproduced and intentionally excluded views and measure disagreement by region. Retain F-X003 for its remaining acceptance.",
+      "milestone": "M24",
+      "sprint": "S82.1",
+      "depends_fids": [
+        "F-011",
+        "F-045"
+      ]
+    },
+    {
+      "fid": "F-335",
+      "eid": "E2.11",
+      "phase": "P1",
+      "epic": "E2 Oracle",
+      "epic_key": "E2",
+      "story": "Prepare the cross-machine reference determinism comparison",
+      "layer": "Test",
+      "weeks": 1,
+      "depends_eids": [],
+      "notes": "Record the reference environment and compare complete compatible reference runs symmetrically. Retain F-X011 for the second physical host experiment and publication.",
+      "milestone": "M24",
+      "sprint": "S82.1",
+      "depends_fids": [
+        "F-010",
+        "F-015"
+      ]
     }
   ]
 }

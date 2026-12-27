@@ -49,3 +49,7 @@ proptest = { workspace = true }
 [[bin]]
 name = "ocelli-compare"
 path = "src/bin/ocelli-compare.rs"
+
+[[example]]
+name = "diagnose_stack"
+test = true

@@ -1,8 +1,8 @@
 //! `ocelli-compare`, the comparator's runner.
 //!
-//! Five commands. Four of them need a rendered run under `tools/oracle/out/`,
-//! and an `#[ignore]` test that needs a directory reads as a pass on the day
-//! it did not run, which is a shape this repository refuses. The fifth,
+//! Run comparisons need completed outputs under `tools/oracle/out/` or an
+//! explicitly supplied directory. An `#[ignore]` test that needs a directory reads as a pass on the day
+//! it did not run, which is a shape this repository refuses. The raw-frame command
 //! `pair`, needs only two raw frames and is the preconditions check F-223's
 //! comparison mode calls before it records any timing figure.
 //!
@@ -12,12 +12,13 @@
 //! ocelli-compare mutations [--reference DIR] [--candidate DIR]
 //! ocelli-compare census    [--reference DIR] [--candidate DIR]
 //! ocelli-compare pair      --reference FILE --candidate FILE --width W --height H
+//! ocelli-compare reference-determinism --reference RUN_A --candidate RUN_B
 //! ```
 //!
 //! `--candidate` defaults to `--reference` for every command including
 //! `census`, whose baseline is a full comparison of the two directories, so
 //! passing it there changes which views the census finds gating. `pair`
-//! requires both explicitly, because its two arguments are frame files and
+//! and `reference-determinism` require both explicitly. The former takes frame files and
 //! not run directories, and a default directory would silently compare a
 //! directory that happens to exist.
 //!
@@ -69,6 +70,9 @@ use ocelli_oracle::tolerance::{
     MONOCHROME_SIGNED_MEAN_BIAS, PairVerdict, ToleranceClass, class_from_categories, pair_verdict,
 };
 use serde_json::Value;
+
+#[path = "ocelli_compare/reference_determinism.rs"]
+mod reference_determinism;
 
 /// Where the comparator writes. **Ignored and refused by
 /// `scripts/staged_content_check.py`**, because a difference image of a real
@@ -205,7 +209,7 @@ where
     }
     if command.is_empty() {
         return Err("a command is required: `gate`, `identity`, `mutations`, \
-             `census`, `produce` or `pair`. See docs/lld/comparator.md"
+             `census`, `produce`, `pair` or `reference-determinism`. See docs/lld/comparator.md"
             .to_owned());
     }
     Ok(Arguments {
@@ -362,6 +366,19 @@ fn run() -> Result<bool, String> {
     if arguments.command == "gate" {
         validate_gate_directories(&arguments)?;
     }
+    if arguments.command == "reference-determinism" {
+        if !arguments.reference_explicit || !arguments.candidate_explicit {
+            return Err("reference-determinism requires both reference run directories".to_owned());
+        }
+        if arguments.out_explicit || arguments.corpus_explicit {
+            return Err(
+                "reference-determinism reads run directories and writes only to stdout".to_owned(),
+            );
+        }
+        let report = reference_determinism::measure(&arguments.reference, &arguments.candidate)?;
+        println!("{report:#}");
+        return Ok(true);
+    }
     let register = load_register(Path::new(REGISTER))?;
     let census = load_census(Path::new(EXPECTATIONS))?;
     let metadata_truth = load_metadata_truth(Path::new(METADATA_TRUTH), Path::new(VOLUME_TRUTH))?;
@@ -390,7 +407,7 @@ fn run() -> Result<bool, String> {
         "census" => detectability(&reference, &candidate, &register, &metadata_truth, &census),
         other => Err(format!(
             "{other} is not a command. `gate`, `identity`, `mutations`, `census`, \
-             `produce` or `pair`"
+             `produce`, `pair` or `reference-determinism`"
         )),
     }
 }

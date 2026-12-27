@@ -1,7 +1,7 @@
 # The oracle, reference half
 
-**F-IDs that contributed:** F-010, F-012, F-013, F-014, F-X006, F-X007, F-X008, F-X009, F-X012, F-X013, F-X003, F-026, F-X021, F-229, F-239, F-240, F-244, F-272, F-288, F-273, F-262
-**Last updated:** 2026-12-07
+**F-IDs that contributed:** F-010, F-012, F-013, F-014, F-X006, F-X007, F-X008, F-X009, F-X012, F-X013, F-X003, F-026, F-X021, F-229, F-239, F-240, F-244, F-272, F-288, F-273, F-262, F-335
+**Last updated:** 2026-12-27
 
 HLD section 11 names cornerstone3D as the reference the differential harness
 measures against, and decision D7 makes the oracle the thing that exists before
@@ -177,7 +177,7 @@ by the driver, and neither is a warning.
 ## How the reference is driven
 
 Playwright drives headless Chromium. The pages are **static**, built once per
-run into `page/dist` and served from loopback on an ephemeral port. Three kinds
+run into a private temporary directory and served from loopback on an ephemeral port. Three kinds
 of thing have to land there and each has a reason:
 
 1. `app.js` and `volume.js`, the two bundles, beside `index.html` and
@@ -736,12 +736,25 @@ following `corpus_check.py`'s convention.
 
 ## Determinism, measured and bounded
 
-Every gate run renders the corpus **twice, in one browser and one page**, and
-requires identical digests. That is the claim this story can support: stable output on
-one machine and one browser build. It is not a claim of cross-machine
-reproducibility, and D14 is why the stronger claim is not made. `run.json`
-carries the host and the adapter string, so a cross-machine difference is
-attributable rather than mysterious.
+Every gate run renders the corpus twice. The stack and reformat passes
+each use the same browser and page for their own repeat, and the gate
+requires identical digests. That establishes stability on the browser
+build and machine that ran it. The `run.json` record includes the host,
+installed package pins, and the observed Chromium build, user agent, and
+rendering capabilities of both pages.
+
+For an independent reference experiment, run the complete oracle on each
+physical machine with its own Chromium build. Both machines use the same
+manifest, render parameters, unsupported register, and reference packages and page assets.
+To select a different Chromium executable, use
+`bin/ocelli.sh oracle --out PATH --chromium-executable CHROMIUM`.
+Use a new ignored directory under an existing parent outside the standing
+oracle output. The alternate executable also runs the corresponding fault
+checks. The capture hashes the same declaration bytes used for rendering
+and serves its own page build. Compare
+the two bundles with the reference determinism command in
+`docs/lld/comparator.md`. Record physical-host provenance separately.
+F-X011 owns the measured result from the two physical hosts.
 
 Decoding runs on **one** web worker, so decode order is fixed, and the image
 cache is purged between rows, so eviction order cannot differ between the two
