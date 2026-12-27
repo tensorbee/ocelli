@@ -1,7 +1,7 @@
 # The comparator, the oracle's judging half
 
-**F-IDs that contributed:** F-011, F-012, F-013, F-015, F-X012, F-X003, F-103, F-X021, F-322
-**Last updated:** 2026-12-13
+**F-IDs that contributed:** F-011, F-012, F-013, F-015, F-X012, F-X003, F-103, F-X021, F-322, F-334
+**Last updated:** 2026-12-27
 
 HLD section 11 says the harness "pushes the same study through both stacks and
 compares frames within a written per-modality tolerance, with metadata diffed
@@ -1375,3 +1375,26 @@ behind.
 passes `check-commit --require-comparison`. A feature-profile record and
 the CI evidence job do not pass that flag. CI still reads the trailer and
 does not render. A bounded monochrome directory is not the full record.
+
+### Diagnose the bounded native CPU and GPU stack pair
+
+Generate both outputs from the same complete local oracle reference. The
+producer can return status 2 when it has written a run containing unmeasured
+or failed views. Inspect both producer summaries before using these outputs.
+
+```bash
+bin/ocelli.sh cargo run --release -p ocelli-oracle --example produce_stack -- tools/oracle/out corpus/data target/stack-cpu
+bin/ocelli.sh cargo run --release -p ocelli-oracle --example produce_stack -- tools/oracle/out corpus/data target/stack-gpu tier-a
+bin/ocelli.sh cargo run --release -p ocelli-oracle --example diagnose_stack -- tools/oracle/out target/stack-cpu target/stack-gpu
+```
+
+The diagnostic accounts for every disposition from the source, including
+excluded, unrun, produced and refused views. It reads verified RGBA from
+both rendered candidates and uses the reference stack rectangle to separate
+the deep interior, the one-pixel inside rim and the letterbox. The report
+counts changed pixels across all four lanes, keeps per-region totals and
+maximum absolute byte differences, and counts which regions changed per
+paired view. The set of paired views includes frames whose existing
+comparison was unmeasured or failed. The command reports observations
+without applying a tolerance. Its successful exit means a report could be
+generated. Use the existing `compare gate` separately for a gate verdict.

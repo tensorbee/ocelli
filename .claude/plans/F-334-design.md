@@ -73,11 +73,16 @@ Native host tooling only. Tier C and an equipped tier A supply data. Tier B
 is outside this diagnostic. No new Wasm exports, render-loop allocation,
 unsafe code, parity claims or deviations.
 
-## Documentation and write set
+## LLD impact and write set
 
 Document usage and meanings in `docs/lld/comparator.md`. Change the
 `tools/oracle/examples/diagnose_stack.rs` example and the shared sprint
 records. No tracked evidence contains source frames or run identifiers.
+
+## User-facing documentation impact
+
+No change. This diagnostic is an internal oracle command documented in the
+comparator LLD and has no viewer or package surface.
 
 ## Open questions
 

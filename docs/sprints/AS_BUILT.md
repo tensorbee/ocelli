@@ -11485,3 +11485,40 @@ Chromium workflow. Changing the one-based scalar offset conversion
 made the ANN polygon fixture refuse valid polygons. The restored
 conversion passed.
 The main release Wasm stayed at 2,317,045 bytes within its size budget.
+
+## F-334, Diagnose CPU and GPU stack differences by image region
+
+**Delivered.** An offline diagnostic reconciles both native stack producer
+inventories with the full reference. It separates changed pixels in the
+deep interior, the one-pixel inside rim and the letterbox. It keeps
+production refusals visible alongside measured differences.
+
+**HLD sections implemented.** Sections 11 and 25.1, diagnostics for the
+bounded native stack comparison.
+
+**Deviations.** None.
+
+**Crates / packages modified.** `ocelli-oracle`.
+
+**Tests added.** Known RGBA fixtures cover the rim, background and interior,
+including an alpha-only edit and a thin image. Disk-backed fixtures exercise
+tier, digest, declaration and disposition refusals.
+
+**Fixture provenance.** In-memory and on-disk synthetic RGBA. The equipped
+diagnostic consumes the approved corpus through the existing native
+producers and reference.
+
+**Tier coverage.** Native tier C CPU and actual tier A Metal on macOS. The
+diagnostic does not measure tier B or claim performance.
+
+**LLD updated.** Comparator invocation and region definitions.
+
+**User-facing documentation.** No change. This is internal oracle tooling.
+
+**Verification.** 102 paired views and 50 excluded from the native scope.
+Two GPU uploads were refused. Of the pairs, 74 were byte identical, 26
+changed in the letterbox alone, one changed in the rim alone, and one
+changed in the interior and rim. The separate bounded pair gate returned
+45 pass, 26 fail, 31 unmeasured and two absent. F-X003 retains the remaining
+cross-tier and performance acceptance. The synthetic alpha check failed
+when the fourth lane was skipped and passed after restoration.
